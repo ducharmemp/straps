@@ -103,8 +103,9 @@ it('installs the ratchet in the stock statusline and preserves custom formats', 
     assert(file < strap and strap < ruler, rendered)
     return file, vim.fn.strdisplaywidth(rendered:sub(1, strap - 1)), rendered
   end
-  local file, strap, narrow = columns(65)
-  local wider_file, wider_strap, wide = columns(75)
+  local width = vim.fn.strdisplaywidth(api.nvim_buf_get_name(session)) + 80
+  local file, strap, narrow = columns(width)
+  local wider_file, wider_strap, wide = columns(width + 10)
   assert.equals(file, wider_file)
   assert(wider_strap - strap == 10, vim.inspect({ narrow, wide, strap, wider_strap }))
   vim.cmd('setglobal statusline=custom')

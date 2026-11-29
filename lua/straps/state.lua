@@ -1129,31 +1129,31 @@ function M.append_text(bufnr, text, output)
   local first_row
   with_pin(bufnr, function()
     local row = M.transcript_end(bufnr) - 1
-    if row < 0 then
-      vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, vim.tbl_map(escape_line, vim.split(text, "\n", { plain = true })))
-      first_row = 0
-      return
-    end
-    local tail = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
     local pieces = vim.split(text, "\n", { plain = true })
-    local mk, _, minline = match_marker(tail)
-    first_row = mk and not minline and row + 1 or row
-    if pieces[1] == "" and #pieces > 1 and first_row == row and tail ~= "" then first_row = row + 1 end
-    if mk and not minline then
-      for i, piece in ipairs(pieces) do if piece == DRAFT_MARKER then pieces[i] = escape_line(piece) end end
-      vim.api.nvim_buf_set_lines(bufnr, row + 1, row + 1, false, pieces)
+    local start, before
+    if row < 0 then
+      vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, pieces)
+      first_row, start, before = 0, 0, 0
     else
-      for i, piece in ipairs(pieces) do
-        if (i == 1 and tail .. piece or piece) == DRAFT_MARKER then
-          if i == 1 then
-            pieces[1] = escape_line(tail .. piece)
-            vim.api.nvim_buf_set_text(bufnr, row, 0, row, #tail, pieces)
-            return
-          end
-          pieces[i] = escape_line(piece)
-        end
+      local tail = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
+      local mk, _, minline = match_marker(tail)
+      first_row = mk and not minline and row + 1 or row
+      if pieces[1] == "" and #pieces > 1 and first_row == row and tail ~= "" then first_row = row + 1 end
+      if mk and not minline then
+        vim.api.nvim_buf_set_lines(bufnr, row + 1, row + 1, false, pieces)
+        start, before = row + 1, 0
+      else
+        vim.api.nvim_buf_set_text(bufnr, row, #tail, row, #tail, pieces)
+        start, before = row, #tail
       end
-      vim.api.nvim_buf_set_text(bufnr, row, #tail, row, #tail, pieces)
+    end
+    for index = 1, #pieces do
+      local target = start + index - 1
+      local had = index == 1 and before or 0
+      local line = vim.api.nvim_buf_get_lines(bufnr, target, target + 1, false)[1] or ""
+      if (had < #MARKER_PREFIX and vim.startswith(line, MARKER_PREFIX)) or (had < #ESC_PREFIX and vim.startswith(line, ESC_PREFIX)) then
+        vim.api.nvim_buf_set_lines(bufnr, target, target + 1, false, { ESC_PREFIX .. line })
+      end
     end
   end)
   if output and text ~= "" then since_you_left.output(bufnr, first_row) end

@@ -2008,6 +2008,7 @@ API names (registry names prefixed `tool.`):
   it ("Do NOT block on a child whose answer is not your next step") rather than
   merely permitting it, since a described-but-untriggered option loses to the
   spawn-then-wait shape the fan-out bullet models concretely.
+- `spawn {task, report_calls=[...]}` asks the dispatcher to observe up to 32 distinct tools by their parent-visible registry identities. Each child report covers its initial run's provider tool blocks. A body entry counts even when the body raises or an after-guard withholds its result. Nested registry calls and same-name replacements do not count. `spawn_wait` returns the count and latest attempt in provider order; collecting a frozen report does not wait for a later run or remove queued completion notices. Reporting neither grants a tool nor requires its use.
 - `spawn_wait {buffers}` — awaits the named child buffers (validated: live +
   `straps_parent == ctx.bufnr`) in a SINGLE poll loop, so the wait costs the
   slowest child, not the sum. Each child's `straps_spawn_timeout_ms` (stamped by

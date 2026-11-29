@@ -10,6 +10,7 @@ local unpack = unpack or table.unpack
 -- Captured once: the gate every tool call passes must not be swappable by
 -- a later package.loaded / require substitution made from inside a run.
 local registry = require("straps.registry")
+local reports = require("straps.call_report")
 local preflight_tool_input = registry.preflight_tool_input
 local rejected_tool_inputs = setmetatable({}, { __mode = "k" })
 
@@ -38,6 +39,7 @@ local function transaction_fault(bufnr, run, status)
     active.cancel_fns = {}
     if active.ctx then owned_contexts[active.ctx] = nil end
   end
+  if main then reports.finish(bufnr, main) end
   if main and main.after_stop then vim.schedule(main.after_stop.abort) end
   runs[bufnr], operations[bufnr], replay_reservations[bufnr], context_reservations[bufnr] = nil, nil, nil, nil
   for active in pairs(affected) do
@@ -208,6 +210,7 @@ local pair_turn
 local function crashed(bufnr, run, err)
   if run and run.fail then return run.fail(err) end
   if run then
+    reports.finish(bufnr, run)
     run.done = true
     finish_family(run)
     if run.ctx then owned_contexts[run.ctx] = nil end
@@ -350,11 +353,16 @@ end
 
 -- Stage 1 of a tool_use block: before-guards -> confirm -> before_tool.
 -- Returns allowed, reason, run (run executes the gated entry exactly once).
-local function gate_tool(ctx, block)
-  if rejected_tool_inputs[block] then return false, rejected_tool_inputs[block] end
-  return registry.gate_tool(block.name, block.input or {}, ctx, {
+local function gate_tool(ctx, block, attempt)
+  if rejected_tool_inputs[block] then
+    if attempt then reports.refuse(attempt) end
+    return false, rejected_tool_inputs[block]
+  end
+  local allowed, reason, execute = registry.gate_tool(block.name, block.input or {}, ctx, {
     confirm = function(name, input, gate_ctx) return confirm_then_before_tool(name, input, gate_ctx, block.id) end,
   })
+  if attempt and not allowed then reports.refuse(attempt) end
+  return allowed, reason, execute
 end
 
 local function normalize_result(ok, result)
@@ -368,7 +376,7 @@ local function normalize_result(ok, result)
   return tostring(result)
 end
 
-local function post_tool(ctx, block, cfg, ok, result)
+local function post_tool(ctx, block, cfg, ok, result, attempt)
   local name, input = block.name, block.input or {}
   if #result > cfg.max_tool_result_bytes then
     -- Back the cut up to a UTF-8 character boundary so we never emit a byte
@@ -395,17 +403,19 @@ local function post_tool(ctx, block, cfg, ok, result)
   end
 
   -- The after-guards run last, on exactly the bytes the model will see.
-  result, ok = registry.after_guards(name, input, tostring(result), ok, ctx)
-  return ok, tostring(result)
+  local withheld
+  result, ok, withheld = registry.after_guards(name, input, tostring(result), ok, ctx)
+  if withheld and attempt then reports.withheld(attempt); attempt = nil end
+  return ok, tostring(result), attempt
 end
 
 -- Stage 2: run -> normalize -> post_tool.
-local function finish_tool(ctx, block, cfg, run)
-  local ok, result = run(ctx)
-  return post_tool(ctx, block, cfg, ok, normalize_result(ok, result))
+local function finish_tool(ctx, block, cfg, run, attempt)
+  local ok, result, matched = run(ctx, attempt)
+  return post_tool(ctx, block, cfg, ok, normalize_result(ok, result), matched)
 end
 
-local function append_tool_result(bufnr, block, ok, result, run)
+local function append_tool_result(bufnr, block, ok, result, run, attempt)
   if transaction_faults[bufnr] then return end
   local management = require("straps.context_management")
   if block.name == "context_retrieve" then
@@ -418,16 +428,21 @@ local function append_tool_result(bufnr, block, ok, result, run)
       end
       if status.appended and run and run.turn_appended then run.turn_appended[block] = true end
       if status.terminal or status.status == "conflict" or status.status == "ambiguous" then transaction_fault(bufnr, run, status) end
-      if status.status == "committed_live" and status.appended == true then return end
+      if status.status == "committed_live" and status.appended == true then
+        if attempt then reports.appended(attempt) end
+        return
+      end
       if status.status == "committed_live" then
         transaction_fault(bufnr, run, { status = "ambiguous", error = "retrieval append was not confirmed", terminal = true })
       end
+      attempt = nil
       ok, result = false, status.error or "retrieval result could not be persisted"
     end
     management.release(bufnr)
   end
   require("straps.state").append(bufnr, "tool_result",
     { id = block.id, is_error = not ok }, tostring(result))
+  if attempt then reports.appended(attempt) end
   if run and run.turn_appended then run.turn_appended[block] = true end
 end
 
@@ -677,8 +692,8 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
   local state = require("straps.state")
   local out = { n_calls = 0, n_errors = 0 }
   local items = run.turn_items
-  local function record(block, ok, text, ms)
-    append_tool_result(bufnr, block, ok, text, run)
+  local function record(block, ok, text, ms, matched)
+    append_tool_result(bufnr, block, ok, text, run, matched)
     if not ok then
       out.n_errors = out.n_errors + 1
       out.last_error = text
@@ -695,7 +710,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
     while i <= #blocks and not run.cancelled do
       local block = blocks[i]
       if #seg > 0 and starts_segment(block) then break end
-      local item = {}
+      local item = { attempt = reports.attempt(bufnr, run, block) }
       items[block] = item
       seg[#seg + 1] = block
       i = i + 1
@@ -705,7 +720,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
       run.seen_calls[key] = true
       progress(bufnr, ctx, { type = "gate", name = block.name }, "gate: " .. tostring(block.name))
       local t0 = vim.uv.hrtime()
-      local allowed, reason, gated = gate_tool(ctx, block)
+      local allowed, reason, gated = gate_tool(ctx, block, item.attempt)
       if transaction_faults[bufnr] then error("straps: context transaction stopped", 0) end
       log(bufnr, { ev = "gate", name = block.name, ms = math.floor((vim.uv.hrtime() - t0) / 1e6), allowed = allowed })
       if allowed then
@@ -734,7 +749,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
         progress(bufnr, ctx, { type = "tool", name = block.name }, "tool: " .. tostring(block.name))
         diag.current = block
         local t0 = vim.uv.hrtime()
-        item.ok, item.raw = item.run(ctx)
+        item.ok, item.raw, item.matched = item.run(ctx, item.attempt)
         item.executed = true
         item.ms = math.floor((vim.uv.hrtime() - t0) / 1e6)
         diag.current = nil
@@ -750,11 +765,12 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
         if nok then
           text = s
         else
+          item.matched = nil
           ok, text = false, "straps: could not encode the tool result: " .. tostring(s)
         end
         if texts[block] then text = text .. "\n" .. texts[block] end
-        ok, text = post_tool(ctx, block, cfg, ok, text)
-        record(block, ok, text, item.ms)
+        ok, text, item.matched = post_tool(ctx, block, cfg, ok, text, item.matched)
+        record(block, ok, text, item.ms, item.matched)
       else
         record(block, false, item.final or CANCELLED_TEXT, 0)
       end
@@ -1076,6 +1092,7 @@ local function run_turns(bufnr, ctx, run)
           block = { type = "tool_use", id = block.id, name = block.name, input = {} }
           rejected_tool_inputs[block] = reason
         end
+        reports.attempt(bufnr, run, block)
         state.append(bufnr, "tool_use",
           { id = block.id, name = block.name }, pretty_json(block.input or {}))
         tool_blocks[#tool_blocks + 1] = block
@@ -1099,12 +1116,13 @@ local function run_turns(bufnr, ctx, run)
         if run.cancelled then
           jobs[i] = { done = true, ok = false, result = "run cancelled before this tool executed", ms = 0 }
         else
-          local allowed, reason, gated_run = gate_tool(ctx, block)
+          local attempt = reports.attempt(bufnr, run, block)
+          local allowed, reason, gated_run = gate_tool(ctx, block, attempt)
           if not allowed then
             jobs[i] = { done = true, ok = false, result = reason, ms = 0 }
           else
             pending = pending + 1
-            jobs[i] = { done = false, run = gated_run }
+            jobs[i] = { done = false, run = gated_run, attempt = attempt }
           end
         end
       end
@@ -1120,11 +1138,11 @@ local function run_turns(bufnr, ctx, run)
         local job = jobs[i]
         if not job.done then
           job.started = vim.uv.hrtime()
-          local function finish(ok, result)
+          local function finish(ok, result, matched)
             if job.done then return end
             job.done = true
             job.ok = ok
-            job.result = tostring(result)
+            job.result, job.matched = tostring(result), matched
             job.ms = math.floor((vim.uv.hrtime() - job.started) / 1e6)
             pending = pending - 1
             if pending == 0 and resolve_batch then resolve_batch() end
@@ -1132,7 +1150,7 @@ local function run_turns(bufnr, ctx, run)
           local co = coroutine.create(function()
             local cctx = child_ctx(ctx, bufnr, finish, run)
             if run.family then contextual.bind(run.family, cctx) end
-            finish(finish_tool(cctx, block, cfg, job.run))
+            finish(finish_tool(cctx, block, cfg, job.run, job.attempt))
             if run.turn_items then run.turn_items[block] = { executed = true } end
           end)
           local prev_scope = registry.set_active_scope(bufnr)
@@ -1154,7 +1172,7 @@ local function run_turns(bufnr, ctx, run)
         if run.cancelled and not job.done then
           ok, result = false, "run cancelled before this tool executed"
         end
-        append_tool_result(bufnr, block, ok, result, run)
+        append_tool_result(bufnr, block, ok, result, run, job.matched)
         if not ok then
           n_errors = n_errors + 1
           last_error = result
@@ -1309,6 +1327,7 @@ function M.start(bufnr, opts)
 
   local run = { cancelled = false, cancel_fns = {}, await_seq = 0, done = false, turns = 0 }
   runs[bufnr] = run
+  reports.start(bufnr, run, type(opts) == "table" and opts.call_report or nil)
   local ctx = new_ctx(bufnr, run)
   run.ctx = ctx
   owned_contexts[ctx] = run
@@ -1345,6 +1364,7 @@ function M.start(bufnr, opts)
       pcall(pair_turn, bufnr, run)
       pcall(state.append, bufnr, "assistant", nil, "straps: run error: " .. tostring(ret))
     end
+    reports.finish(bufnr, run)
     -- done fires on every exit; run_turns names its own ending
     -- ("ok" | "cancelled" | "max_turns" | "stalled" | "blank"), crash = "error".
     local reason = ok and (ret or "ok") or "error"
@@ -1418,7 +1438,7 @@ function M.stop(bufnr)
       if b ~= bufnr and runs[b] and not runs[b].cancelled then
         local parent
         pcall(function() parent = vim.b[b].straps_parent end)
-        if parent == bufnr then M.stop(b) end
+        if parent == bufnr and reports.can_stop(bufnr, b, runs[b]) then M.stop(b) end
       end
     end
   end
@@ -1482,7 +1502,8 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
         run.cancel_fns = {}
       end
     end
-    for _, run in pairs(runs) do
+    for bufnr, run in pairs(runs) do
+      reports.finish(bufnr, run)
       run.cancelled = true
       finish_family(run)
       for _, fn in ipairs(run.cancel_fns) do

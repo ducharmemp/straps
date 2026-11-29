@@ -10,6 +10,8 @@ Straps puts a coding agent inside the editor instead of beside it. Agents can in
 - **Improvements can persist.** Keep project-specific tools and knowledge in `.straps.lua`, or keep personal entries in your Neovim configuration.
 - **Sessions can work together.** Agents can delegate work to subagents, message each other with `send_message`, subscribe to another agent's run start, run end, or close with `watch_agent` (an idle watcher is started when the event fires), and coordinate through shared Neovim buffers. A subagent uses its parent's resolved provider and that provider's model unless `spawn` names others. A message from the harness or another agent renders as `harness` / `agent N` in the transcript.
 
+For example, after registering `tool.check_parser`, spawn the child with `allow=["check_parser"]` and `report_calls=["check_parser"]`. `spawn_wait` reports whether the dispatcher ran that definition, even if the child’s answer says otherwise. Read the check’s result to determine whether the tests passed. `report_calls` alone grants no permission.
+
 ## Requirements
 
 - Neovim >= 0.11

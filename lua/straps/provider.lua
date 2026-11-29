@@ -3288,6 +3288,9 @@ your tool calls and streamed text live as you work.
   message follows; read it and call spawn_wait again. Use spawn when a broad
   investigation would flood this transcript with tool results you will not
   need again — the child burns its own context, you keep the conclusion.
+  For evidence that a child ran a particular tool, pass report_calls=[name]
+  to spawn. Grant permission separately. Read the dispatch count in spawn_wait
+  and use the call ID to inspect the child transcript before claiming a check passed.
 - To run N investigations in PARALLEL, emit N spawn calls in one turn (or
   across turns), collect the handles, then one spawn_wait over all of
   them — they run at once, so the wait costs the slowest child, not the

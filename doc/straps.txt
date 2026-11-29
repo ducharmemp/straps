@@ -2081,6 +2081,16 @@ wait early: the result lists each child still running, the message follows,
 and the agent calls `spawn_wait` again to keep waiting. A child left running
 this way still sends its completion notice when it ends.
 
+To check whether the child used a tool, pass `report_calls = { "check_parser" }`
+to `spawn`. List 1 to 32 distinct tool names visible to the parent. Grant access
+separately with `allow` if needed. `spawn_wait` reports how many times the child
+entered each captured definition during its initial run. A denied attempt, a
+same-name replacement, and a nested registry call do not count. `unavailable`
+means Straps has no count. Use the call ID, when present, to find the result in
+the child transcript. A count alone cannot establish that a check passed.
+An early wait can show an unfinished report. The report lives in memory.
+Collecting a frozen report leaves queued completion notices intact.
+
 A parent does not have to block, and the system prompt tells the agent not to:
 work that does not depend on a child's answer should proceed while the child
 runs. When a child's run ends,
@@ -2092,9 +2102,10 @@ ends watches it with |watch_agent|. So "spawn, keep working, collect when the no
 lands" is the default shape, and `spawn_wait` in the same turn as `spawn` is
 for when the child's answer is the next step; `spawn_wait` on a child that
 already finished returns at once. The notice never carries the child's answer
-text: the point of a subagent is that its context stays its own. Collecting a
-child with `spawn_wait` silences its notice, a child the user stopped is
-silent, and `spawn_notify = false` turns the whole thing off.
+text: the point of a subagent is that its context stays its own. An active
+`spawn_wait` silences the child's notice. Collecting a frozen call report
+preserves queued notices. A child the user stopped is silent, and
+`spawn_notify = false` turns the whole thing off.
 
 A child is a full session: its transcript is a real buffer the user can open
 (`show = true`), watch and steer. It inherits the parent's registry view but

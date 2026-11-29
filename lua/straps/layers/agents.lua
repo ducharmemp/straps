@@ -121,7 +121,7 @@ function M.register_spawn()
       .. " your session-scoped tools included — but anything IT defines lands"
       .. " in its own scope and never leaks back. Use it to isolate context:"
       .. " the child burns its own transcript on a broad investigation and you"
-      .. " receive only its final answer (via spawn_wait). The task must be"
+      .. " receive its final answer via spawn_wait. The task must be"
       .. " COMPLETE and self-contained; the child sees none of this"
       .. " conversation. Returns the child's handle (buffer number) to pass to"
       .. " spawn_wait. You do NOT have to block: when a child finishes while you"
@@ -146,7 +146,8 @@ function M.register_spawn()
       .. " default 24); model (optional) — run the child on this model id"
       .. " instead of the session's; effort (optional) — extended-thinking"
       .. " effort name for the child; timeout_ms (optional, default 600000) —"
-      .. " enforced by spawn_wait.",
+      .. " enforced by spawn_wait. Set report_calls to collect a dispatcher report for named tools during"
+      .. " the child's initial run. Reporting grants no permissions and does not require the child to call them.",
     input_schema = {
       type = "object",
       properties = {
@@ -158,6 +159,12 @@ function M.register_spawn()
           type = "array",
           items = { type = "string" },
           description = "Restrict the child to these tool names (each must be a registered tool).",
+        },
+        report_calls = {
+          type = "array",
+          items = { type = "string" },
+          minItems = 1, maxItems = 32, uniqueItems = true,
+          description = "Track these distinct parent-visible tools during the initial child run.",
         },
         readonly = { type = "boolean", description = "Allow reads, watch/unwatch on any agent and parent messaging; deny other writes." },
         allow = {
@@ -291,6 +298,8 @@ local function spawn(input, ctx, transaction)
     readonly = input.readonly and true or nil,
     tools = (type(input.tools) == "table" and #input.tools > 0) and input.tools or nil,
   }
+  local reports = require("straps.call_report")
+  local record = reports.prepare(ctx.bufnr, input.report_calls)
   local child = transaction and transaction.construct(child_options) or state.new_session(child_options)
   vim.b[child].straps_spawn_depth = depth + 1
   vim.b[child].straps_max_turns = math.floor(tonumber(input.max_turns) or 24)
@@ -376,14 +385,15 @@ end
   state.append_text(child, header)
 
   if transaction then transaction.attach(child) end
-  loop.start(child, { source = "agent" })
+  if record then reports.bind(child, record) end
+  loop.start(child, { source = "agent", call_report = record })
   -- If the parent run is cancelled before the matching spawn_wait, nothing
   -- else would stop this child; register a cancel handler so it is not
   -- orphaned (spawn_wait installs its own for the wait window).
   if ctx and ctx.on_cancel then
     ctx.on_cancel(function()
       pcall(function()
-        if vim.api.nvim_buf_is_valid(child) and loop.running(child) then
+        if vim.api.nvim_buf_is_valid(child) and (not record or reports.active(record)) and loop.running(child) then
           loop.stop(child)
         end
       end)
@@ -451,7 +461,8 @@ end
       .. " at spawn) is enforced here; a child that overruns is stopped and"
       .. " reported as timed out. Cancelling the parent run stops every"
       .. " outstanding child. Returns one section per child: its handle, task,"
-      .. " status (finished/timed out), and its final answer text. Collecting a"
+      .. " status, and its final answer text. For report_calls children, the answer and dispatcher report"
+      .. " describe the initial run, even if the child starts again. Collecting an ordinary"
       .. " child here is what silences its completion notice, so a child that"
       .. " already finished is reported once, not twice. A message arriving for"
       .. " this session (from the user, a peer, a child, or the harness) ends the"
@@ -474,6 +485,7 @@ end
 return function(input, ctx)
   local state = require("straps.state")
   local loop = require("straps.loop")
+  local reports = require("straps.call_report")
 
   local bufs = input.buffers
   if type(bufs) ~= "table" or #bufs == 0 then
@@ -481,14 +493,17 @@ return function(input, ctx)
   end
   -- Normalize + validate: only wait on live buffers that this session spawned
   -- (straps_parent == us). Unknown/invalid handles are reported, never awaited.
-  local children, bad = {}, {}
+  local children, records, waiting, bad = {}, {}, {}, {}
   for _, b in ipairs(bufs) do
     local child = math.floor(tonumber(b) or -1)
     local ok_valid = child >= 0 and vim.api.nvim_buf_is_valid(child)
     local parent
     if ok_valid then pcall(function() parent = vim.b[child].straps_parent end) end
-    if ok_valid and parent == ctx.bufnr then
+    local record, foreign = reports.lookup(ctx.bufnr, child)
+    if ok_valid and (record or (not foreign and parent == ctx.bufnr)) then
       children[#children + 1] = child
+      records[child] = record
+      if not record or reports.active(record) then waiting[#waiting + 1] = child end
     else
       bad[#bad + 1] = child
     end
@@ -514,14 +529,22 @@ return function(input, ctx)
   -- queued a notice that this result is about to make redundant. A notice that
   -- already drained into the transcript is out of reach; fn.spawn_notice's text
   -- tells the agent to ignore a notice it has already collected.
-  for _, c in ipairs(children) do
-    pcall(function() vim.b[c].straps_spawn_claimed = true end)
+  local function in_run(child)
+    return not records[child] or reports.active(records[child])
   end
+  local function claim(child, value)
+    if records[child] then
+      records[child].claimed = value
+    else
+      pcall(function() vim.b[child].straps_spawn_claimed = value end)
+    end
+  end
+  for _, c in ipairs(waiting) do claim(c, true) end
   pcall(function()
     local queue = vim.b[ctx.bufnr].straps_steering
     if type(queue) ~= "table" or #queue == 0 then return end
     local prefixes = {}
-    for _, c in ipairs(children) do
+    for _, c in ipairs(waiting) do
       prefixes[#prefixes + 1] = ("[straps] subagent buffer %d: "):format(c)
     end
     local kept = {}
@@ -556,10 +579,10 @@ return function(input, ctx)
     pcall(function() queue = vim.b[ctx.bufnr].straps_steering end)
     return type(queue) == "table" and #queue > 0
   end
-  if #children > 0 then
+  if #waiting > 0 then
     ctx.await(function(resolve)
       local starts = {}
-      for _, c in ipairs(children) do
+      for _, c in ipairs(waiting) do
         -- Deadline is measured from the child's spawn (straps_spawn_started_ms),
         -- so time the parent spent working before calling spawn_wait counts
         -- against the child's timeout. Fall back to now if the stamp is missing.
@@ -569,8 +592,8 @@ return function(input, ctx)
       end
       local function poll()
         local pending = false
-        for _, c in ipairs(children) do
-          if loop.running(c) then
+        for _, c in ipairs(waiting) do
+          if in_run(c) and loop.running(c) then
             local limit = 600000
             pcall(function() limit = vim.b[c].straps_spawn_timeout_ms or 600000 end)
             if vim.uv.now() - starts[c] >= limit then
@@ -592,7 +615,10 @@ return function(input, ctx)
       end
       if ctx.on_cancel then
         ctx.on_cancel(function()
-          for _, c in ipairs(children) do pcall(loop.stop, c) end
+          for _, c in ipairs(waiting) do
+            if in_run(c) then pcall(loop.stop, c) end
+            if records[c] then claim(c, nil) end
+          end
         end)
       end
       poll()
@@ -627,7 +653,9 @@ return function(input, ctx)
   -- notifies again. From the settle tick to the return there is no await, so a
   -- child judged still running here cannot reach hook.on_run_end before its
   -- claim is released: its completion notice is pushed when it finishes.
-  local out, still = {}, {}
+  local out, still, summaries = {}, {}, {}
+  local stop_pending = false
+  for _, c in ipairs(waiting) do claim(c, nil) end
   for _, child in ipairs(children) do
     -- A child buffer wiped during the wait makes nvim_buf_get_name raise,
     -- which would abort the whole call and lose the answers of its live
@@ -637,18 +665,23 @@ return function(input, ctx)
     local where = nm ~= "" and vim.fn.fnamemodify(nm, ":~:.") or ("buffer " .. child)
     local task = ""
     pcall(function() task = vim.b[child].straps_task or "" end)
-    pcall(function() vim.b[child].straps_spawn_claimed = nil end)
-    if not timed_out[child] and woken and loop.running(child) then
+    local record = records[child]
+    if not timed_out[child] and woken and in_run(child) and loop.running(child) then
       still[#still + 1] = child
       out[#out + 1] = ("## subagent (buffer %d) — still running\ntask: %s\ntranscript: %s")
         :format(child, task ~= "" and task or "(none)", where)
     else
-      local answer = answer_of(child)
+      local answer = record and (record.answer or "") or answer_of(child)
       local status = timed_out[child] and "timed out (stopped)" or "finished"
+      if record and record.status == "unavailable" then status = "initial run unavailable" end
+      if timed_out[child] and record and reports.active(record) then
+        status, stop_pending = "timed out (stop pending)", true
+      end
       out[#out + 1] = ("## subagent (buffer %d) — %s\ntask: %s\ntranscript: %s\n\n%s")
         :format(child, status, task ~= "" and task or "(none)", where,
           answer ~= "" and answer or "(no final answer text)")
     end
+    if record then summaries[#summaries + 1] = ("## buffer %d\n%s\n"):format(child, reports.render(record)) end
   end
   for _, b in ipairs(bad) do
     out[#out + 1] = ("## buffer %d — not a subagent of this session (skipped)"):format(b)
@@ -660,8 +693,9 @@ return function(input, ctx)
       .. " this result. Still running: buffer(s) %s. Call spawn_wait{ buffers = { %s } } again to keep"
       .. " waiting, or keep working; each still-running child sends a completion notice when it ends.")
       :format(table.concat(list, ", "), table.concat(list, ", ")))
-    if ctx.forget_call then pcall(ctx.forget_call, "spawn_wait", input) end
   end
+  if (#still > 0 or stop_pending) and ctx.forget_call then pcall(ctx.forget_call, "spawn_wait", input) end
+  if #summaries > 0 then table.insert(out, 1, table.concat(summaries, "\n")) end
   return table.concat(out, "\n\n")
 end
 ]==],
@@ -1466,6 +1500,9 @@ return function(ctx, reason)
   local claimed
   pcall(function() claimed = vim.b[child].straps_spawn_claimed end)
   if claimed then return end
+  local reports = require("straps.call_report")
+  local record = reports.lookup(parent, child)
+  if record and record.claimed and reports.matches(record, ctx) then return end
 
   local registry = require("straps.registry")
   local ok_body, body = pcall(registry.try_call, "fn.spawn_notice", child, reason)

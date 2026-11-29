@@ -5,6 +5,7 @@
 -- Storage is private to this module. Callers see read-only copies of entries
 
 local M = {}
+local reports = require("straps.call_report")
 
 -- name -> { name, kind, doc, input_schema, source, fn, version, seq, scope }
 -- This is the GLOBAL scope. scope on an entry is the owning bufnr, or nil
@@ -797,15 +798,23 @@ local function gate_tool(name, input, ctx, opts)
   if not ok then invalidate(refused) error(refused, 0) end
   if refused then invalidate(reason) return false, reason end
 
-  local function run(run_ctx)
+  local function run(run_ctx, attempt)
+    local function denied(reason, fallback)
+      invalidate(reason)
+      if attempt then
+        local current = resolve_in(scope, full)
+        reports.refuse(attempt, current and current.identity)
+      end
+      return false, reason or fallback
+    end
     if used then error("straps.registry: gate result already used", 0) end
     local valid_ok, valid_reason = immediate(valid, run_ctx)
-    if not valid_ok then used = true invalidate(valid_reason) return false, valid_reason end
+    if not valid_ok then return denied(valid_reason) end
     if authorization and authorization.consume then
       local consumed, why = immediate(authorization.consume, handle)
-      if not consumed then used = true invalidate(why) return false, why or "consent unavailable" end
+      if not consumed then return denied(why, "consent unavailable") end
       local still_valid, changed = immediate(valid, run_ctx)
-      if not still_valid then used = true invalidate(changed) return false, changed end
+      if not still_valid then return denied(changed) end
     end
     used = true
     local co = current_co()
@@ -827,7 +836,9 @@ local function gate_tool(name, input, ctx, opts)
     local outer_call = executing_calls[co]
     executing_calls[co] = authorization and { name = name, session = session, input = data_copy(frozen),
       valid = function() return valid(run_ctx, true) end } or nil
+    local matched = attempt and reports.body(attempt, entry.identity)
     local ok_run, raw = pcall(entry.fn, frozen, run_ctx or ctx)
+    if matched then reports.outcome(attempt, ok_run and "returned" or "raised") end
     executing_calls[co] = outer_call
     body_families[co] = outer_family
     active = scope_before
@@ -837,7 +848,7 @@ local function gate_tool(name, input, ctx, opts)
     end
     executing_name[co] = outer
     if handle then calls[handle] = nil end
-    return ok_run, raw
+    return ok_run, raw, matched and attempt or nil
   end
   return true, nil, run
 end
@@ -860,14 +871,18 @@ function M.gate_tool(name, input, ctx, opts)
   local binding = inherited or { session = ctx and ctx.bufnr or active, ctx = ctx, cancelled = ctx and ctx.cancelled }
   local allowed, why, run = bound_call(binding, gate_tool, name, input, ctx, opts)
   if not allowed then return false, why end
-  return true, nil, function(run_ctx)
+  return true, nil, function(run_ctx, attempt)
     local current, inherited_reason = inherited_binding(run_ctx)
-    if inherited_reason then return false, inherited_reason end
+    if inherited_reason then
+      if attempt then reports.refuse(attempt) end
+      return false, inherited_reason
+    end
     if current and (current.session ~= binding.session or current.cancelled ~= binding.cancelled) then
+      if attempt then reports.refuse(attempt) end
       return false, "execution context changed"
     end
     local body_binding = { session = binding.session, ctx = run_ctx or ctx, cancelled = binding.cancelled }
-    return bound_call(body_binding, run, run_ctx)
+    return bound_call(body_binding, run, run_ctx, attempt)
   end
 end
 
@@ -882,7 +897,7 @@ function M.after_guards(name, input, result, ok, ctx)
       if #orig > 200 then orig = require("straps.state").utf8_cut(orig, 200) end
       block = block .. " (tool had already failed: " .. orig .. ")"
     end
-    return block, false
+    return block, false, true
   end
   return replaced, ok
 end

@@ -131,6 +131,8 @@ When output arrives while you are away from a transcript or at its composer, `â”
 
 Straps renders the transcript as a conversation and folds tool calls, harness notices, and agent messages by default. Switching buffers or splits configures transcript folds in each window while preserving existing windows' open and closed folds. A transcript opened with `:edit` or `:buffer` renders the same way. The underlying text remains visible with `:setlocal conceallevel=0`, which stays set when you switch windows, split, or show the session again; Reloading the buffer (`:edit!`, or `autoread` after another program writes the file) restores the rendered view.
 
+If output arrives while you type in the draft or a picker, Straps refreshes its transcript folds when you leave Insert or Replace mode. The refresh keeps existing fold choices.
+
 Closed tool folds show a muted chevron and tool name, then any status or count recorded on the result marker, then the target when known. A target too wide for the window loses its middle to `â€¦`, and the fold drops it when the name, status and count leave no room. Failures use diagnostic error color. Straps does not infer status or counts from output text.
 Open a tool fold with `zo` to see a muted left bracket beside its output. The bracket leaves prose and yanked text unchanged. Set `render = false` to turn it off with the rest of transcript rendering.
 

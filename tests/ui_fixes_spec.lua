@@ -281,6 +281,94 @@ io.stdout:write("folds restored")
   assert.are.equal("folds restored", res.stdout)
 end)
 
+for _, case in ipairs({
+  { name = "draft", enter = "i", leave = "<Esc>" },
+  { name = "replace", enter = "R", leave = "<Esc>" },
+  { name = "picker", enter = "i", leave = "<C-C>" },
+}) do
+  it("live_fold_repair: " .. case.name, function()
+    local script = vim.fn.tempname() .. ".lua"
+    local source = ([=[
+vim.opt.runtimepath:prepend(%q)
+require('straps').config.render = false
+local s, ui, a = require('straps.state'), require('straps.ui'), vim.api
+local b = a.nvim_create_buf(false, true)
+local origin = a.nvim_get_current_win()
+a.nvim_win_set_buf(origin, b)
+a.nvim_buf_set_lines(b, 0, -1, false, {
+  '%%%%[straps:system]%%%%', 'system', '%%%%[straps:user]%%%%', 'first',
+  '%%%%[straps:tool_use]%%%%', '{}', '%%%%[straps:tool_result]%%%%', 'old result',
+  '%%%%[straps:assistant]%%%%', 'reply', '%%%%[straps:user]%%%%', 'second', '%%%%[straps:assistant]%%%%', 'reply',
+})
+vim.bo[b].filetype = 'straps'
+ui.apply_fold_opts(b)
+s.open_draft(b)
+local level = %q == 'draft' and 0 or 1
+vim.wo[origin][0].foldlevel = level
+if level == 0 then vim.cmd('1foldopen') else vim.cmd('5foldclose') end
+local input = origin
+local reader
+if %q == 'picker' then
+  require('straps.outline').toggle()
+  reader = a.nvim_get_current_win()
+  assert(vim.wo[reader].foldmethod == 'manual', 'outline reader missing')
+  input = a.nvim_open_win(a.nvim_create_buf(false, true), true, {
+    relative = 'editor', row = 1, col = 1, width = 20, height = 1,
+  })
+else
+  a.nvim_win_set_cursor(origin, { a.nvim_buf_line_count(b), 0 })
+end
+local marker = s.transcript_end(b) + 2
+local enter, leave = %q, %q
+local function check(ok, msg)
+  if ok then return end
+  io.stderr:write(msg .. '\n')
+  vim.cmd('cquit')
+end
+local function after_input(fn)
+  vim.defer_fn(function()
+    local ok, err = pcall(fn)
+    check(ok, tostring(err))
+  end, 20)
+end
+a.nvim_input(enter .. 'before')
+after_input(function()
+  assert(a.nvim_get_mode().mode == enter, 'append did not run in requested input mode')
+  s.append(b, 'tool_use', nil, '{}')
+  s.append(b, 'tool_result', nil, 'result')
+  a.nvim_input('after' .. leave)
+  after_input(function()
+    assert(a.nvim_get_current_win() == input, 'input focus changed')
+    assert(a.nvim_get_mode().mode == 'n', 'input mode did not exit')
+    assert(s.draft_text(b) == (reader and '' or 'beforeafter'), 'draft contents changed')
+    if reader then
+      a.nvim_win_call(reader, function()
+        assert(vim.wo.foldmethod == 'manual' and vim.fn.foldclosed(4) == 3, 'outline fold changed')
+      end)
+    end
+    a.nvim_win_call(origin, function()
+      assert(vim.fn.foldlevel(marker + 4) == 1, 'new tool output has no fold')
+      assert(vim.wo.foldlevel == level, 'foldlevel changed')
+      if level == 0 then
+        assert(vim.fn.foldclosed(2) == -1, 'manually opened fold closed')
+      else
+        assert(vim.fn.foldclosed(8) == 5, 'manually closed fold opened')
+      end
+      if vim.fn.foldclosed(marker + 4) == -1 then vim.cmd(marker .. 'foldclose') end
+      assert(vim.fn.foldclosed(marker + 4) == marker, 'tool output cannot be collapsed')
+    end)
+    vim.cmd('qa!')
+  end)
+end)
+]=]):format(root, case.name, case.name, case.enter, case.leave)
+    vim.fn.writefile(vim.split(source, "\n"), script)
+    local res = vim.system({ vim.env.NVIM_PROG or vim.v.progpath, "--headless", "-u", "NONE",
+      "-c", "luafile " .. vim.fn.fnameescape(script) }, { text = true, timeout = 5000 }):wait()
+    vim.fn.delete(script)
+    assert.are.equal(0, res.code, res.stderr)
+  end)
+end
+
 it("6: gf fallback failure is reported, not swallowed", function()
   local b = session_in_split()
   vim.api.nvim_buf_set_lines(b, -1, -1, false, { "no_such_file_qq.txt" })
@@ -838,7 +926,7 @@ describe("hand-opened transcripts render", function()
     assert.are.equal(2, out.cl)
   end)
 
-  it("render = false: :edit and show_session call fn.render 0 times and attaches no listener", function()
+  it("render = false: :edit and show_session call fn.render 0 times after open and edits", function()
     local out = child("setup_first", {
       "require('straps').config.render = false",
       "_G.renders = 0",

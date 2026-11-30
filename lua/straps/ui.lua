@@ -2949,11 +2949,54 @@ function M.map_navigation(bufnr)
 end
 
 local fold_lifecycle = false
+local fold_expr = "v:lua.require'straps.ui'.foldexpr(v:lnum)"
+local fold_attached, fold_pending = {}, {}
+
+local function editing_mode(mode)
+  return mode:match("^[iR]") ~= nil
+end
+
+local function attach_fold_updates(bufnr)
+  if fold_attached[bufnr] then return end
+  fold_attached[bufnr] = vim.api.nvim_buf_attach(bufnr, false, {
+    on_lines = function(_, buf, _, first)
+      if editing_mode(vim.api.nvim_get_mode().mode) then
+        local draft = require("straps.state").draft_row(buf)
+        if not draft or first <= draft then fold_pending[buf] = true end
+      end
+    end,
+    on_detach = function(_, buf)
+      fold_attached[buf], fold_pending[buf] = nil, nil
+    end,
+  })
+end
+
+local function refresh_pending_folds()
+  if editing_mode(vim.api.nvim_get_mode().mode) then return end
+  for buf in pairs(fold_pending) do
+    fold_pending[buf] = nil
+    local last = vim.api.nvim_buf_line_count(buf)
+    for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+      if vim.wo[win].foldmethod == "expr" and vim.wo[win].foldexpr == fold_expr then
+        vim._foldupdate(win, 0, last)
+      end
+    end
+  end
+end
 
 local function register_fold_lifecycle()
   if fold_lifecycle then return end
   fold_lifecycle = true
   local group = vim.api.nvim_create_augroup("StrapsFoldOptions", { clear = true })
+  vim.api.nvim_create_autocmd("ModeChanged", {
+    group = group,
+    callback = function()
+      local event = vim.v.event
+      if next(fold_pending) and editing_mode(event.old_mode) and not editing_mode(event.new_mode) then
+        vim.schedule(refresh_pending_folds)
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
     group = group,
     callback = function(ev)
@@ -2971,13 +3014,13 @@ function M.apply_fold_opts(bufnr, target_win)
   local expanded = ok and type(straps) == "table" and straps.config
     and straps.config.tools_expanded
   local render_on = not (ok and type(straps) == "table" and straps.config and straps.config.render == false)
-  local expr = "v:lua.require'straps.ui'.foldexpr(v:lnum)"
   local outline = package.loaded["straps.outline"]
   for _, win in ipairs(target_win and { target_win } or vim.fn.win_findbuf(bufnr)) do
     if not (outline and outline.owns_folds(win, bufnr)) then
-      local first = vim.wo[win].foldexpr ~= expr
+      attach_fold_updates(bufnr)
+      local first = vim.wo[win].foldexpr ~= fold_expr
       if vim.wo[win].foldmethod ~= "expr" then vim.wo[win][0].foldmethod = "expr" end
-      if first then vim.wo[win][0].foldexpr = expr end
+      if first then vim.wo[win][0].foldexpr = fold_expr end
       local text = "v:lua.require'straps.ui'.foldtext()"
       if vim.wo[win].foldtext ~= text then vim.wo[win][0].foldtext = text end
       if first then

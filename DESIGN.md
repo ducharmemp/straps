@@ -3008,6 +3008,7 @@ Existing suites must all still pass.
   `foldlevel=0` closes those folds. Ordinary user and assistant turns remain open.
   Lines below the transcript are level 0, including the separator when present.
   A marker line quoted or pasted into the draft opens no fold there.
+  Neovim can skip expression-fold updates during Insert or Replace mode, even when a picker has focus. A transcript buffer listener records edits in those modes whether rendering is enabled or disabled. On leaving those modes, Straps refreshes each affected window that uses its fold expression via `vim._foldupdate`, preserving existing fold choices. The refresh includes the entire transcript because editing a notice body can change the fold at its preceding marker.
 - Session window options, set with the fold options: `fillchars` `fold: ` (closed
   folds fill with blanks), `linebreak`, `breakindent` and `breakindentopt=list:-1`,
   so a wrapped list item continues under its text. Buffer options from

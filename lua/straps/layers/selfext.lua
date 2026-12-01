@@ -100,14 +100,18 @@ end
       .. " ('when to load this'); input_schema (optional, tools only) — JSON"
       .. " Schema for the tool's input, passed as a JSON-encoded STRING (e.g."
       .. " '{\"type\":\"object\",\"properties\":{...},\"required\":[...]}');"
+      .. " read and write (optional booleans, tools only) control batch scheduling."
+      .. " Set read=true for a tool safe to run alongside other reads. Set write=true"
+      .. " to keep its batch serial even if read=true. Unflagged custom tools run"
+      .. " serially. Neither flag grants permission;"
       .. " source (required) — for tool/hook/fn, Lua source whose chunk returns"
       .. " function(input, ctx); for skills, the prose body itself (no Lua);"
       .. " scope (optional, default 'session') —"
       .. " 'session' entries exist only for THIS session (and its subagents),"
-      .. " shadow any global entry of the same name, and vanish when the"
-      .. " session closes; 'global' affects every session in this Neovim —"
-      .. " use it only when the user asked for that. Persist an entry across"
-      .. " Neovim restarts by appending its registry_get rendering to"
+      .. " and shadow any global entry of the same name. A top-level file-backed session can"
+      .. " restore its own saved tools on resume. Other session extensions expire."
+      .. " 'global' affects every session in this Neovim — use it only when the user asked"
+      .. " for that. For reuse across sessions, append the registry_get rendering to"
       .. " .straps.lua. Returns 'defined <name> v<version> (scope)'.",
     input_schema = {
       type = "object",
@@ -116,6 +120,8 @@ end
         kind = { type = "string", enum = { "tool", "hook", "fn", "skill" }, description = "Entry kind." },
         doc = { type = "string", description = "Description; for tools the LLM-facing tool description, for skills the one-line load trigger." },
         input_schema = { type = "string", description = "JSON Schema for tool input, as a JSON string (tools only)." },
+        read = { type = "boolean", description = "Tool can overlap other reads unless write=true (tools only)." },
+        write = { type = "boolean", description = "Run the batch serially, even if read=true (tools only)." },
         source = { type = "string", description = "tool/hook/fn: Lua source whose chunk returns function(input, ctx). skill: the prose body itself." },
         scope = { type = "string", enum = { "session", "global" }, description = "Entry scope (default 'session')." },
       },
@@ -143,17 +149,17 @@ return function(input, ctx)
   if input.scope == "global" then
     opts = { scope = "global" }
   end
-  -- Default (no scope / "session"): registry.define writes to the active
-  -- session scope — invisible to other sessions, gone when this one closes.
-  local entry = registry.define({
+  local entry = registry.define_agent({
     name = input.name,
     kind = kind,
     doc = input.doc,
     input_schema = schema,
+    read = input.read,
+    write = input.write,
     source = input.source,
   }, opts)
   local result = "defined " .. entry.name .. " v" .. tostring(entry.version)
-    .. (entry.scope and " (session scope — shadows global, dies with this session)"
+    .. (entry.scope and " (session scope — shadows global)"
       or " (global scope — all sessions)")
   -- Warn (never refuse) when new tool/hook/fn source appears to block Neovim's
   -- main loop: :wait()/vim.wait/vim.fn.system freeze the transcript and

@@ -80,6 +80,9 @@ function M.install_contextual(adapter)
   contextual = captured
 end
 
+function M.contextual_enabled()
+  return contextual ~= nil
+end
 function M.install_human_operations(consumer)
   assert(not human_installed and registry.trusted_setup_allowed(), "human operation setup sealed")
   assert(type(consumer) == "function", "human operation consumer required")
@@ -210,6 +213,7 @@ local pair_turn
 local function crashed(bufnr, run, err)
   if run and run.fail then return run.fail(err) end
   if run then
+    if run.image then run.image.revoke(); run.image = nil end
     reports.finish(bufnr, run)
     run.done = true
     finish_family(run)
@@ -340,6 +344,11 @@ local function new_ctx(bufnr, run)
   return ctx
 end
 
+local function parallel_policies_current()
+  return registry.is_default("fn.starts_segment") and registry.is_default("fn.capability")
+end
+
+local STALE_POLICY = "parallel scheduling policy changed"
 -- The model-origin gate: hook.confirm, then the before_tool fan-out. Passed
 -- to registry.gate_tool as opts.confirm so it runs AFTER the before-guards.
 local function confirm_then_before_tool(name, input, ctx, call_id)
@@ -352,17 +361,28 @@ local function confirm_then_before_tool(name, input, ctx, call_id)
 end
 
 -- Stage 1 of a tool_use block: before-guards -> confirm -> before_tool.
--- Returns allowed, reason, run (run executes the gated entry exactly once).
-local function gate_tool(ctx, block, attempt)
+-- An allowed gate can be run once or discarded before execution.
+local function gate_tool(ctx, block, attempt, classified_identity)
   if rejected_tool_inputs[block] then
     if attempt then reports.refuse(attempt) end
     return false, rejected_tool_inputs[block]
   end
-  local allowed, reason, execute = registry.gate_tool(block.name, block.input or {}, ctx, {
+  if classified_identity then
+    if not parallel_policies_current() then
+      if attempt then reports.refuse(attempt) end
+      return false, STALE_POLICY
+    end
+    local entry = registry.get("tool." .. block.name)
+    if not entry or entry.identity ~= classified_identity then
+      if attempt then reports.refuse(attempt) end
+      return false, "tool definition changed"
+    end
+  end
+  local allowed, reason, execute, discard = registry.gate_tool(block.name, block.input or {}, ctx, {
     confirm = function(name, input, gate_ctx) return confirm_then_before_tool(name, input, gate_ctx, block.id) end,
   })
   if attempt and not allowed then reports.refuse(attempt) end
-  return allowed, reason, execute
+  return allowed, reason, execute, discard
 end
 
 local function normalize_result(ok, result)
@@ -569,8 +589,6 @@ replay = function(description, current_ctx, fresh_gate)
   end, true)
 end
 
--- Builtin read-only tools whose effects are safe to overlap when the model
--- sends a batch. Writes and user-interaction/presentation tools stay serial.
 local PARALLEL_READONLY = {
   read_file = true, glob = true, tree = true, path_info = true, grep = true,
   registry_list = true, registry_get = true, skill = true,
@@ -583,12 +601,18 @@ local PARALLEL_READONLY = {
   context = true, help_search = true, agents = true, models = true,
 }
 
-local function all_parallel_readonly(blocks)
-  if #blocks < 2 then return false end
-  for _, block in ipairs(blocks) do
-    if not PARALLEL_READONLY[block.name] then return false end
+local function parallel_identities(blocks)
+  if #blocks < 2 or not parallel_policies_current() then return end
+  local identities = {}
+  for i, block in ipairs(blocks) do
+    local name = "tool." .. block.name
+    local entry = registry.get(name)
+    if not entry or entry.write == true or entry.segment_break or entry.capability == "define"
+      or block.name == "registry_define" or block.name == "eval_lua" then return end
+    if entry.read ~= true and not (entry.read == nil and PARALLEL_READONLY[block.name] and registry.is_default(name)) then return end
+    identities[i] = entry.identity
   end
-  return true
+  return identities
 end
 
 local function child_ctx(parent_ctx, bufnr, finish, run)
@@ -914,7 +938,7 @@ local function run_turns(bufnr, ctx, run)
     -- from the first edit onward (tools+system survive) — so it must be COARSE:
     -- a growth guard stops it re-firing every turn (which would blow the cache
     -- every turn) when keep_turns content alone already sits above the limit.
-    if not require("straps.context_management").enabled(bufnr)
+    if not run.image and not require("straps.context_management").enabled(bufnr)
       and not require("straps.context_management").has_pending(bufnr)
       and (type(cfg.auto_compact_tokens) == "number" or type(cfg.auto_compact_bytes) == "number") then
       local bytes = vim.api.nvim_buf_get_offset(bufnr, vim.api.nvim_buf_line_count(bufnr))
@@ -953,6 +977,10 @@ local function run_turns(bufnr, ctx, run)
       error("nothing to send — " .. (nothing_to_send(bufnr) or "empty transcript"), 0)
     end
     log(bufnr, { ev = "turn", turn = turn, messages = #parsed.messages })
+    if turn == 1 then
+      require("straps.session_tools").restore(bufnr, ctx, confirm_then_before_tool)
+      if run.cancelled then return cancelled_note() end
+    end
     local tools = registry.call("fn.build_tools")
 
     -- Model awareness rides in the REQUEST's system text, never the
@@ -977,7 +1005,10 @@ local function run_turns(bufnr, ctx, run)
     -- into it via ctx.emit/state.append_text. Empty text is dropped by parse.
     local request = { system = system, messages = parsed.messages, tools = tools }
     local allowance = {}
-    if require("straps.context_management").enabled(bufnr) then
+    if run.image then
+      assert(not require("straps.context_management").has_pending(bufnr), "PNG submission cannot use pending retrieval")
+      run.image.check(request)
+    elseif require("straps.context_management").enabled(bufnr) then
       local manager = require("straps.context_management")
       local ok_boundary, result = pcall(manager.boundary, bufnr, ctx, run, tools, note, allowance)
       local terminal = manager.transaction_status(bufnr)
@@ -998,8 +1029,9 @@ local function run_turns(bufnr, ctx, run)
       error(capture_status.error or "could not capture pending retrieval", 0)
     end
     state.append(bufnr, "assistant", nil, "")
+    if run.image then run.image.marked() end
     local recovery
-    if management.enabled(bufnr) then
+    if not run.image and management.enabled(bufnr) then
       recovery = management.capture_recovery(bufnr, ctx, tools, note, allowance)
     end
     progress(bufnr, ctx, { type = "thinking", turn = turn, max = max_turns }, "thinking")
@@ -1014,7 +1046,15 @@ local function run_turns(bufnr, ctx, run)
       stream.sources = evidence.sources(request)
     end
     capture_evidence()
-    local dispatched, resp = pcall(registry.call, "fn.provider", request, ctx)
+    local dispatched, resp
+    if run.image then
+      local image = run.image
+      dispatched, resp = pcall(image.dispatch, request, ctx)
+      image.revoke()
+      run.image = nil
+    else
+      dispatched, resp = pcall(registry.call, "fn.provider", request, ctx)
+    end
     if not dispatched and recovery and not run.cancelled and not run.provider_emitted
       and type(resp) == "table" and rawget(resp, "kind") == "context_overflow"
       and rawget(resp, "rejected") == true and rawget(resp, "response_started") == false
@@ -1103,7 +1143,8 @@ local function run_turns(bufnr, ctx, run)
     -- that mixes fresh work with an idempotent re-read (a legitimate pattern)
     -- is not mistaken for spinning.
     local n_calls, n_errors, any_repeat, any_new, last_error = 0, 0, false, false, nil
-    if all_parallel_readonly(tool_blocks) then
+    local identities = parallel_identities(tool_blocks)
+    if identities then
       local jobs, pending, resolve_batch = {}, 0, nil
       -- Gate every block first, on the run coroutine (a before-guard may
       -- await), so no job starts until the whole batch has passed the gate.
@@ -1117,12 +1158,12 @@ local function run_turns(bufnr, ctx, run)
           jobs[i] = { done = true, ok = false, result = "run cancelled before this tool executed", ms = 0 }
         else
           local attempt = reports.attempt(bufnr, run, block)
-          local allowed, reason, gated_run = gate_tool(ctx, block, attempt)
+          local allowed, reason, gated_run, discard = gate_tool(ctx, block, attempt, identities[i])
           if not allowed then
             jobs[i] = { done = true, ok = false, result = reason, ms = 0 }
           else
             pending = pending + 1
-            jobs[i] = { done = false, run = gated_run, attempt = attempt }
+            jobs[i] = { done = false, run = gated_run, discard = discard, attempt = attempt }
           end
         end
       end
@@ -1136,7 +1177,12 @@ local function run_turns(bufnr, ctx, run)
       end
       for i, block in ipairs(tool_blocks) do
         local job = jobs[i]
-        if not job.done then
+        if not job.done and not parallel_policies_current() then
+          job.discard(STALE_POLICY)
+          reports.refuse(job.attempt)
+          job.done, job.ok, job.result, job.ms = true, false, STALE_POLICY, 0
+          pending = pending - 1
+        elseif not job.done then
           job.started = vim.uv.hrtime()
           local function finish(ok, result, matched)
             if job.done then return end
@@ -1326,6 +1372,7 @@ function M.start(bufnr, opts)
   if source == "user" then M.note_user_activity(bufnr) end
 
   local run = { cancelled = false, cancel_fns = {}, await_seq = 0, done = false, turns = 0 }
+  run.image = require("straps.images").begin(bufnr, type(opts) == "table" and opts.image_ticket)
   runs[bufnr] = run
   reports.start(bufnr, run, type(opts) == "table" and opts.call_report or nil)
   local ctx = new_ctx(bufnr, run)
@@ -1349,6 +1396,7 @@ function M.start(bufnr, opts)
 
   local co = coroutine.create(function()
     local ok, ret = pcall(run_turns, bufnr, ctx, run)
+    if run.image then run.image.revoke(); run.image = nil end
     flush_emissions(bufnr, run, true)
     run.done = true
     finish_family(run)
@@ -1405,6 +1453,7 @@ end
 --- The run notices between turns / tool calls and ends with a note.
 function M.stop(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
+  require("straps.images").cancel(bufnr)
   if transaction_faults[bufnr] then return end
   local run = runs[bufnr]
   local pending = operations[bufnr]

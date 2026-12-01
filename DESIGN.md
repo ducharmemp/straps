@@ -15,6 +15,8 @@ Three invariants (do not violate):
    and capability ceilings live in private core state. Editing transcript text
    or buffer variables cannot adopt instructions or grant authority. Core owns
    the private records' invalidation and retirement across task/session lifetimes.
+   PNG attachments use a separate private record. A human provides a file path or invokes an optional capture command, then approves one submission to one destination. File paths never select a capture source. Core exposes no model tool for desktop capture. Only that submission can consume the bytes. The transcript keeps a text receipt; parsing, copying, or reopening the receipt cannot recover pixels. Provider preparation, context management, and registry hooks receive no PNG payload. The native image transport does not replay a failed request.
+   Trusted startup code can call `require('straps.images').register_command(command, source, capture)` before trusted setup closes. The no-argument human command calls `capture(buf, done, valid)`. Check `valid()` before starting delayed work and before retrieving a result. On the main loop, call `done(bytes, nil, guard, label)` once for success or `done(nil, reason)` for failure. `guard()` must return true while the selected target remains valid; the label appears only in the local confirmation. Return an optional cancellation function to stop a pending picker and remove temporary output. Registering a command grants no model tool permission.
    Same-process Lua access is not an operating-system security boundary.
 2. **Everything is late-bound and redefinable.** All tools, hooks, the provider,
    and the key loop functions are entries in a registry, stored as *Lua source
@@ -108,7 +110,7 @@ end
   function; otherwise `define` raises a descriptive error and the previous entry
   (if any) is left untouched. Skills store prose source directly and expose a
   tiny function returning that prose so `call()` remains uniform. Stores
-  `{ name, kind, doc, input_schema, source, fn, version, seq }` where `version`
+  `{ name, kind, doc, input_schema, read, write, source, fn, version, seq }` where `version`
   increments on each redefine and first-define `seq` is preserved for append-only
   tool ordering. Storage (`entries`, `scopes`) is private to the module. Before
   anything is stored the `define` guard op runs (see "Tool-call guards"); a
@@ -116,7 +118,7 @@ end
   `hook.on_define` exists, call it as `(entry)` inside `pcall` (never let it
   break define). `hook.on_define` does not fire for `hook.guard.*` defines.
 - `get(name) -> copy | nil` — a detached deep copy of
-  `{ name, kind, doc, input_schema, capability, source, version, seq, scope }`.
+  `{ name, kind, doc, input_schema, capability, read, write, source, version, seq, scope }`.
   Never the compiled `fn`, and never the stored table: writes to the copy are
   inert. A readable `fn` would be a way to run a tool without the gate; a
   writable `capability` would reclassify `bash` as read-only.
@@ -132,13 +134,13 @@ end
 - `try_call(name, ...) -> nil | ...` — returns nil (no error) if the entry does
   not exist; used for optional hooks. Errors inside the fn still propagate;
   `tool.*` names follow `call`.
-- `gate_tool(name, input, ctx, opts) -> allowed, reason, run` — the gate every
+- `gate_tool(name, input, ctx, opts) -> allowed, reason, run, discard` — the gate every
   tool execution passes: binds the execution context, checks `child_permission`, runs the
   before-guards, performs contextual authorization when enabled, then calls
   `opts.confirm(name, input, ctx)` if given (the loop passes
   `hook.confirm` + the `hook.before_tool` fan-out). On `allowed`, `run(ctx) ->
   ok, raw` revalidates the call and checks `child_permission` before executing the entry
-  resolved at gate time exactly once (`pcall`'d; a second call raises). On refusal `run` is nil.
+  resolved at gate time exactly once (`pcall`'d; a second call raises). Instead of executing an allowed call, `discard(reason)` invalidates the unused authorization. On refusal `run` is nil.
   Ordinary gates bind the session and cancellation-function identity, retain the original context
   and detect changes to its `bufnr` or `cancelled` fields, and recheck the working directory,
   tool definition, and resolution-scope chain. A supplied execution context must match the bound
@@ -455,6 +457,8 @@ Sessions are durable by default: the transcript buffer is backed by a real
 file, so it survives a restart, and resume is just reopening that file. The
 transcript format is already plain text, so buffer content == file content.
 
+A `<transcript>.tools.json` sidecar stores the latest session-local tool definitions created through `registry_define`, in registry order. Only top-level, file-backed sessions write snapshots. A child cannot recover its parent's permissions after a restart. Replacing or removing a definition updates its owner's snapshot. Inheritance creates no copy. Opening the transcript executes no saved Lua. Before the first resumed request, Straps checks session authority and snapshot trust before registering tools from source. Restoring a definition does not restore its closure state or tool-call grants.
+
 - Directory: `config.session_dir` or default
   `vim.fn.stdpath("data") .. "/straps/sessions"`; mkdir -p on first use.
 - Filename: `<os.date %Y%m%d-%H%M%S>-<session_n>.straps` (the counter
@@ -631,8 +635,14 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
       block is harmless — parse omits empty text.)
    e. Append a `tool_use` block for every call in `resp.content`
       (`state.append(bufnr, "tool_use", {id=, name=}, pretty_json(input))`), then run
-      them. A batch of two or more calls that are all in `PARALLEL_READONLY` runs
-      as the parallel read-only batch (below). Every other batch runs in
+      them. A batch of two or more reads can overlap when no call requires a segment
+      boundary. A tool definition opts in with `read = true` and `write` absent or
+      false. `write = true` takes precedence. Original builtins in `PARALLEL_READONLY`
+      remain eligible; replacements do not inherit eligibility from their names.
+      Scheduling flags do not affect permission checks. Replacing `fn.starts_segment`
+      or `fn.capability` keeps batches serial so the scheduler evaluates the custom
+      policy in call order. If either policy changes during a parallel batch, the
+      scheduler refuses calls that have not started. Batches ineligible for parallel execution run in
       SEGMENTS (`run_segments`), each in four phases on the run coroutine:
       1. Gate run. For consecutive blocks, in order:
          `allowed, reason, run = registry.gate_tool(name, input, ctx, { confirm = cb })`
@@ -1930,7 +1940,7 @@ API names (registry names prefixed `tool.`):
 - `registry_list {kind?}` — names + kind + doc + version, one per line; kind is
   tool, hook, fn or skill.
 - `registry_get {name}` — returns `registry.render(name)` (full definition).
-- `registry_define {name, kind, doc?, input_schema?, source, scope?}` — calls
+- `registry_define {name, kind, doc?, input_schema?, read?, write?, source, scope?}` — calls
   `registry.define`; `input_schema` arrives as a JSON **string** (schema-of-
   schemas is a tarpit) and is decoded before define. Returns
   "defined <name> v<version>", plus a warning when tool, hook or fn source

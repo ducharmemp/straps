@@ -2,6 +2,7 @@
 :StrapsAdopt	straps.txt	/*:StrapsAdopt*
 :StrapsAgents	straps.txt	/*:StrapsAgents*
 :StrapsAsk	straps.txt	/*:StrapsAsk*
+:StrapsAttachImage	straps.txt	/*:StrapsAttachImage*
 :StrapsAuthorization	straps.txt	/*:StrapsAuthorization*
 :StrapsAuto	straps.txt	/*:StrapsAuto*
 :StrapsCompact	straps.txt	/*:StrapsCompact*
@@ -110,6 +111,7 @@ straps-config	straps.txt	/*straps-config*
 straps-config-model	straps.txt	/*straps-config-model*
 straps-context-management	straps.txt	/*straps-context-management*
 straps-contextual-authorization	straps.txt	/*straps-contextual-authorization*
+straps-desktop-capture.txt	straps-desktop-capture.txt	/*straps-desktop-capture.txt*
 straps-events	straps.txt	/*straps-events*
 straps-fn	straps.txt	/*straps-fn*
 straps-guards	straps.txt	/*straps-guards*

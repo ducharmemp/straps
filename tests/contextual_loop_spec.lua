@@ -106,9 +106,10 @@ end)
 it("binds actual parallel contexts and preserves inherited nested registry calls", function()
   local buf = session()
   controller.install_ceiling(buf, {})
+  require("straps.layers.permissions").register()
   _G.contextual_loop_children = {}
   for _, name in ipairs({ "read_file", "glob" }) do
-    define("tool." .. name, "tool", [[return function(_, ctx)
+    registry.define({ name = "tool." .. name, kind = "tool", read = true, source = [[return function(_, ctx)
       _G.contextual_loop_children[#_G.contextual_loop_children + 1] = ctx
       local registry = require('straps.registry')
       local allowed, reason, run = registry.gate_tool('sample', {}, ctx)
@@ -116,7 +117,7 @@ it("binds actual parallel contexts and preserves inherited nested registry calls
       local ok, result = run(ctx)
       assert(ok, result)
       return result
-    end]])
+    end]] })
   end
   provider({ block("read_file", "parallel-a"), block("glob", "parallel-b") })
   loop.start(buf)
@@ -415,8 +416,9 @@ local function real_coordinator()
   })
   define("hook.confirm", "hook", "return function() return true end")
   define("fn.build_tools", "fn", "return function() return {} end")
+  require("straps.layers.permissions").register()
   for _, name in ipairs({ "sample", "read_file", "glob" }) do
-    define("tool." .. name, "tool", "return function() return 'linked result' end")
+    registry.define({ name = "tool." .. name, kind = "tool", read = name ~= "sample", source = "return function() return 'linked result' end" })
   end
   local errors = {}
   for _, autocmd in ipairs(vim.api.nvim_get_autocmds({ group = "straps_loop_close", event = "BufWipeout" })) do
@@ -439,8 +441,37 @@ local function active_real_session()
   acceptance()(true)
   wait_for(function() return enqueued == 1 end)
   assert.equals("active", require("straps.authorization").snapshot(buf).status)
-  return buf, schedule, errors
+  return buf, schedule, errors, human
 end
+
+it("terminates the gated contextual record when parallel launch refuses a policy change", function()
+  local buf, _, _, human = active_real_session()
+  registry.define({ name = "tool.read_file", kind = "tool", read = true, source = [[return function(_, ctx)
+    local registry = require("straps.registry")
+    registry.define(registry.get("fn.capability"), { scope = ctx.bufnr })
+    return "policy replaced"
+  end]] })
+  provider({ block("read_file", "replace-policy"), block("glob", "refused") })
+  local next_turn, refused = _G.contextual_loop_provider, nil
+  _G.contextual_loop_provider = function(...)
+    if calls == 1 then refused = human.inspect(2) end
+    return next_turn(...)
+  end
+  loop.start(buf)
+  wait_for(function() return not loop.running(buf) end)
+  local result
+  for _, message in ipairs(state.parse(buf).messages) do
+    for _, part in ipairs(message.content) do
+      if part.type == "tool_result" and part.tool_use_id == "refused" then result = part end
+    end
+  end
+  assert.equals("tool.glob", refused.binding.definition.name)
+  assert.is_true(result.is_error)
+  assert.equals("parallel scheduling policy changed", result.content)
+  assert.is_true(refused.terminal)
+  assert.is_false(refused.execution_started)
+  assert.equals(result.content, refused.reason)
+end)
 
 it("wipes unrelated buffers without contextual lifecycle errors", function()
   local _, _, _, errors = real_coordinator()

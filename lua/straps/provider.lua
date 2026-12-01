@@ -741,7 +741,7 @@ local ANTHROPIC_MESSAGES_SRC = [==[
 --   label         names the backend in errors
 -- provider.effort_applies judges the effort for ctx.provider (default
 -- "anthropic").
-return function(req, ctx, opts)
+return function(req, ctx, opts, image)
   local registry = require("straps.registry")
   local ok_straps, straps = pcall(require, "straps")
   local config = (ok_straps and type(straps) == "table" and rawget(straps, "config")) or {}
@@ -935,13 +935,13 @@ return function(req, ctx, opts)
   end
   local prepared = { body = body, provider = effort_provider, model = model_id, model_entry = model_entry,
     output_reserve = body.max_tokens, route = effort_provider }
-  local calibration = require("straps.context_management").enabled(ctx and ctx.bufnr)
+  local calibration = not image and require("straps.context_management").enabled(ctx and ctx.bufnr)
     and not (ctx and ctx.context_isolated) and require("straps.context_calibration") or nil
   if calibration then
     prepared.calibration_identity = calibration.identity(prepared, base_url .. "/v1/messages", table.concat(auth_headers, "\n"))
   end
   if ctx and ctx.context_prepare then return prepared end
-  require("straps.context_management").check(prepared, ctx)
+  if not image then require("straps.context_management").check(prepared, ctx) end
   local payload = require("straps.state").utf8_scrub(vim.json.encode(body))
 
   -- Request-body compression (config.gzip, default on): the replayed
@@ -953,7 +953,7 @@ return function(req, ctx, opts)
   -- with nil falls back to the plain body, so gzip stays optional; a cancel
   -- during compression ends the call the same way a cancel during curl does.
   local wire, wire_headers = payload, {}
-  if config.gzip ~= false and opts.gzip ~= false and vim.fn.executable("gzip") == 1 then
+  if not image and config.gzip ~= false and opts.gzip ~= false and vim.fn.executable("gzip") == 1 then
     local gz = ctx.await(function(resolve)
       local ok_spawn, p = pcall(require("straps.provider_transport").system, { "gzip", "-c", "-6" }, { stdin = payload }, resolve)
       if not ok_spawn then
@@ -1004,7 +1004,7 @@ return function(req, ctx, opts)
     local proc = nil
     local idle_ms = tonumber(config.request_timeout_ms) or 300000
     local stalled = false
-    local watchdog = vim.uv.new_timer()
+    local watchdog = not image and vim.uv.new_timer()
     local watchdog_dead = false
     local function on_stall()
       local raw_body = table.concat(raw)
@@ -1045,6 +1045,7 @@ return function(req, ctx, opts)
       end
     end
 
+    local finish, emit = resolve, ctx.emit
     local function dispatch(etype, msg)
       if etype == "content_block_start" then
         local cb = msg.content_block or {}
@@ -1067,7 +1068,7 @@ return function(req, ctx, opts)
         if b and d.type == "text_delta" then
           b.text = b.text .. (d.text or "")
           if (d.text or "") ~= "" then streamed_text = true end
-          ctx.emit({ type = "text_delta", text = d.text or "" })
+          emit({ type = "text_delta", text = d.text or "" })
         elseif b and d.type == "input_json_delta" then
           b.partial = b.partial .. (d.partial_json or "")
         elseif b and d.type == "thinking_delta" then
@@ -1102,10 +1103,10 @@ return function(req, ctx, opts)
       elseif etype == "message_stop" then
         local terminal = stop_reason == "end_turn" or stop_reason == "tool_use"
           or stop_reason == "stop_sequence" or stop_reason == "refusal"
-        resolve({ ok = true, content = content, stop_reason = stop_reason, usage = usage,
+        finish({ ok = true, content = content, stop_reason = stop_reason, usage = usage,
           complete = terminal and next(blocks) == nil })
       elseif etype == "error" then
-        resolve({ ok = false, err = msg.error or msg })
+        finish({ ok = false, err = msg.error or msg })
       end
       -- ping and unknown events are ignored.
     end
@@ -1173,7 +1174,16 @@ return function(req, ctx, opts)
       "-w", "%{stderr}\nSTRAPS_HTTP_STATUS:%{http_code}\n",
       "--data-binary", "@-",
     })
-    local ok_spawn, spawned = pcall(require("straps.provider_transport").system, argv, { stdin = wire, stdout = on_stdout }, function(res)
+    local transport = { stdin = wire, stdout = on_stdout }
+    if image then
+      local ok, options = pcall(image, argv, payload, base_url .. "/v1/messages", auth_headers, body.max_tokens)
+      if not ok then resolve({ ok = false }); return end
+      return require("straps.provider").image_response(argv, options, idle_ms, ctx, resolve, function(done, emit_delta)
+        finish, emit = done, emit_delta
+        return on_line
+      end)
+    end
+    local ok_spawn, spawned = pcall(require("straps.provider_transport").system, argv, transport, function(res)
       watchdog_close()
       if ctx.cancelled() then
         resolve({ ok = true, cancelled = true, content = {}, stop_reason = "cancelled" })
@@ -1230,17 +1240,18 @@ return function(req, ctx, opts)
   for attempt = 1, 3 do
     -- Logging can never break a request: fn.log itself is a no-op unless
     -- config.log_file is set, and both calls are pcall-wrapped anyway.
-    pcall(registry.try_call, "fn.log",
-      { ev = "request", bytes = #payload, wire_bytes = #wire, model = body.model, buf = ctx.bufnr })
+    if not image then pcall(registry.try_call, "fn.log",
+      { ev = "request", bytes = #payload, wire_bytes = #wire, model = body.model, buf = ctx.bufnr }) end
     local sent = calibration and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
     local res = ctx.await(start_request)
+    if image and not (res and (res.ok or res.cancelled)) then error("PNG request failed", 0) end
     local u = type(res.usage) == "table" and res.usage or {}
     local function tok(v) -- only log fields that are actually present
       return type(v) == "number" and v or nil
     end
-    pcall(registry.try_call, "fn.log", {
+    if not image then pcall(registry.try_call, "fn.log", {
       ev = "response",
       ms = math.floor((vim.uv.hrtime() - t0) / 1e6),
       ok = res.ok == true,
@@ -1251,11 +1262,12 @@ return function(req, ctx, opts)
       cache_read_input_tokens = tok(u.cache_read_input_tokens),
       cache_creation_input_tokens = tok(u.cache_creation_input_tokens),
       buf = ctx.bufnr,
-    })
+    }) end
     if res.cancelled or ctx.cancelled() then
       return { content = {}, stop_reason = "cancelled", complete = false }
     end
     if res.ok then
+      if image then for _, delta in ipairs(res.deltas) do ctx.emit(delta) end end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = body.model,
         complete = res.complete == true }
@@ -1339,7 +1351,7 @@ local PROVIDER_OPENAI_SRC = [==[
 -- fn.provider dispatches here when config.provider (or vim.b straps_provider)
 -- is "openai". HTTP 408/429/500/502/503, curl failures and stream errors coded
 -- rate_limit_exceeded/server_error retry with backoff.
-return function(req, ctx)
+return function(req, ctx, image)
   local registry = require("straps.registry")
   local ok_straps, straps = pcall(require, "straps")
   local config = (ok_straps and type(straps) == "table" and rawget(straps, "config")) or {}
@@ -1347,7 +1359,7 @@ return function(req, ctx)
   local base_url, url_err = require("straps.provider").base_url("openai", config)
   if not base_url then error("straps provider (openai): " .. url_err, 0) end
   local api_key, key_source, account_id = registry.call(require("straps.provider").provider_slot("openai").key_fn,
-    { ctx = ctx, base_url = base_url })
+    { ctx = ctx, base_url = base_url, refresh = not image })
   if ctx.cancelled() or (api_key == nil and key_source == "cancelled") then
     return { content = {}, stop_reason = "cancelled", complete = false }
   end
@@ -1491,14 +1503,14 @@ return function(req, ctx)
   if req.context_max_output and not codex then body.max_output_tokens = req.context_max_output end
   local prepared = { body = body, provider = "openai", model = model_id, model_entry = model_entry,
     output_reserve = body.max_output_tokens, route = key_source }
-  local calibration = require("straps.context_management").enabled(ctx and ctx.bufnr)
+  local calibration = not image and require("straps.context_management").enabled(ctx and ctx.bufnr)
     and not (ctx and ctx.context_isolated) and require("straps.context_calibration") or nil
   local function calibration_identity()
     return calibration and calibration.identity(prepared, request_url, account_id or api_key)
   end
   prepared.calibration_identity = calibration_identity()
   if ctx and ctx.context_prepare then return prepared end
-  require("straps.context_management").check(prepared, ctx)
+  if not image then require("straps.context_management").check(prepared, ctx) end
 
   local payload = require("straps.state").utf8_scrub(vim.json.encode(body))
 
@@ -1539,7 +1551,7 @@ return function(req, ctx)
     local proc = nil
     local idle_ms = tonumber(config.request_timeout_ms) or 300000
     local stalled = false
-    local watchdog = vim.uv.new_timer()
+    local watchdog = not image and vim.uv.new_timer()
     local watchdog_dead = false
     local function on_stall()
       local raw_body = table.concat(raw)
@@ -1589,6 +1601,7 @@ return function(req, ctx)
       return slot
     end
 
+    local finish, emit = resolve, ctx.emit
     local function finalize(stop_reason, completed_only, complete)
       if finalized then return end
       finalized = true
@@ -1611,7 +1624,7 @@ return function(req, ctx)
         end
       end
       if tools > 0 then stop_reason = "tool_use" end
-      resolve({ ok = true, content = content, stop_reason = stop_reason, usage = usage, complete = complete == true and not incomplete_output })
+      finish({ ok = true, content = content, stop_reason = stop_reason, usage = usage, complete = complete == true and not incomplete_output })
     end
 
     -- Stream-level failures whose code means "try again" retry like HTTP 429/5xx,
@@ -1620,7 +1633,7 @@ return function(req, ctx)
     local function fail(err)
       finalized = true
       if proc then pcall(function() proc:kill(9) end) end
-      resolve({ ok = false, body = table.concat(raw), err = err,
+      finish({ ok = false, body = table.concat(raw), err = err,
         retryable = text_block == nil and type(err) == "table" and retry_codes[err.code] == true })
     end
 
@@ -1635,7 +1648,7 @@ return function(req, ctx)
       text_index = ev.output_index
       text_block.text = text_block.text .. delta
       streamed_text = true
-      ctx.emit({ type = "text_delta", text = delta })
+      emit({ type = "text_delta", text = delta })
     end
 
     -- Reasoning items and reasoning/summary events are deliberately ignored.
@@ -1726,7 +1739,16 @@ return function(req, ctx)
       "-w", "%{stderr}\nSTRAPS_HTTP_STATUS:%{http_code}\n",
       "--data-binary", "@-",
     })
-    local ok_spawn, spawned = pcall(require("straps.provider_transport").system, argv, { stdin = payload, stdout = on_stdout }, function(res)
+    local transport = { stdin = payload, stdout = on_stdout }
+    if image then
+      local ok, options = pcall(image, argv, payload, request_url, auth_argv, body.max_output_tokens)
+      if not ok then resolve({ ok = false }); return end
+      return require("straps.provider").image_response(argv, options, idle_ms, ctx, resolve, function(done, emit_delta)
+        finish, emit = done, emit_delta
+        return on_line
+      end)
+    end
+    local ok_spawn, spawned = pcall(require("straps.provider_transport").system, argv, transport, function(res)
       watchdog_close()
       if ctx.cancelled() then
         resolve({ ok = true, cancelled = true, content = {}, stop_reason = "cancelled" })
@@ -1774,15 +1796,16 @@ return function(req, ctx)
   local attempt, refreshed = 1, false
   while attempt <= 3 do
     if calibration then prepared.calibration_identity = calibration_identity() end
-    pcall(registry.try_call, "fn.log",
-      { ev = "request", bytes = #payload, wire_bytes = #payload, model = body.model, buf = ctx.bufnr })
+    if not image then pcall(registry.try_call, "fn.log",
+      { ev = "request", bytes = #payload, wire_bytes = #payload, model = body.model, buf = ctx.bufnr }) end
     local sent = calibration and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
     local res = ctx.await(start_request)
+    if image and not (res and (res.ok or res.cancelled)) then error("PNG request failed", 0) end
     local u = type(res.usage) == "table" and res.usage or {}
     local function tok(v) return type(v) == "number" and v or nil end
-    pcall(registry.try_call, "fn.log", {
+    if not image then pcall(registry.try_call, "fn.log", {
       ev = "response",
       ms = math.floor((vim.uv.hrtime() - t0) / 1e6),
       ok = res.ok == true,
@@ -1792,11 +1815,12 @@ return function(req, ctx)
       output_tokens = tok(u.output_tokens),
       cache_read_input_tokens = tok(u.cache_read_input_tokens),
       buf = ctx.bufnr,
-    })
+    }) end
     if res.cancelled or ctx.cancelled() then
       return { content = {}, stop_reason = "cancelled", complete = false }
     end
     if res.ok then
+      if image then for _, delta in ipairs(res.deltas) do ctx.emit(delta) end end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = model_id,
         complete = res.complete == true }
@@ -3459,8 +3483,9 @@ defined, looked up by name on every call. You have full access:
 
 Entries you define are SESSION-SCOPED by default: they exist for this
 session (and its subagents), shadow the global entry of the same name,
-and vanish when the session closes — experiment freely, you cannot
-pollute other sessions. Pass scope:"global" only when the user asks for
+and do not affect unrelated sessions. For top-level file-backed sessions,
+Straps saves your tool definitions beside the transcript and checks them before the first
+resumed request. Tool-call grants and other entry kinds do not persist. Pass scope:"global" only when the user asks for
 a change to every session in this Neovim.
 
 Permissions for registry_define:
@@ -4212,6 +4237,162 @@ end
 
 --- Register the provider-side defaults. Uses define_default so re-running
 --- setup() never clobbers a user's (or the agent's) redefinitions.
+local image_defaults = {
+  ["fn.provider"] = PROVIDER_SRC, ["fn.provider_pref"] = PROVIDER_PREF_SRC, ["fn.model_pref"] = MODEL_PREF_SRC,
+  ["fn.api_key_store"] = API_KEY_STORE_SRC, ["fn.provider_anthropic"] = PROVIDER_ANTHROPIC_SRC,
+  ["fn.anthropic_messages"] = ANTHROPIC_MESSAGES_SRC, ["fn.anthropic_api_key"] = ANTHROPIC_API_KEY_SRC,
+  ["fn.provider_openai"] = PROVIDER_OPENAI_SRC, ["fn.openai_api_key"] = OPENAI_API_KEY_SRC,
+  ["fn.openai_oauth_credential"] = OPENAI_OAUTH_CREDENTIAL_SRC, ["fn.openai_codex_credential"] = OPENAI_CODEX_CREDENTIAL_SRC,
+  ["fn.openai_codex_request"] = OPENAI_CODEX_REQUEST_SRC,
+}
+
+local function image_builtin(name)
+  local registry = require("straps.registry")
+  local entry = registry.get(name)
+  assert(entry and not entry.scope and entry.source == image_defaults[name], "PNG requires the native provider and credentials")
+  return registry.bind(name)
+end
+
+local function image_route(bufnr)
+  local cfg = require("straps").config
+  for _, name in ipairs({ "fn.provider", "fn.provider_pref", "fn.model_pref", "fn.api_key_store" }) do image_builtin(name) end
+  local provider = M.resolve_provider(bufnr, cfg)
+  assert(provider == "anthropic" or provider == "openai")
+  image_builtin("fn.provider_" .. provider)
+  local base = M.base_url(provider, cfg)
+  local anthropic = provider == "anthropic"
+  local slot = M.provider_slot(provider)
+  assert(slot.key_fn == "fn." .. provider .. "_api_key" and slot.auth_header == (anthropic and "x-api-key" or "bearer"))
+  assert(vim.deep_equal(slot.key_env, { anthropic and "ANTHROPIC_API_KEY" or "OPENAI_API_KEY" }))
+  assert(base == (anthropic and "https://api.anthropic.com" or "https://api.openai.com"))
+  local model = M.resolve_model(provider, bufnr, cfg)
+  if anthropic then image_builtin("fn.anthropic_messages") else
+    image_builtin("fn.openai_oauth_credential")
+    image_builtin("fn.openai_codex_credential")
+    image_builtin("fn.openai_codex_request")
+  end
+  local key, source, account = image_builtin("fn." .. provider .. "_api_key")({ refresh = false, base_url = base })
+  local headers = M.auth_headers(provider, key)
+  assert(#headers == 2 and (source == "env" or source == "stored" or (not anthropic and source == "codex")))
+  local endpoint = base .. (anthropic and "/v1/messages" or "/v1/responses")
+  if source == "codex" then
+    local cred = image_builtin("fn.openai_codex_credential")()
+    assert(cred.account_id == account and cred.access == key and tonumber(cred.expires) > require("straps.oauth").now_ms())
+    endpoint = "https://chatgpt.com/backend-api/codex/responses"
+  end
+  local route = source == "codex" and "codex" or "api-key"
+  assert(require("straps.image_wire").supports(provider, route, model))
+  return { provider = provider, model = model, endpoint = endpoint, route = route,
+    account_identity = vim.fn.sha256(account or key) }, headers, account
+end
+
+local function image_route_for(bufnr)
+  local registry = require("straps.registry")
+  assert(type(bufnr) == "number" and vim.api.nvim_buf_is_valid(bufnr))
+  local previous = registry.set_active_scope(bufnr)
+  local ok, dest, headers, account = pcall(image_route, bufnr)
+  registry.set_active_scope(previous)
+  if ok then return dest, headers, account end
+end
+
+function M.image_destination(bufnr)
+  local dest = image_route_for(bufnr)
+  if dest then return dest end
+  return nil, "PNG requires a supported native provider, vision model and current credentials"
+end
+
+function M.image_response(argv, options, timeout_ms, ctx, resolve, parse)
+  local chunks, size, stderr_tail = {}, 0, ""
+  local limit = 4 * 1024 * 1024
+  local timer = vim.uv.new_timer()
+  local proc, settled, kill_pending
+  local function settle(result, kill)
+    if settled then return end
+    settled = true
+    chunks, stderr_tail = nil, nil
+    timer:stop()
+    timer:close()
+    if kill then
+      if proc then pcall(proc.kill, proc, 9) else kill_pending = true end
+    end
+    resolve(result)
+  end
+  local function cancel()
+    settle({ ok = true, cancelled = true }, true)
+  end
+  options.stdout = function(err, chunk)
+    if settled then return end
+    if err or (chunk and #chunk > limit - size) then
+      settle({ ok = false }, true)
+    elseif chunk and #chunk > 0 then
+      size = size + #chunk
+      chunks[#chunks + 1] = chunk
+      if ctx.activity then ctx.activity() end
+    end
+  end
+  options.stderr = function(err, chunk)
+    if settled then return end
+    if err then
+      settle({ ok = false }, true)
+    elseif chunk then
+      stderr_tail = (stderr_tail .. chunk:sub(-128)):sub(-128)
+    end
+  end
+  timer:start(timeout_ms, 0, function() settle({ ok = false }, true) end)
+  local spawned, process = pcall(require("straps.provider_transport").system, argv, options, function(exit)
+    if settled then return end
+    if ctx.cancelled() then
+      settle({ ok = true, cancelled = true })
+      return
+    end
+    local status = tonumber(stderr_tail:match("\nSTRAPS_HTTP_STATUS:(%d%d%d)\n$"))
+    if exit.code ~= 0 or not status or status < 200 or status >= 300 then
+      settle({ ok = false })
+      return
+    end
+    local result, deltas = nil, {}
+    local parsed = pcall(function()
+      local on_line = parse(function(response) result = response end, function(delta) deltas[#deltas + 1] = delta end)
+      for line in table.concat(chunks):gmatch("([^\n]*)\n") do
+        on_line((line:gsub("\r$", "")))
+        if result then break end
+      end
+    end)
+    if not parsed or not result or not result.ok then
+      settle({ ok = false })
+      return
+    end
+    result.deltas = deltas
+    settle(result)
+  end)
+  if not spawned then settle({ ok = false }); return end
+  proc = process
+  if kill_pending then pcall(proc.kill, proc, 9) end
+  if not settled then ctx.on_cancel(cancel) end
+end
+function M.send_image(req, ctx, destination, claim, metadata)
+  local ok, result = pcall(function()
+    assert(ctx and not ctx.context_prepare and not ctx.context_isolated and not ctx.context_summary and not ctx.cancelled())
+    assert(require("straps.registry").active_scope() == ctx.bufnr)
+    local dest = image_route_for(ctx.bufnr)
+    assert(dest and vim.deep_equal(dest, destination))
+    local backend = image_builtin(dest.provider == "openai" and "fn.provider_openai" or "fn.anthropic_messages")
+    local cfg = require("straps").config
+    local backend_ctx = setmetatable({ provider = dest.provider, model = dest.model,
+      model_entry = M.model_entry(dest.provider, dest.model, cfg) }, { __index = ctx })
+    local function attach(argv, payload, url, auth, reserve)
+      assert(not ctx.cancelled() and url == dest.endpoint)
+      local current, headers, account = image_route_for(ctx.bufnr)
+      assert(vim.deep_equal(current, dest) and auth[1] == headers[1] and auth[2] == headers[2])
+      if account then assert(auth[3] == "-H" and auth[4] == "chatgpt-account-id: " .. account) end
+      return require("straps.image_wire").attach(argv, payload, dest, reserve, backend_ctx, metadata, claim)
+    end
+    if dest.provider == "openai" then return backend(vim.deepcopy(req), backend_ctx, attach) end
+    return backend(vim.deepcopy(req), backend_ctx, nil, attach)
+  end)
+  if not ok then error("PNG request failed; check the provider, credentials and input allowance", 0) end
+  return result
+end
 function M.register()
   M.contextual_auth_sources = {
     ["fn.openai_api_key"] = OPENAI_API_KEY_SRC,

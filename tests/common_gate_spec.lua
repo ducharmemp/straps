@@ -20,8 +20,8 @@ local function expect(actual, expected)
     assert.same(expected, actual)
   end
 end
-local function define(name, source, capability)
-  return registry.define({ name = name, kind = name:match("^([^.]+)"), source = source, capability = capability })
+local function define(name, source, capability, read)
+  return registry.define({ name = name, kind = name:match("^([^.]+)"), source = source, capability = capability, read = read })
 end
 local counter_source = [[return function()
   _G.common_gate_fixture.count = _G.common_gate_fixture.count + 1
@@ -67,7 +67,7 @@ before_each(function()
   buffers[parent] = true
   registry.ensure_scope(parent)
   fixture.parent = parent
-  define("tool.common_counter", counter_source, "exec")
+  define("tool.common_counter", counter_source, "exec", true)
   define("hook.common_nested", [[return function(input, ctx)
     return require("straps.registry").call("tool.common_counter", {}, ctx)
   end]])
@@ -210,7 +210,7 @@ for _, mutation in ipairs({ "cancelled", "cancel_function", "session", "definiti
     if mutation == "session" then ctx.bufnr = child end
     if mutation == "definition" then define("tool.common_counter", counter_source, "exec") end
     if mutation == "cwd" then vim.fn.mkdir(directory, "p") vim.cmd.cd(directory) end
-    if mutation == "scope" then registry.ensure_scope(parent).parent = child end
+    if mutation == "scope" then vim.api.nvim_buf_delete(parent, { force = true }) end
     local resumed, allowed = coroutine.resume(co)
     vim.cmd.cd(cwd)
     expect(resumed, true)
@@ -334,19 +334,21 @@ end)
 
 it("runs the real parallel readonly loop without admitting nested writes", function()
   fixture.parallel_entries, fixture.turn = 0, 0
-  local source = [[return function()
-    _G.common_gate_fixture.parallel_entries = _G.common_gate_fixture.parallel_entries + 1
+  local source = [[return function(input, ctx)
+    local f = _G.common_gate_fixture
+    f.parallel_entries = f.parallel_entries + 1
+    if input.first then ctx.await(vim.schedule); f.overlap = f.parallel_entries == 2 end
     return require("straps.registry").call("tool.common_counter", {})
   end]]
   registry.set_active_scope(child)
-  define("tool.read_file", source, "read")
-  define("tool.glob", source, "read")
+  define("tool.read_file", source, "read", true)
+  define("tool.glob", source, "read", true)
   define("fn.provider", [[return function()
     local f = _G.common_gate_fixture
     f.turn = f.turn + 1
     if f.turn == 1 then
       return { stop_reason = "tool_use", content = {
-        { type = "tool_use", id = "common-a", name = "read_file", input = {} },
+        { type = "tool_use", id = "common-a", name = "read_file", input = { first = true } },
         { type = "tool_use", id = "common-b", name = "glob", input = {} },
       } }
     end
@@ -356,6 +358,7 @@ it("runs the real parallel readonly loop without admitting nested writes", funct
   state.append_text(child, "run harmless parallel fixture")
   loop.start(child)
   expect(vim.wait(5000, function() return not loop.running(child) end, 10), true)
+  expect(fixture.overlap, true)
   expect(fixture.parallel_entries, 2)
   expect(fixture.count, 0)
   expect(fixture.turn, 2)

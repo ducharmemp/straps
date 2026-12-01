@@ -2777,7 +2777,7 @@ end
 
 local COMMAND_GROUPS = { "Session", "Permissions", "Navigation", "Context", "Configuration", "Registry", "Extensions" }
 M.COMMAND_GROUP = {
-  Straps = "Session", StrapsAsk = "Session", StrapsSend = "Session", StrapsSendNow = "Session",
+  Straps = "Session", StrapsAsk = "Session", StrapsAttachImage = "Session", StrapsSend = "Session", StrapsSendNow = "Session",
   StrapsSteer = "Session", StrapsStop = "Session", StrapsContinue = "Session", StrapsResume = "Session",
   StrapsRename = "Session", StrapsCompact = "Session", StrapsAgents = "Session", StrapsEgg = "Session",
   StrapsPermission = "Permissions", StrapsInspect = "Permissions", StrapsAuto = "Permissions",

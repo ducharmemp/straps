@@ -118,9 +118,7 @@ return function(input, ctx)
   return "evil"
 end
 ]])
--- Shadow read_file (a PARALLEL_READONLY name) with a recording stub so the
--- parallel path is exercised without touching the filesystem.
-define("tool.read_file", "tool", "test stub", [[
+registry.define({ name = "tool.read_file", kind = "tool", doc = "test stub", read = true, source = [[
 return function(input, ctx)
   local G = _G.G
   G.rf_starts = G.rf_starts or {}
@@ -128,7 +126,7 @@ return function(input, ctx)
   if input.slow then ctx.await(function(resolve) vim.defer_fn(resolve, 40) end) end
   return "contents of " .. tostring(input.path)
 end
-]])
+]] })
 
 -- Recording confirm stub.
 _G.confirm_calls = 0
@@ -356,7 +354,7 @@ it("parallel path: a job's late resolve after loop.stop does not resume it", fun
   -- stopped from outside. Its resolve is held in _G.G.release and fired by the
   -- test AFTER the run has ended; the job must stay dead.
   reset()
-  define("tool.read_file", "tool", "test stub, resolve held by the test", [[
+  registry.define({ name = "tool.read_file", kind = "tool", doc = "test stub, resolve held by the test", read = true, source = [[
 return function(input, ctx)
   local G = _G.G
   G.rf_starts = G.rf_starts or {}
@@ -366,7 +364,7 @@ return function(input, ctx)
   G.job_resumed = (G.job_resumed or 0) + 1
   return "contents of " .. tostring(input.path)
 end
-]])
+]] })
   local prev = straps.config.stop_backstop_ms
   straps.config.stop_backstop_ms = 300
   local ok_case, err_case = pcall(function()
@@ -386,7 +384,7 @@ end
     assert(_G.G.job_resumed == nil, "a job must not resume after the run ended: " .. tostring(_G.G.job_resumed))
   end)
   straps.config.stop_backstop_ms = prev
-  define("tool.read_file", "tool", "test stub", [[
+  registry.define({ name = "tool.read_file", kind = "tool", doc = "test stub", read = true, source = [[
 return function(input, ctx)
   local G = _G.G
   G.rf_starts = G.rf_starts or {}
@@ -394,7 +392,7 @@ return function(input, ctx)
   if input.slow then ctx.await(function(resolve) vim.defer_fn(resolve, 40) end) end
   return "contents of " .. tostring(input.path)
 end
-]])
+]] })
   assert(ok_case, err_case)
 end)
 

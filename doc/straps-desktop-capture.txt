@@ -1,0 +1,35 @@
+*straps-desktop-capture.txt*  Capture a desktop region for one Straps request
+
+From trusted Neovim configuration, enable desktop region capture after Straps
+setup and before opening the first session: >lua
+    require("straps.desktop_capture").setup()
+<
+Use an idle, non-contextual Straps session with a destination that supports PNG
+input. Type the exact request in a single trailing user block and leave the
+composer empty. Run :StrapsCaptureRegion with no arguments. Drag across the
+region to select it. Press Escape to cancel. Review the separate Straps
+confirmation, including image dimensions and destination, before choosing to
+share. Verify that cancelling leaves your request unsent.
+
+On macOS, the command requires a graphical login and Screen Recording
+permission for the app that runs Neovim. It invokes /usr/sbin/screencapture in
+interactive mouse selection mode and requests a PNG file. Drag without holding
+Control, which macOS uses to redirect interactive captures to the clipboard.
+Straps accepts captures up to 4 MiB and attempts to remove the private temporary
+capture directory on completion, cancellation, timeout or normal Neovim
+shutdown. Use :StrapsStop to cancel a pending capture. Starting another capture
+cancels the previous capture in the same session. The macOS selector times out
+after 60 seconds.
+
+If a filesystem error prevents cleanup, Straps warns in Neovim and blocks
+sharing the capture. After the selector has exited, remove the exact temporary
+directory named in the warning and verify it no longer exists. It may contain
+the captured region.
+
+On Wayland, the command requires a compositor that supports slurp and grim.
+Both programs must be on PATH. Straps passes the selected geometry to grim and
+reads a bounded PNG from stdout without writing a screenshot file.
+
+If selection or capture fails, Straps does not fall back to another mode or
+capture the entire display. The command accepts no filename and installs no
+model tool. Browser capture has separate configuration.

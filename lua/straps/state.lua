@@ -1039,6 +1039,10 @@ function M.open_session_file(path)
   local abspath = vim.fn.fnamemodify(path, ":p")
   local bufnr = vim.fn.bufnr(abspath)
   if bufnr == -1 then bufnr = vim.fn.bufadd(abspath) end
+  local _, scoped = registry.scope_parent(bufnr)
+  if not scoped and not vim.b[bufnr].straps_session then
+    require("straps.session_tools").resumed(bufnr, abspath)
+  end
   if not vim.api.nvim_buf_is_loaded(bufnr) then vim.fn.bufload(bufnr) end
   vim.bo[bufnr].buftype = ""
   vim.bo[bufnr].swapfile = false

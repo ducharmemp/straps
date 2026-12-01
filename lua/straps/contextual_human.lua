@@ -1,6 +1,10 @@
 local M = {}
 local consumers, installed, deliveries = {}, false, {}
 
+function M.installed()
+  return installed
+end
+
 function M.attached(surface)
   return consumers[surface] ~= nil
 end

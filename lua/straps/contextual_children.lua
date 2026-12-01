@@ -18,10 +18,13 @@ local function cleanup(child)
   local path, backed = vim.api.nvim_buf_get_name(child), vim.bo[child].buftype == ""
   vim.api.nvim_buf_delete(child, { force = true })
   if backed then
-    for _, suffix in ipairs({ "", ".meta" }) do
-      if vim.fn.filereadable(path .. suffix) == 1 then
-        assert(vim.fn.delete(path .. suffix) == 0, "child rollback could not remove transcript")
-      end
+    if vim.fn.filereadable(path) == 1 then
+      require("straps.session_tool_store").delete(path, function()
+        assert(vim.fn.delete(path) == 0, "child rollback could not remove transcript")
+      end)
+    end
+    if vim.fn.filereadable(path .. ".meta") == 1 then
+      assert(vim.fn.delete(path .. ".meta") == 0, "child rollback could not remove metadata")
     end
   end
 end

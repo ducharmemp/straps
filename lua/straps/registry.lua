@@ -11,7 +11,7 @@ local reports = require("straps.call_report")
 -- This is the GLOBAL scope. scope on an entry is the owning bufnr, or nil
 -- for global entries.
 local entries = {}
-local default_tools = {}
+local default_identities = {}
 
 -- Session overlays, vim's :set/:setlocal split applied to the registry:
 -- bufnr -> { entries = {}, parent = bufnr|nil }. Lookups made while a
@@ -96,7 +96,7 @@ end
 --- The parent is fixed at creation: re-parenting an existing scope would let
 --- one session route another session's lookups through its own overlay.
 --- The overlay is dropped automatically when the buffer is wiped out.
-function M.ensure_scope(bufnr, parent)
+local function ensure_scope(bufnr, parent)
   local s = scopes[bufnr]
   if not s then
     s = { entries = {}, parent = parent }
@@ -115,6 +115,11 @@ function M.ensure_scope(bufnr, parent)
       :format(bufnr, tostring(s.parent)), 0)
   end
   return s
+end
+
+function M.ensure_scope(bufnr, parent)
+  local s = ensure_scope(bufnr, parent)
+  return { parent = s.parent }
 end
 
 --- parent bufnr (or nil) and whether a scope exists for bufnr at all.
@@ -169,7 +174,7 @@ local function merged_entries()
   return out
 end
 
-local COPY_FIELDS = { "name", "kind", "doc", "input_schema", "capability", "segment_break", "source", "version", "seq", "scope", "identity" }
+local COPY_FIELDS = { "name", "kind", "doc", "input_schema", "capability", "segment_break", "read", "write", "source", "version", "seq", "scope", "identity" }
 
 local function view(e)
   if not e then return nil end
@@ -278,6 +283,21 @@ function M.guard_entries()
   return list
 end
 
+local function update_tools(owner)
+  local s = scopes[owner]
+  if s.replaying then return end
+  local ordered = {}
+  for _, entry in pairs(s.entries) do
+    if entry.origin then ordered[#ordered + 1] = entry end
+  end
+  table.sort(ordered, function(a, b) return a.seq < b.seq end)
+  local specs = {}
+  for i, entry in ipairs(ordered) do
+    specs[i] = { name = entry.name, kind = entry.kind, source = entry.source, doc = entry.doc,
+      input_schema = vim.deepcopy(entry.input_schema), read = entry.read, write = entry.write }
+  end
+  require("straps.session_tools").update(owner, specs)
+end
 -- ------------------------------------------------------------------- define
 
 --- Define (or redefine) an entry. Raises on invalid spec or bad source; the
@@ -288,7 +308,7 @@ end
 ---   "global"  -> the global registry, regardless of active scope
 ---   <bufnr>   -> that buffer's overlay (created as needed)
 --- hook.guard.* entries are global-only and refused once frozen.
-function M.define(spec, opts)
+local function define(spec, opts, origin, owner, replay)
   if type(spec) ~= "table" then
     error("straps.registry.define: spec must be a table", 0)
   end
@@ -320,6 +340,8 @@ function M.define(spec, opts)
   if spec.segment_break ~= nil and type(spec.segment_break) ~= "boolean" then
     error(("straps.registry.define: %s: segment_break must be a boolean"):format(spec.name), 0)
   end
+  local flag_error = require("straps.extension_policy").scheduling_error(spec)
+  if flag_error then error(("straps.registry.define: %s: %s"):format(spec.name, flag_error), 0) end
 
   local scope_opt = opts and opts.scope
   local guard = is_guard_name(spec.name)
@@ -335,7 +357,9 @@ function M.define(spec, opts)
 
   local block = run_guards("define", spec, opts)
   if block then error(block, 0) end
-
+  if replay and (not vim.deep_equal(replay.spec, spec) or scope_opt ~= nil or owner ~= active) then
+    error("session tool replay definition differs from saved spec", 0)
+  end
   local fn
   if spec.kind == "skill" then
     -- A skill's source is prose (knowledge), not code: nothing to compile.
@@ -368,7 +392,7 @@ function M.define(spec, opts)
     target, scope_buf = entries, nil
   else
     scope_buf = (type(scope_opt) == "number") and scope_opt or active
-    target = M.ensure_scope(scope_buf).entries
+    target = ensure_scope(scope_buf).entries
   end
 
   -- Version/seq build on whatever this define REPLACES OR SHADOWS: the
@@ -393,13 +417,21 @@ function M.define(spec, opts)
     source = spec.source,
     capability = spec.capability,
     segment_break = spec.segment_break,
+    read = spec.read,
+    write = spec.write,
     fn = fn,
     version = (prev and prev.version or 0) + 1,
     seq = seq,
     scope = scope_buf,
+    origin = scope_buf and scope_buf == owner and spec.kind == "tool" and origin or nil,
   }
+  local previous = target[spec.name]
   target[spec.name] = entry
-
+  if replay then replay.entry = entry end
+  if entry.origin or (prev and prev.origin and prev.scope == scope_buf) then
+    local saved, why = pcall(update_tools, scope_buf)
+    if not saved then target[spec.name] = previous; error(why, 0) end
+  end
   if not guard then
     local on_define = resolve("hook.on_define")
     if on_define then
@@ -409,6 +441,35 @@ function M.define(spec, opts)
   return view(entry)
 end
 
+function M.define(spec, opts)
+  return define(spec, opts)
+end
+
+local defining_for = setmetatable({}, { __mode = "k" })
+
+function M.define_agent(spec, opts)
+  local co = current_co()
+  local owner = defining_for[co]
+  defining_for[co] = nil
+  local replay = owner and scopes[owner] and scopes[owner].replaying
+  if replay and replay.co == co then
+    return define(spec, opts, "replay", owner, replay)
+  end
+  return define(spec, opts, "agent", owner)
+end
+
+function M.restore_session_tool(bufnr, spec, run, ctx)
+  local s = ensure_scope(bufnr)
+  if s.replaying or not ctx or ctx.bufnr ~= bufnr or spec.kind ~= "tool" then return false, "invalid session tool replay" end
+  local replay = { spec = vim.deepcopy(spec), co = current_co() }
+  s.replaying = replay
+  local called, ok, result = pcall(run, ctx)
+  s.replaying = nil
+  if not called then return false, ok end
+  if not ok then return false, result end
+  if not replay.entry or s.entries[spec.name] ~= replay.entry then return false, "saved tool was not installed" end
+  return true, result
+end
 --- Define only if the name is absent GLOBALLY; used for builtin defaults so
 --- re-running setup() never clobbers user redefinitions. Always global —
 --- builtins are the root of every scope chain.
@@ -417,15 +478,21 @@ function M.define_default(spec)
     return view(entries[spec.name])
   end
   local definition = M.define(spec, { scope = "global" })
-  if definition.kind == "tool" then default_tools[definition.name] = definition.identity end
+  if default_identities[definition.name] == nil then default_identities[definition.name] = definition.identity end
   return definition
+end
+
+function M.is_default(name)
+  local entry = resolve(name)
+  return entry ~= nil and entry.identity == default_identities[name]
 end
 
 function M.trusted_default_tools()
   assert(M.trusted_setup_allowed(), "trusted defaults require setup")
   local definitions = {}
-  for name, identity in pairs(default_tools) do
-    if entries[name] and entries[name].identity == identity then definitions[#definitions + 1] = view(entries[name]) end
+  for name, identity in pairs(default_identities) do
+    local entry = entries[name]
+    if entry and entry.kind == "tool" and entry.identity == identity then definitions[#definitions + 1] = view(entry) end
   end
   return definitions
 end
@@ -837,7 +904,10 @@ local function gate_tool(name, input, ctx, opts)
     executing_calls[co] = authorization and { name = name, session = session, input = data_copy(frozen),
       valid = function() return valid(run_ctx, true) end } or nil
     local matched = attempt and reports.body(attempt, entry.identity)
+    local outer_defining = defining_for[co]
+    defining_for[co] = name == "registry_define" and default_identities[full] == entry.identity and (opts and opts.confirm) and active or nil
     local ok_run, raw = pcall(entry.fn, frozen, run_ctx or ctx)
+    defining_for[co] = outer_defining
     if matched then reports.outcome(attempt, ok_run and "returned" or "raised") end
     executing_calls[co] = outer_call
     body_families[co] = outer_family
@@ -850,7 +920,10 @@ local function gate_tool(name, input, ctx, opts)
     if handle then calls[handle] = nil end
     return ok_run, raw, matched and attempt or nil
   end
-  return true, nil, run
+  local function discard(reason)
+    if not used then invalidate(reason) end
+  end
+  return true, nil, run, discard
 end
 
 function M.gate_tool(name, input, ctx, opts)
@@ -869,7 +942,7 @@ function M.gate_tool(name, input, ctx, opts)
     return false, "session tool call requires execution context"
   end
   local binding = inherited or { session = ctx and ctx.bufnr or active, ctx = ctx, cancelled = ctx and ctx.cancelled }
-  local allowed, why, run = bound_call(binding, gate_tool, name, input, ctx, opts)
+  local allowed, why, run, discard = bound_call(binding, gate_tool, name, input, ctx, opts)
   if not allowed then return false, why end
   return true, nil, function(run_ctx, attempt)
     local current, inherited_reason = inherited_binding(run_ctx)
@@ -883,7 +956,7 @@ function M.gate_tool(name, input, ctx, opts)
     end
     local body_binding = { session = binding.session, ctx = run_ctx or ctx, cancelled = binding.cancelled }
     return bound_call(body_binding, run, run_ctx, attempt)
-  end
+  end, discard
 end
 
 --- The after-stage of the pipeline: every guard sees (name, input, result,
@@ -1056,7 +1129,12 @@ function M.remove(name, opts)
   local buf, hops = scope_buf, 0
   while buf and scopes[buf] and hops < 8 do
     if scopes[buf].entries[name] ~= nil then
+      local removed = scopes[buf].entries[name]
       scopes[buf].entries[name] = nil
+      if removed.origin then
+        local saved, why = pcall(update_tools, buf)
+        if not saved then scopes[buf].entries[name] = removed; error(why, 0) end
+      end
       return true
     end
     buf = scopes[buf].parent
@@ -1162,6 +1240,9 @@ function M.render(name)
   end
   if e.segment_break ~= nil then
     parts[#parts + 1] = ("  segment_break = %s,"):format(tostring(e.segment_break))
+  end
+  for _, flag in ipairs({ "read", "write" }) do
+    if e[flag] ~= nil then parts[#parts + 1] = ("  %s = %s,"):format(flag, tostring(e[flag])) end
   end
   parts[#parts + 1] = ("  source = [%s[\n%s]%s],"):format(eq, e.source, eq)
   parts[#parts + 1] = "}"

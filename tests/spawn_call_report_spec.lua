@@ -113,13 +113,13 @@ end)
 
 it("orders parallel attempts by provider order when their bodies finish in reverse", function()
   _G.report_order = {}
-  define("tool.glob", [[return function(input, ctx)
+  registry.define({ name = "tool.glob", kind = "tool", doc = "report fixture", read = true, source = [[return function(input, ctx)
     if input.first then ctx.await(function(resolve) _G.report_release = resolve end)
     else _G.report_release() end
     table.insert(_G.report_order, input.first)
     if input.first then error("slow") end
     return "fast"
-  end]])
+  end]] })
   local parent = state.new_session()
   local child = spawn(parent, { "glob" }, { { use("glob", "slow", { first = true }), use("glob", "fast", { first = false }) } })
   local out = wait(parent, child)
@@ -151,10 +151,10 @@ end)
 
 it("times out a suspended parallel body and freezes the spawn report across waits and restarts", function()
   _G.report_started = false
-  define("tool.glob", [[return function(input, ctx)
+  registry.define({ name = "tool.glob", kind = "tool", doc = "report fixture", read = true, source = [[return function(input, ctx)
     _G.report_started = true
     ctx.await(function() end)
-  end]])
+  end]] })
   local parent = state.new_session()
   local child = spawn(parent, { "glob" }, { { use("glob", "pending"), use("tree", "other") } }, { timeout_ms = 1 })
   assert(vim.wait(2000, function() return _G.report_started end, 5))

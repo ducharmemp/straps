@@ -103,7 +103,10 @@ it("bind() returns the compiled fn for hook/fn and refuses tool.*", function()
 end)
 
 it("bind() supports the documented chaining idiom without recursion", function()
-  local original = registry.get("fn.capability")
+  local buf = state.new_session()
+  registry.ensure_scope(buf)
+  registry.set_active_scope(buf)
+  finally(function() registry.set_active_scope(nil) end)
   define("fn.capability", "fn", "test: vcs category", [==[
     local base = require("straps.registry").bind("fn.capability")
     return function(name, input)
@@ -119,7 +122,7 @@ it("bind() supports the documented chaining idiom without recursion", function()
   assert(registry.call("fn.capability", "bash", { command = "ls" }) == "exec")
   local g = registry.call("fn.capability")
   assert(vim.tbl_contains(g, "vcs"), "grantable list missing vcs")
-  define("fn.capability", "fn", original.doc, original.source)
+  registry.set_active_scope(nil)
   assert(registry.call("fn.capability", "bash", { command = "git status" }) == "exec", "original restored")
 end)
 
@@ -258,13 +261,13 @@ it("a tool body abandoned mid-await does not refuse the session's grants forever
   -- abandons them mid-await (the run coroutine itself is force-resumed by the
   -- backstop, so only the parallel path can leak).
   local rf = registry.get("tool.read_file")
-  define("tool.read_file", "tool", "test: awaits forever", [[
+  registry.define({ name = "tool.read_file", kind = "tool", doc = "test: awaits forever", read = true, source = [[
 return function(input, ctx)
   _G.ps_wedged = (_G.ps_wedged or 0) + 1
   ctx.await(function() end)
   return "unreachable"
 end
-]])
+]] })
   local prev = straps.config.stop_backstop_ms
   straps.config.stop_backstop_ms = 200
   local ok_case, err_case = pcall(function()
@@ -290,7 +293,7 @@ end
     assert(registry.granted(buf)["cap:exec"], "grant after abandoned bodies must succeed")
   end)
   straps.config.stop_backstop_ms = prev
-  define("tool.read_file", "tool", rf.doc, rf.source)
+  registry.define({ name = rf.name, kind = rf.kind, doc = rf.doc, input_schema = rf.input_schema, source = rf.source, read = rf.read })
   assert(ok_case, err_case)
 end)
 

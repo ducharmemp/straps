@@ -85,9 +85,10 @@ end
 ]==])
 end
 
-local function run(blocks)
+local function run(blocks, setup)
   scripted(blocks)
   local buf = state.new_session()
+  if setup then setup(buf) end
   state.append_text(buf, "go")
   loop.start(buf)
   assert(vim.wait(8000, function() return not loop.running(buf) end, 10), "run did not finish")
@@ -120,8 +121,7 @@ end
 
 local function with_parallel_batch(fn)
   reset()
-  local original = registry.get("tool.read_file")
-  define("tool.read_file", "tool", [==[
+  define("tool.batch_read", "tool", [==[
 return function(input, ctx)
   local B = _G.B
   if not input.sync then
@@ -133,7 +133,7 @@ return function(input, ctx)
   B.events[#B.events + 1] = input.id
   return input.id
 end
-]==], { capability = "exec" })
+]==], { read = true })
   local defer, poll_count = vim.defer_fn, 0
   vim.defer_fn = function(cb, ms)
     if ms == 20 and debug.getinfo(cb, "S").source:match("/straps/loop%.lua$") then
@@ -147,8 +147,8 @@ end
   B.resolvers, B.cancelled = {}, {}
   local buf = state.new_session()
   state.append_text(buf, "go")
-  scripted({ { name = "read_file", input = { id = "first" } },
-    { name = "read_file", input = { id = "second", sync = true } } })
+  scripted({ { name = "batch_read", input = { id = "first" } },
+    { name = "batch_read", input = { id = "second", sync = true } } })
   local ok, err = pcall(function()
     loop.start(buf)
     assert(vim.wait(1000, function() return B.resolvers.first and index_of(B.events, "second") end, 1))
@@ -160,7 +160,7 @@ end
   straps.config.stop_backstop_ms = backstop
   if loop.running(buf) then loop.stop(buf) end
   vim.api.nvim_buf_delete(buf, { force = true })
-  registry.define(original, { scope = "global" })
+  registry.remove("tool.batch_read", { scope = "global" })
   if not ok then error(err, 0) end
 end
 
@@ -168,7 +168,7 @@ it("parallel reads resume on completion and report results in call order", funct
   with_parallel_batch(function(buf, B)
     B.resolvers.first()
     assert(vim.wait(1000, function() return not loop.running(buf) end, 1))
-    assert.same({ "confirm:read_file", "confirm:read_file", "second", "first" }, B.events)
+    assert.same({ "confirm:batch_read", "confirm:batch_read", "second", "first" }, B.events)
     local r = results(buf)
     assert.same({ "first", "second" }, { r[1].content, r[2].content })
     assert.equals(2, _G.script_calls)
@@ -192,6 +192,100 @@ it("stopping parallel reads resumes the run without waiting for a child or the b
     assert.equals(1, _G.script_calls)
   end)
 end)
+
+local scheduling_checks = 0
+local function expect_schedule(actual, expected)
+  scheduling_checks = scheduling_checks + 1
+  if tonumber(vim.env.STRAPS_BATCH_COUNTERFACTUAL) == scheduling_checks then
+    assert.are_not.same(expected, actual, "counterfactual " .. scheduling_checks)
+  else
+    assert.same(expected, actual)
+  end
+end
+
+local function scoped(buf, spec)
+  return registry.define(spec, { scope = buf })
+end
+
+for _, case in ipairs({
+  { label = "original builtin", first = "path_info", parallel = true },
+  { label = "unflagged shadow", first = "path_info", flags = {} },
+  { label = "unflagged custom", flags = {} },
+  { label = "explicit false", flags = { read = false } },
+  { label = "write", flags = { write = true } },
+  { label = "write overrides read", flags = { read = true, write = true } },
+  { label = "segment break", flags = { read = true, segment_break = true } },
+  { label = "define capability", flags = { read = true, capability = "define" } },
+  { label = "eval_lua", first = "eval_lua", flags = { read = true } },
+  { label = "registry_define", first = "registry_define", flags = { read = true } },
+  { label = "custom segment policy", policy = "fn.starts_segment", flags = { read = true } },
+  { label = "custom capability policy", policy = "fn.capability", flags = { read = true } },
+}) do
+  it("selects the scheduling path for " .. case.label, function()
+    reset()
+    local first = case.first or "candidate"
+    local source = [[return function() return "ok" end]]
+    local buf = run({ { name = first, input = { paths = { tmp } } }, { name = "other" } }, function(b)
+      if case.flags then scoped(b, vim.tbl_extend("force", { name = "tool." .. first, kind = "tool", source = source }, case.flags)) end
+      if case.policy then scoped(b, registry.get(case.policy)) end
+      scoped(b, { name = "tool.other", kind = "tool", read = true, source = source })
+      scoped(b, { name = "hook.after_tool.scheduling", kind = "hook", source = [[return function(name, _, _, _, ctx)
+        if name ~= "other" then ctx.await(vim.schedule) end
+        table.insert(_G.B.completions, name)
+      end]] })
+      _G.B.completions = {}
+    end)
+    expect_schedule(_G.B.completions, case.parallel and { "other", first } or { first, "other" })
+    expect_schedule(results(buf)[2].content, "ok")
+  end)
+end
+
+it("refuses a classified read replaced by a preceding gate", function()
+  reset()
+  local buf = run({ { name = "alpha" }, { name = "beta" } }, function(b)
+    for _, name in ipairs({ "alpha", "beta" }) do
+      scoped(b, { name = "tool." .. name, kind = "tool", read = true, source = [[return function() return "original" end]] })
+    end
+    scoped(b, { name = "hook.before_tool.replace", kind = "hook", source = [[return function(name, _, ctx)
+      if name == "alpha" then
+        ctx.await(vim.schedule)
+        require("straps.registry").define({ name = "tool.beta", kind = "tool", write = true,
+          source = "return function() _G.B.replacement_ran = true end" })
+      end
+    end]] })
+  end)
+  local r = results(buf)
+  expect_schedule(r[1].content, "original")
+  expect_schedule(r[2].is_error, true)
+  expect_schedule(r[2].content, "tool definition changed")
+  expect_schedule(_G.B.replacement_ran, nil)
+end)
+
+for _, phase in ipairs({ "gate", "launch" }) do
+  it("refuses pending parallel reads after policy replacement at " .. phase, function()
+    reset()
+    local policy = phase == "gate" and "fn.starts_segment" or "fn.capability"
+    local buf = run({ { name = "candidate", input = { id = 1 } }, { name = "candidate", input = { id = 2 } } }, function(b)
+      _G.B.replace = function() scoped(b, registry.get(policy)) end
+      scoped(b, { name = "tool.candidate", kind = "tool", read = true, source = [[return function(input, ctx)
+        table.insert(_G.B.events, "run:" .. input.id)
+        if input.id == 1 then _G.B.replace(); ctx.await(vim.schedule) end
+        return "ran"
+      end]] })
+      if phase == "gate" then
+        scoped(b, { name = "hook.before_tool.replace_policy", kind = "hook", source = [[return function(_, _, ctx)
+          ctx.await(vim.schedule)
+          _G.B.replace()
+        end]] })
+      end
+    end)
+    local r = results(buf)
+    local reason = "parallel scheduling policy changed"
+    expect_schedule(_G.B.events, phase == "gate" and { "confirm:candidate" } or { "confirm:candidate", "confirm:candidate", "run:1" })
+    expect_schedule({ r[1].content, r[1].is_error == true }, phase == "gate" and { reason, true } or { "ran", false })
+    expect_schedule({ r[2].content, r[2].is_error }, { reason, true })
+  end)
+end
 
 it("every confirm of a segment happens before the first call runs", function()
   reset()

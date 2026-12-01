@@ -189,6 +189,31 @@ yourself, before any command, to pass options.
 			with the composition in the trailing user block, and
 			the draft is left untouched.
 
+							*:StrapsAttachImage*
+:StrapsAttachImage {path}
+			Submit the trailing user block with a PNG file in an idle
+			session. Leave the separate composer empty. Type the file
+			path or use Tab for completion. Type spaces as part of the
+			filename. The command treats ~, $VAR, %, #, and glob
+			characters literally. Straps reads dimensions from the file.
+			Review the filename and provider before sharing. Cancelling
+			sends nothing. For optional interactive desktop capture,
+			see |straps-desktop-capture.txt|.
+			Use a static PNG up to 4 MiB with at most 8192 pixels
+			per side and 16777216 pixels total. Straps sends the
+			original PNG, including its metadata. Transcript receipts
+			do not authorize another send. A failed request requires
+			a new submission. The native transports support selected
+			models on Anthropic Messages, OpenAI Responses (API key),
+			and Codex login. OpenAI API keys allow gpt-5 and
+			gpt-5-mini; Codex allows gpt-5 and requires a current
+			login. Anthropic allows claude-opus-4-8, claude-sonnet-5,
+			claude-sonnet-4-6, and claude-haiku-4-5-20251001.
+			The allowlist does not establish live model availability.
+			PNG requests use request_timeout_ms as a total deadline.
+			Contextual sessions, custom endpoints and llama.cpp cannot
+			receive attachments. See README.md for usage.
+
 							*:StrapsSend*
 :StrapsSend		Submit the draft: queue steering during a run, or start
 			a turn when idle. Also bound to normal-mode <CR>.
@@ -970,7 +995,8 @@ llamacpp_model		(string|nil) nil. Model id when provider ==
 			without one, because router mode rejects a request
 			with no model.
 request_timeout_ms	(number) 300000. Idle watchdog: kill a request whose
-			stream is silent this long.
+			stream is silent this long. |:StrapsAttachImage| uses this
+			interval as a total request deadline.
 log_file		(string|nil) nil (off). Structured JSONL event log; see
 			|fn.log|.
 
@@ -1013,8 +1039,13 @@ Scoping. `registry.define` targets the active scope, or the global registry
 when no scope is active. The agent's `registry_define` tool defaults to its
 active session; its explicit scopes are `session` and `global`. Session entries
 shadow globals. A child inherits its parent's shadows, then applies its own;
-parent sessions do not see child entries. Scoped entries vanish when their
-session closes. By default, `registry.remove` removes the nearest entry in the
+parent sessions do not see child entries. Straps records tools the agent defines
+for a top-level file-backed session in <transcript>.tools.json. Child sessions
+keep their tools in memory because their parent permissions do not survive a
+restart. On resume, Straps checks the snapshot
+and the current session's permissions before registering the tools for the
+first model request. Opening the transcript does not run saved Lua. Tool-call
+grants, closure state and session entries of other kinds do not persist. By default, `registry.remove` removes the nearest entry in the
 active scope chain, then the global entry when no scoped entry exists. Its Lua
 API can target `global` or start from a numeric buffer scope.
 
@@ -1039,9 +1070,15 @@ Inspect and edit from Lua:
 Or from the agent's own tools: `registry_list`, `registry_get`,
 `registry_define` (|straps-tools|).
 
+Tool definitions accept optional boolean `read` and `write` flags. Set `read`
+to true when a tool may overlap other reads in the same batch. A true `write`
+flag keeps the batch serial even when `read` is true. Unflagged custom tools
+stay serial. Neither flag grants permission. Use `ctx.await` for operations
+that wait; a blocking Lua call still blocks Neovim.
+
 						*registry.get* *registry.bind*
 What you get back. `registry.get(name)` returns a read-only COPY of the
-entry's public fields (`name, kind, doc, input_schema, capability, source,
+entry's public fields (`name, kind, doc, input_schema, capability, read, write, source,
 version, seq, scope`) — never the compiled function, and never the stored
 table, so writes to it change nothing. To chain onto a previous definition
 (the |fn.capability| example under |straps-auto|), capture it with

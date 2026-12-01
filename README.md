@@ -7,10 +7,16 @@ Straps puts a coding agent inside the editor instead of beside it. Agents can in
 - **The conversation is a buffer.** Edit an earlier message or tool result, then continue from the transcript you see.
 - **Tools meet the editor.** File edits respect unsaved buffers. Diagnostics, definitions, references, quickfix lists, diffs, terminals, and undo are first-class tools. `run_in_terminal` runs its command in a hidden terminal buffer by default. Use `show=true` to open a split while it runs, or `show_terminal` to see the output later. Opening the split does not move focus. When a reply cites two or more `path:line` locations, straps loads them into the session window's location list (titled `straps: reply refs`), so `:lnext` walks the reply. Locations an on-screen session loads with `set_findings` also show as INFO diagnostics (source `straps`) in signs and `]d`/`[d`, until its next `set_findings`; set `findings_diagnostics = false` to turn them off.
 - **Tooling can adapt.** Tools, hooks, providers, and core functions live in a runtime registry. You or the agent can inspect and redefine them.
-- **Improvements can persist.** Keep project-specific tools and knowledge in `.straps.lua`, or keep personal entries in your Neovim configuration.
+- **Improvements can persist.** Straps saves tools the agent defines for a top-level, file-backed session beside its transcript in `<transcript>.tools.json`. Resuming the session restores eligible tools before the first model request. Keep tools for other sessions in `.straps.lua` or your Neovim configuration.
 - **Sessions can work together.** Agents can delegate work to subagents, message each other with `send_message`, subscribe to another agent's run start, run end, or close with `watch_agent` (an idle watcher is started when the event fires), and coordinate through shared Neovim buffers. A subagent uses its parent's resolved provider and that provider's model unless `spawn` names others. A message from the harness or another agent renders as `harness` / `agent N` in the transcript.
 
 For example, after registering `tool.check_parser`, spawn the child with `allow=["check_parser"]` and `report_calls=["check_parser"]`. `spawn_wait` reports whether the dispatcher ran that definition, even if the child’s answer says otherwise. Read the check’s result to determine whether the tests passed. `report_calls` alone grants no permission.
+
+## Attach a PNG
+
+In an idle Straps session, leave the composer empty and write your question in the transcript’s trailing user block. Run `:StrapsAttachImage ./screenshots/login.png` and review the filename, image dimensions, and destination before choosing **Share once**. Straps reads the dimensions from the PNG. Use a static PNG up to 4 MiB, 8192 pixels per side, and 16,777,216 pixels total. The provider receives the original file, including embedded metadata.
+
+The transcript keeps a text receipt. Subsequent turns, forks, and reopened sessions do not receive the pixels. A failed upload requires a new submission. See `:help :StrapsAttachImage` for supported routes. For interactive desktop capture on macOS or Wayland, enable the optional `:StrapsCaptureRegion` command as described in `:help straps-desktop-capture.txt`. Desktop capture installs no model tool.
 
 ## Requirements
 
@@ -183,6 +189,8 @@ An agent can also define session-scoped entries while it works. The `lua` grant 
 
 Direct global definitions, malformed or unclassified definition requests, and definitions of `hook.confirm`, `fn.capability`, `fn.readonly_policy`, `tool.registry_define`, `hook.guard`, and `hook.guard.*` use `define` and require confirmation. `registry_define` has no blanket “Always this tool” approval or tool-name grant bypass; invoking its session shadow also remains `define`. Unknown global tools remain `agent_tool`. These are dispatch rules, not a Lua sandbox: approved Lua runs with Neovim process privileges. A `lua`-enabled restricted child may use ordinary session extensions, and a readonly child may define session skills; bare `allow={"registry_define"}` is denied. Contextual dispatch retains ancestor ceiling checks and definition identities. Transcript excision permissions are unchanged. Combined manual approval for defining and using an extension is deferred.
 
+To let a session tool run alongside other reads, set `read = true` on its definition and use `ctx.await` when it waits. Omit `write` or set it to `false`. A tool with `write = true` keeps the batch serial, even if it also reads. Custom tools without flags stay serial. These flags affect scheduling; they grant no permission to define or call a tool.
+
 ### Persistent entries
 
 Straps loads personal entries from:
@@ -205,6 +213,7 @@ A personal entries file saved with `registry.dump()` pins the entry sources it h
 | --- | --- |
 | `:Straps[!] [{cats}] [-- {instruction}]` | Open a new session. `{cats}` pre-grants permission categories (`edit,exec`, `all`), `-- {instruction}` seeds the request, `!` sends it. |
 | `:StrapsAsk[!] [text]` | Quote the given Ex line range (`:[range]StrapsAsk`; default: the current line) under a `path:first-last` header in a fenced block, with `text` after it, for the current or sole visible session, else the most recently focused session, else a new session. An existing session gets it in its draft; a new session starts with it as its request. `!` sends. Split modifiers such as `:vertical` place a new window. In contextual mode the quote is data and `text` is the instruction, so the request reads `text`, a blank line, then the quote: an existing session must be idle with no unsent request, `text` is required, and the request submits at once. |
+| `:StrapsAttachImage {path}` | Read a PNG file and approve one submission of the trailing user block. |
 | `:StrapsSend` | Submit the draft. Queue it as steering during a run, or start a turn when idle. |
 | `:StrapsSendNow` | Stop the active run and submit the draft as the next turn after it ends. Does not undo tools that ran. |
 | `:StrapsSteer [text]` | Without text, move to the composer. With text, queue it for the active run or add it to the trailing user block if idle. |

@@ -179,6 +179,11 @@ command("StrapsOutline", function()
   require("straps.outline").toggle()
 end, { desc = "straps: toggle the session outline reading view" })
 
+command("StrapsAttachImage", function(opts)
+  require("straps.images").attach_file(opts.args)
+end, { nargs = 1, complete = function(...) return require("straps.images").complete_file(...) end,
+  desc = "straps: confirm a PNG file for one request" })
+
 command("StrapsSend", function()
   local bufnr = resolve_session()
   if not bufnr then

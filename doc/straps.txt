@@ -1439,6 +1439,15 @@ hook.after_tool(name, input, result, ok, ctx) -> result?
 		`hook.after_tool.<suffix>` receives the current result and any
 		non-nil return replaces it for the next subscriber.
 
+						*hook.on_file_result*
+hook.on_file_result(name, files, ctx)
+		Observes successful default file tool results after output
+		guards and transcript append. Return values have no effect.
+		For read_file, files is { cwd, path } with the requested path.
+		For glob, files is { cwd, paths } with complete original match
+		lines that survived truncation and guards. Failed calls do
+		not notify this hook. cwd is the execution working directory.
+
 ==============================================================================
 9. CORE FUNCTIONS (fn.*)				*straps-fn*
 

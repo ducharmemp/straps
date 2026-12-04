@@ -31,6 +31,7 @@ return function(input, ctx)
   if type(input.pattern) ~= "string" or input.pattern == "" then
     error("glob: pattern must be a non-empty string", 0)
   end
+  local cwd = vim.fn.getcwd()
   local ok, matches = pcall(vim.fn.glob, input.pattern, false, true)
   if not ok then
     error("glob: invalid pattern " .. input.pattern .. ": " .. tostring(matches):gsub("^Vim:", ""), 0)
@@ -39,14 +40,20 @@ return function(input, ctx)
     return "no matches for pattern: " .. tostring(input.pattern)
   end
   local total = #matches
-  local out = {}
+  local out, rows, offset = {}, {}, 0
   for i = 1, math.min(total, 500) do
-    out[#out + 1] = matches[i]
+    local path = matches[i]
+    out[i] = path
+    offset = offset + #path
+    if not path:find("[%z\1-\31\127]") and path:find("%S") then
+      rows[#rows + 1] = { path = path, last = offset }
+    end
+    offset = offset + 1
   end
   if total > 500 then
     out[#out + 1] = string.format("[truncated: showing 500 of %d matches]", total)
   end
-  return table.concat(out, "\n")
+  return table.concat(out, "\n"), { cwd = cwd, rows = rows }
 end
 ]==],
   })

@@ -3,7 +3,7 @@
 -- provider/tools/hooks (await/emit/on_cancel/cancelled), and the turn loop:
 -- parse buffer -> provider -> tool_use blocks -> tool_results -> repeat.
 
-local M = {}
+local M = { observes_file_results = true }
 
 local unpack = unpack or table.unpack
 
@@ -396,12 +396,13 @@ local function normalize_result(ok, result)
   return tostring(result)
 end
 
-local function post_tool(ctx, block, cfg, ok, result, attempt)
+local function post_tool(ctx, block, cfg, ok, result, attempt, observed)
   local name, input = block.name, block.input or {}
+  local cut = #result
   if #result > cfg.max_tool_result_bytes then
     -- Back the cut up to a UTF-8 character boundary so we never emit a byte
     -- sequence split mid-character into the transcript / API payload.
-    local cut = cfg.max_tool_result_bytes
+    cut = cfg.max_tool_result_bytes
     while cut > 0 do
       local b = result:byte(cut + 1)
       if not b or b < 0x80 or b >= 0xC0 then break end -- next byte is not a continuation byte
@@ -426,16 +427,26 @@ local function post_tool(ctx, block, cfg, ok, result, attempt)
   local withheld
   result, ok, withheld = registry.after_guards(name, input, tostring(result), ok, ctx)
   if withheld and attempt then reports.withheld(attempt); attempt = nil end
-  return ok, tostring(result), attempt
+  result = tostring(result)
+  if ok and observed and observed.rows then
+    local visible = {}
+    for line in (result .. "\n"):gmatch("([^\n]*)\n") do visible[line] = true end
+    local paths = {}
+    for _, row in ipairs(observed.rows) do
+      if row.last <= cut and visible[row.path] then paths[#paths + 1] = row.path end
+    end
+    observed = #paths > 0 and { cwd = observed.cwd, paths = paths } or nil
+  end
+  return ok, result, attempt, ok and observed or nil
 end
 
 -- Stage 2: run -> normalize -> post_tool.
 local function finish_tool(ctx, block, cfg, run, attempt)
-  local ok, result, matched = run(ctx, attempt)
-  return post_tool(ctx, block, cfg, ok, normalize_result(ok, result), matched)
+  local ok, result, matched, observed = run(ctx, attempt)
+  return post_tool(ctx, block, cfg, ok, normalize_result(ok, result), matched, observed)
 end
 
-local function append_tool_result(bufnr, block, ok, result, run, attempt)
+local function append_tool_result(bufnr, block, ok, result, run, attempt, observed)
   if transaction_faults[bufnr] then return end
   local management = require("straps.context_management")
   if block.name == "context_retrieve" then
@@ -464,6 +475,9 @@ local function append_tool_result(bufnr, block, ok, result, run, attempt)
     { id = block.id, is_error = not ok }, tostring(result))
   if attempt then reports.appended(attempt) end
   if run and run.turn_appended then run.turn_appended[block] = true end
+  if observed and run and not run.cancelled then
+    pcall(registry.call_hooks, "hook.on_file_result", block.name, observed, run.ctx)
+  end
 end
 
 pair_turn = function(bufnr, run)
@@ -716,8 +730,8 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
   local state = require("straps.state")
   local out = { n_calls = 0, n_errors = 0 }
   local items = run.turn_items
-  local function record(block, ok, text, ms, matched)
-    append_tool_result(bufnr, block, ok, text, run, matched)
+  local function record(block, ok, text, ms, matched, observed)
+    append_tool_result(bufnr, block, ok, text, run, matched, observed)
     if not ok then
       out.n_errors = out.n_errors + 1
       out.last_error = text
@@ -773,7 +787,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
         progress(bufnr, ctx, { type = "tool", name = block.name }, "tool: " .. tostring(block.name))
         diag.current = block
         local t0 = vim.uv.hrtime()
-        item.ok, item.raw, item.matched = item.run(ctx, item.attempt)
+        item.ok, item.raw, item.matched, item.observed = item.run(ctx, item.attempt)
         item.executed = true
         item.ms = math.floor((vim.uv.hrtime() - t0) / 1e6)
         diag.current = nil
@@ -793,8 +807,9 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
           ok, text = false, "straps: could not encode the tool result: " .. tostring(s)
         end
         if texts[block] then text = text .. "\n" .. texts[block] end
-        ok, text, item.matched = post_tool(ctx, block, cfg, ok, text, item.matched)
-        record(block, ok, text, item.ms, item.matched)
+        local observed
+        ok, text, item.matched, observed = post_tool(ctx, block, cfg, ok, text, item.matched, item.observed)
+        record(block, ok, text, item.ms, item.matched, observed)
       else
         record(block, false, item.final or CANCELLED_TEXT, 0)
       end
@@ -1184,11 +1199,11 @@ local function run_turns(bufnr, ctx, run)
           pending = pending - 1
         elseif not job.done then
           job.started = vim.uv.hrtime()
-          local function finish(ok, result, matched)
+          local function finish(ok, result, matched, observed)
             if job.done then return end
             job.done = true
             job.ok = ok
-            job.result, job.matched = tostring(result), matched
+            job.result, job.matched, job.observed = tostring(result), matched, observed
             job.ms = math.floor((vim.uv.hrtime() - job.started) / 1e6)
             pending = pending - 1
             if pending == 0 and resolve_batch then resolve_batch() end
@@ -1218,7 +1233,7 @@ local function run_turns(bufnr, ctx, run)
         if run.cancelled and not job.done then
           ok, result = false, "run cancelled before this tool executed"
         end
-        append_tool_result(bufnr, block, ok, result, run, job.matched)
+        append_tool_result(bufnr, block, ok, result, run, job.matched, job.observed)
         if not ok then
           n_errors = n_errors + 1
           last_error = result

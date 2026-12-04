@@ -371,7 +371,7 @@ The complete reference lives in `:help straps`:
 - `:help straps-session`
 - `:help straps-registry`
 - `:help straps-tools`
-- `:help straps-hooks`
+- `:help straps-hooks` (including `hook.on_file_result` for file results after output guards)
 - `:help straps-skills`
 - `:help straps-subagents`
 - `:help straps-auto`

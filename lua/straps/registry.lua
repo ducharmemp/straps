@@ -906,7 +906,10 @@ local function gate_tool(name, input, ctx, opts)
     local matched = attempt and reports.body(attempt, entry.identity)
     local outer_defining = defining_for[co]
     defining_for[co] = name == "registry_define" and default_identities[full] == entry.identity and (opts and opts.confirm) and active or nil
-    local ok_run, raw = pcall(entry.fn, frozen, run_ctx or ctx)
+    local builtin = entry.identity == default_identities[full]
+    local read = builtin and name == "read_file" and { path = frozen.path, cwd = vim.fn.getcwd() } or nil
+    local ok_run, raw, extra = pcall(entry.fn, frozen, run_ctx or ctx)
+    local observed = ok_run and (read or (builtin and name == "glob" and extra)) or nil
     defining_for[co] = outer_defining
     if matched then reports.outcome(attempt, ok_run and "returned" or "raised") end
     executing_calls[co] = outer_call
@@ -918,7 +921,7 @@ local function gate_tool(name, input, ctx, opts)
     end
     executing_name[co] = outer
     if handle then calls[handle] = nil end
-    return ok_run, raw, matched and attempt or nil
+    return ok_run, raw, matched and attempt or nil, observed
   end
   local function discard(reason)
     if not used then invalidate(reason) end

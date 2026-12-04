@@ -93,6 +93,7 @@ hook.after_write	straps.txt	/*hook.after_write*
 hook.before_tool	straps.txt	/*hook.before_tool*
 hook.confirm	straps.txt	/*hook.confirm*
 hook.guard	straps.txt	/*hook.guard*
+hook.on_file_result	straps.txt	/*hook.on_file_result*
 hook.on_progress	straps.txt	/*hook.on_progress*
 hook.on_run_end	straps.txt	/*hook.on_run_end*
 hook.on_run_end.notify_parent	straps.txt	/*hook.on_run_end.notify_parent*

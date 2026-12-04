@@ -684,6 +684,9 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
          `pcall`'d away), then `registry.after_guards(name, input, result, ok,
          ctx)` (op `"after"`; they see exactly the bytes the model will;
          `false` blocks, a string replaces), then append the `tool_result`.
+         On both loop paths, `hook.on_file_result` observes successful default
+         `read_file` calls and complete default `glob` matches still present
+         after truncation and guards. Observation follows the append.
       Consequences: the confirm prompts of a segment all come before its first
       call runs; a guard or confirm for call N sees the files as they were
       before its segment (plus the preview above); `hook.before_tool` fires

@@ -251,8 +251,29 @@
         "type": "PREC",
         "value": 2,
         "content": {
-          "type": "STRING",
-          "value": "%%[straps:assistant]%%"
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "STRING",
+              "value": "%%[straps:assistant]%%"
+            },
+            {
+              "type": "STRING",
+              "value": "%%[straps:assistant_message]%%"
+            },
+            {
+              "type": "STRING",
+              "value": "%%[straps:assistant_commentary]%%"
+            },
+            {
+              "type": "STRING",
+              "value": "%%[straps:assistant_final_answer]%%"
+            },
+            {
+              "type": "STRING",
+              "value": "%%[straps:assistant_null]%%"
+            }
+          ]
         }
       }
     },

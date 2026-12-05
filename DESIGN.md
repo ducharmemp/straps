@@ -365,13 +365,12 @@ A block starts with a **marker line** and runs until the next marker or EOF:
 <content lines>
 ```
 
-`KIND` ∈ `system | user | assistant | tool_use | tool_result`.
+`KIND` ∈ `system | user | assistant | assistant_message | assistant_commentary | assistant_final_answer | assistant_null | tool_use | tool_result`.
 Attrs: `tool_use` → `{"id":"...","name":"..."}`; `tool_result` →
 `{"id":"...","is_error":true|false}`; others none.
 
 - `tool_use` content = pretty-printed JSON of the tool input.
-- Content is trimmed of leading/trailing blank lines on parse; the writer puts
-  one blank line before each marker for readability.
+- The writer puts one blank separator before each marker. The four `assistant_` markers preserve surrounding whitespace in each Responses item; the parser removes only the separator. Other block kinds trim leading and trailing blank lines.
 - **Escaping:** a content line that starts with `%%[straps:` is written with
   the prefix `%%[[esc]]` prepended; the parser strips exactly that prefix once.
   Apply on append, strip on parse. (Also escape lines starting with `%%[[esc]]`
@@ -1185,7 +1184,7 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
   or a non-zero exit falls back to the plain body with no header; a cancel
   during compression ends the call with `stop_reason = "cancelled"` like a
   cancel during curl. The `fn.log` request event carries `bytes` (JSON) and
-  `wire_bytes` (what curl sent). The OpenAI backend sends plain JSON and
+  `wire_bytes` (the payload size prepared for curl). The OpenAI backend sends plain JSON. If the request logger edits the session buffer, Straps aborts the pending OpenAI request before dispatch. OpenAI
   logs `wire_bytes == bytes`, so a log consumer reads one field shape from
   both backends. `opts.gzip = false` (passed by `fn.provider_llamacpp`)
   skips compression: `llama-server` answers a gzip body with HTTP 415.
@@ -1326,8 +1325,8 @@ gpt-6.1-sol.
   `response.status`: `incomplete` takes the `response.incomplete` path,
   `failed` the `response.failed` path, and any other or missing status the
   `response.completed` path, as Pi does. The first terminal event finalizes;
-  a later one is ignored. `response.incomplete` keeps only function calls whose
-  `output_item.done` arrived, so a half-written call never runs; reason
+  a later one is ignored. `response.incomplete` keeps a function call only if
+  `output_item.done` confirmed it or the terminal item has `status = "completed"`. The reason
   `max_output_tokens` maps to `max_tokens`, other reasons to `end_turn`.
   `response.failed` and the `error` event kill curl and
   fail the request. Usage `input_tokens`/`output_tokens`/
@@ -1347,13 +1346,15 @@ gpt-6.1-sol.
   tell the login; a list stored from the Codex catalog in a pin or model
   pref stays on the entry after a switch to an API key, or after the catalog
   changes, until the model is picked again. With `store=false`, the adapter
-  requests encrypted reasoning items for tool continuation. The ordinary run
-  keeps native assistant output in memory and sends it back to the same model,
-  endpoint and credential while tool results continue an unchanged user turn.
-  The Messages adapter uses the same lifetime for thinking and redacted thinking.
-  New user input (including steering), a changed visible prefix, or the end of
-  the run discards that history. The editable transcript contains no reasoning.
+  requests encrypted reasoning items. A loaded session can replay those items
+  after a new user message while the protected history, model, endpoint,
+  credentials and effective instructions match. The session retains reasoning
+  in memory without a size limit. Unloading the buffer releases its history.
+  The editable transcript contains no private reasoning. The Anthropic Messages
+  adapter retains thinking and redacted thinking only for tool continuation
+  within the active user turn.
   Image submissions, contextual mode and context-managed requests omit private history.
+- Public Responses history records assistant message phases separately from private reasoning. The adapter replays each recorded `phase` on its assistant item in output order. Legacy messages have no phase. Other providers omit the field. An explicit commentary-only completion can continue the active run within its turn limit. A saved phase marker cannot authorize a new dispatch. When the request contains evidence sources and streamed text switches output items, the preview waits for the completed response before showing the remaining items.
 - Same idle watchdog and backoff scaffolding; retries HTTP 408/429/500/502/503,
   curl failures, and stream `error`/`response.failed` events whose code is
   `rate_limit_exceeded` or `server_error`, provided no text has streamed yet
@@ -1956,11 +1957,12 @@ API names (registry names prefixed `tool.`):
   redefinitions of any tool/hook/fn, including the provider and confirm hook.
 - `eval_lua {code}` — `load` + pcall, returns `vim.inspect` of results.
   Dangerous by design; gated by `hook.confirm`.
-- `spawn {task, system?, provider?, tools?, readonly?, allow?, show?, max_turns?, model?, effort?, timeout_ms?}`
+- `spawn {task, system?, provider?, tools?, readonly?, allow?, show?, model?, effort?, timeout_ms?}`
   — creates a child session buffer (`state.new_session`), chains its registry
   scope under the parent (`registry.ensure_scope`), stamps parentage/task/model/
   effort/timeout vim.b vars, seeds the task, `loop.start`s it, and **returns
-  IMMEDIATELY** with the child's buffer handle — it does NOT await. `allow`
+  IMMEDIATELY** with the child's buffer handle — it does NOT await. Spawned
+  children use `config.max_turns`; `spawn` rejects a `max_turns` argument. `allow`
   (array of strings) grants the child permission categories: each entry is a
   grantable category (validated against `fn.capability()`'s grantable list) or
   a specific tool api name; an unknown entry errors at spawn time, and so does
@@ -3425,9 +3427,14 @@ carried no sender and was a no-op on an idle peer.
   `agents.register_tools`.
 - **Permissions.** `fn.capability` puts `send_message` in the `spawn` category
   (it writes into another agent's session: the same blast-radius class as
-  starting one), so a top-level session without `:StrapsAuto spawn` confirms
-  each send. Gated children get two rules, neither a seeded grant: the
-  shared `registry.child_permission` check, also called by the per-child `hook.confirm`, allows
+  starting one). The stock `spawn`, `spawn_wait`, and `send_message` identities
+  skip ordinary confirmation and contextual assessment. The registry checks
+  the local targets against the frozen call and still runs the custom confirm
+  hook, contextual stamp and ceiling checks, and exact-call consumption.
+  `spawn` requests separate approval for each resolved route other than the
+  parent’s current route, once per parent session. The stock child dispatch
+  rechecks its destination. Gated children get two rules, neither a seeded grant: the
+  shared `registry.child_permission` check, also applied before `hook.confirm`, allows
   `send_message` with `to == "parent"` without a grant, and
   the tool body refuses any target outside a gated sender's family (its
   parent, its own children, or immediate siblings sharing a valid session

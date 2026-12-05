@@ -1,10 +1,11 @@
 local M = {}
 local requests = setmetatable({}, { __mode = "k" })
+local memory = require('straps.buffer_reasoning')
 
-function M.bind(run, ctx, req, transcript_system)
+function M.bind(run, ctx, req, transcript_system, rows)
   local state = run.reasoning or { native = {} }
   run.reasoning = state
-  requests[req] = { run = run, state = state, owner = ctx.await, system = transcript_system, tick = vim.api.nvim_buf_get_changedtick(ctx.bufnr) }
+  requests[req] = { run = run, state = state, owner = ctx.await, system = transcript_system, rows = rows, tick = vim.api.nvim_buf_get_changedtick(ctx.bufnr) }
 end
 
 function M.release(req)
@@ -21,7 +22,8 @@ local function forget(s)
   s.native, s.prefix, s.route = {}, nil, nil
 end
 
-local function continues(prefix, messages)
+local function continues(prefix, messages, commentary, guard)
+  if commentary then return type(guard) == 'function' and vim.deep_equal(prefix, messages) end
   if #messages ~= #prefix + 1 then return false end
   for i, m in ipairs(prefix) do
     if not vim.deep_equal(m, messages[i]) then return false end
@@ -41,11 +43,52 @@ local function continues(prefix, messages)
   return true
 end
 
+function M.retained(ctx, req, route)
+  local b = binding(ctx, req)
+  if not b or not b.rows then return {} end
+  if b.tick ~= vim.api.nvim_buf_get_changedtick(ctx.bufnr) then
+    b.memory, b.version = nil, nil
+    return {}
+  end
+  local s = memory.watch(ctx.bufnr)
+  if not s then return {} end
+  local entries, version = memory.prepare(s, route, req, b.rows)
+  b.memory, b.version = s, version
+  if b.state.memory and (b.state.memory ~= s or b.state.version ~= version) then forget(b.state) end
+  return entries
+end
+
+function M.exclude_buffer(ctx, req)
+  local b = binding(ctx, req)
+  if b and b.rows then
+    memory.clear(ctx.bufnr)
+    if b.state.route and b.state.route.provider == 'openai' then forget(b.state) end
+  end
+end
+
+function M.exclude(ctx, req)
+  local b = binding(ctx, req)
+  if b then
+    memory.clear(ctx.bufnr)
+    forget(b.state)
+    b.memory, b.version = nil, nil
+  end
+end
+
+function M.stage(ctx, req, visible, insertions)
+  local b = binding(ctx, req)
+  if b and b.memory then
+    b.run.reasoning_commit = function()
+      memory.commit(b.memory, b.version, ctx.bufnr, req, visible, insertions)
+    end
+  end
+end
+
 function M.lookup(ctx, req, route)
   local b = binding(ctx, req)
   if not b then return {} end
   local s = b.state
-  if s.prefix and (s.system ~= b.system or not vim.deep_equal(route, s.route) or not continues(s.prefix, req.messages)
+  if s.prefix and (s.system ~= b.system or not vim.deep_equal(route, s.route) or not continues(s.prefix, req.messages, s.commentary, ctx.phase_guard)
     or b.tick ~= vim.api.nvim_buf_get_changedtick(ctx.bufnr)) then forget(s) end
   return vim.deepcopy(s.native)
 end
@@ -66,14 +109,22 @@ local function transcript_content(visible)
   return blocks
 end
 
-function M.save(ctx, req, route, visible, native)
+function M.save(ctx, req, route, visible, native, assistant_prefix, commentary)
   local b = binding(ctx, req)
-  if not b then return end
+  if not b or (route.provider == 'openai' and b.rows and (not b.memory or b.memory.version ~= b.version)) then return end
   local s = b.state
   s.prefix = vim.deepcopy(req.messages)
-  s.prefix[#s.prefix + 1] = { role = 'assistant', content = transcript_content(visible) }
+  if assistant_prefix then
+    local last = s.prefix[#s.prefix]
+    if type(last.content) ~= 'table' then last.content = { { type = 'text', text = last.content } } end
+    vim.list_extend(last.content, vim.deepcopy(visible))
+    native = vim.list_extend(assistant_prefix, native)
+  else
+    s.prefix[#s.prefix + 1] = { role = 'assistant', content = route.provider == 'openai' and vim.deepcopy(visible) or transcript_content(visible) }
+  end
   s.native[#s.prefix] = vim.deepcopy(native)
-  s.route, s.system = vim.deepcopy(route), b.system
+  s.route, s.system, s.commentary = vim.deepcopy(route), b.system, commentary
+  s.memory, s.version = b.memory, b.version
 end
 
 return M

@@ -13,6 +13,7 @@
 local M = {}
 
 function M.register()
+  require("straps.delegation")
   local files = require("straps.layers.files")
   local agents = require("straps.layers.agents")
   local exec = require("straps.layers.exec")

@@ -217,6 +217,7 @@ function M.setup(config)
     return result
   end
   local function target_current(record, human_override, cwd)
+    if record.stock_delegation then return true end
     local resolved = targets(record.binding, cwd)
     if not vim.deep_equal(resolved, record.targets) then return false, "target facts changed" end
     if record.targets.unavailable then return human_override == true, "material target facts unavailable" end
@@ -242,10 +243,14 @@ function M.setup(config)
       decision = copy(decision.decision_identity), failure = decision.failure, conflicts = copy(decision.conflicts),
       reason = decision.reason or (outcome == "deny" and "contextual authorization denied" or nil) }
   end
-  local function assess(handle, binding, ctx)
+  local function assess(handle, binding, ctx, stock_delegation)
     next_record = next_record + 1
     local record = { id = next_record, handle = handle, binding = copy(binding) }
     records[handle], records[record.id] = record, record
+    if stock_delegation and not reopening[ctx] then
+      record.stock_delegation = true
+      return { decision = "allow" }
+    end
     record.targets = targets(binding)
     local adapter, reason = provider()
     local decision
@@ -447,7 +452,7 @@ function M.setup(config)
   end
   function human.reopen(id, ctx)
     local record = records[id]
-    if not record or not record.terminal or record.execution_started or record.replay_started
+    if not record or record.stock_delegation or not record.terminal or record.execution_started or record.replay_started
         or not ctx or ctx.bufnr ~= record.binding.session then
       return false, "decision cannot be reopened"
     end

@@ -269,10 +269,15 @@ local function preview(buf, st)
   local tail = vim.api.nvim_buf_get_lines(buf, start, count, false)
   local first, last
   local ending = #tail
+  local match_marker = require("straps.state").match_marker
   for i = #tail, 1, -1 do
-    local kind = tail[i]:match("^%%%%%[straps:([%w_]+)")
-    if kind then
-      if kind == "assistant" then first, last = i + 1, ending; break end
+    local kind, _, inline = match_marker(tail[i])
+    if kind or tail[i] == "%%[straps:draft]%%" then
+      if kind == "assistant" then
+        first, last = i + 1, ending
+        if inline then first, tail[i] = i, inline end
+        break
+      end
       ending = i - 1
     end
   end

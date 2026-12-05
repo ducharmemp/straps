@@ -129,7 +129,8 @@ function M.register_spawn()
       .. " conversation, and you collect it with spawn_wait then (it returns at"
       .. " once for a finished child). Parameters: task (required); system (optional) — extra"
       .. " standing instructions, prepended to the task; provider (optional) —"
-      .. " child backend, inherited from this session/global default when unset; tools (optional array"
+      .. " child backend, inherited from this session/global default when unset. The first spawn"
+      .. " on each different resolved provider route requires human approval; tools (optional array"
       .. " of tool names) — the child sees only these tools (an unknown name is an error); readonly (optional"
       .. " boolean) — the child may read, watch/unwatch any agent, and message its"
       .. " parent without grants; other writes are denied (equivalent to allow={});"
@@ -142,8 +143,7 @@ function M.register_spawn()
       .. " that is itself readonly/allow-gated can grant only a subset of its"
       .. " own grants, and its children default to readonly; nesting depth is"
       .. " capped by config.max_spawn_depth; show (optional boolean) —"
-      .. " open the child's transcript in a split; max_turns (optional,"
-      .. " default 24); model (optional) — run the child on this model id"
+      .. " open the child's transcript in a split; model (optional) — run the child on this model id"
       .. " instead of the session's; effort (optional) — extended-thinking"
       .. " effort name for the child; timeout_ms (optional, default 600000) —"
       .. " enforced by spawn_wait. Set report_calls to collect a dispatcher report for named tools during"
@@ -173,7 +173,6 @@ function M.register_spawn()
           description = "Grant these permission categories (edit, delete, exec, lua, net, spawn) or specific tool names to the child: granted calls and readonly exceptions run without prompting; other calls are denied. readonly=true is equivalent to allow={}.",
         },
         show = { type = "boolean", description = "Open the child's transcript buffer in a split." },
-        max_turns = { type = "integer", description = "Child turn budget (default 24)." },
         model = { type = "string", description = "Model id for the child (default: this session's model)." },
         effort = { type = "string", description = "Extended-thinking effort name for the child (default: this session's effort)." },
         timeout_ms = { type = "integer", description = "Wall-clock cap in milliseconds (default 600000), enforced by spawn_wait." },
@@ -181,7 +180,7 @@ function M.register_spawn()
       required = { "task" },
     },
     source = [==[
-local function spawn(input, ctx, transaction)
+local function spawn(input, ctx, transaction, prepare_route)
   local task = input.task
   if type(task) ~= "string" or task == "" then
     error("spawn: task must be a non-empty string", 0)
@@ -302,7 +301,6 @@ local function spawn(input, ctx, transaction)
   local record = reports.prepare(ctx.bufnr, input.report_calls)
   local child = transaction and transaction.construct(child_options) or state.new_session(child_options)
   vim.b[child].straps_spawn_depth = depth + 1
-  vim.b[child].straps_max_turns = math.floor(tonumber(input.max_turns) or 24)
   -- Timeout is stored for spawn_wait to enforce (spawn itself returns at once).
   -- Stamp the start time too, so the deadline measures the child's real
   -- lifetime, not just the time spent inside spawn_wait.
@@ -364,18 +362,6 @@ local function spawn(input, ctx, transaction)
     -- and a tool body cannot grant its own session, so a child cannot forge
     -- or shed it through spawn.
     registry.grant(child, "spawn:gated")
-    registry.define({
-      name = "hook.confirm",
-      kind = "hook",
-      doc = "spawn: readonly/allow child — permit reads, granted calls, builtin"
-        .. " watch/unwatch on any agent and parent messaging; deny other calls."
-        .. " readonly uses an empty grant set.",
-      source = [[
-return function(name, tin, tctx)
-  return require("straps.registry").child_permission(name, tin, tctx)
-end
-]],
-    }, { scope = child })
   end
 
   local header = task
@@ -385,6 +371,7 @@ end
   state.append_text(child, header)
 
   if transaction then transaction.attach(child) end
+  if prepare_route then prepare_route(child) end
   if record then reports.bind(child, record) end
   loop.start(child, { source = "agent", call_report = record })
   -- If the parent run is cancelled before the matching spawn_wait, nothing
@@ -422,8 +409,13 @@ end
   end
   return out
 end
-return function(input, ctx)
-  return require("straps.contextual_children").spawn(input, ctx, spawn)
+return function(input, ctx, prepare_route)
+  if input.max_turns ~= nil then
+    error("spawn: max_turns is not supported; set config.max_turns instead", 0)
+  end
+  return require("straps.contextual_children").spawn(input, ctx, function(options, context, transaction)
+    return spawn(vim.deepcopy(options), context, transaction, prepare_route)
+  end)
 end
 ]==],
   })
@@ -483,7 +475,6 @@ end
     },
     source = [==[
 return function(input, ctx)
-  local state = require("straps.state")
   local loop = require("straps.loop")
   local reports = require("straps.call_report")
 
@@ -496,11 +487,8 @@ return function(input, ctx)
   local children, records, waiting, bad = {}, {}, {}, {}
   for _, b in ipairs(bufs) do
     local child = math.floor(tonumber(b) or -1)
-    local ok_valid = child >= 0 and vim.api.nvim_buf_is_valid(child)
-    local parent
-    if ok_valid then pcall(function() parent = vim.b[child].straps_parent end) end
-    local record, foreign = reports.lookup(ctx.bufnr, child)
-    if ok_valid and (record or (not foreign and parent == ctx.bufnr)) then
+    local ok_valid, record = require("straps.delegation").wait_target(ctx.bufnr, child)
+    if ok_valid then
       children[#children + 1] = child
       records[child] = record
       if not record or reports.active(record) then waiting[#waiting + 1] = child end
@@ -630,23 +618,6 @@ return function(input, ctx)
     ctx.await(function(resolve) vim.defer_fn(resolve, 200) end)
   end
 
-  -- The child's last assistant text IS its report to us.
-  local function answer_of(child)
-    local answer = ""
-    pcall(function()
-      local msgs = state.parse(child).messages
-      for i = #msgs, 1, -1 do
-        if msgs[i].role == "assistant" then
-          local parts = {}
-          for _, p in ipairs(msgs[i].content) do
-            if p.type == "text" then parts[#parts + 1] = p.text end
-          end
-          if #parts > 0 then answer = table.concat(parts, "\n"); break end
-        end
-      end
-    end)
-    return answer
-  end
 
   -- Every claim is released here: a finished child's run end already passed
   -- hook.on_run_end, and a later run of it (a user restart, a watch wake)
@@ -671,7 +642,7 @@ return function(input, ctx)
       out[#out + 1] = ("## subagent (buffer %d) — still running\ntask: %s\ntranscript: %s")
         :format(child, task ~= "" and task or "(none)", where)
     else
-      local answer = record and (record.answer or "") or answer_of(child)
+      local answer = record and (record.answer or "") or reports.answer(child)
       local status = timed_out[child] and "timed out (stopped)" or "finished"
       if record and record.status == "unavailable" then status = "initial run unavailable" end
       if timed_out[child] and record and reports.active(record) then
@@ -863,8 +834,7 @@ end
       .. " number), rendered as `agent N`, so it is never mistaken for the"
       .. " user. A running recipient reads it at its next turn boundary"
       .. " (steering), and one blocked in spawn_wait is woken to read it; an"
-      .. " idle one finds it appended, and its run is NOT started. In an ungated session this call prompts for confirmation"
-      .. " unless the spawn category is granted. Use it for a"
+      .. " idle one finds it appended, and its run is NOT started. Stock messaging needs no ordinary confirmation. Use it for a"
       .. " note that cannot wait for a final answer: a child reporting a"
       .. " blocker or a collision to its parent, a parent redirecting a running"
       .. " child, a peer asked to stay out of a file. Write it as an"
@@ -894,17 +864,6 @@ end
 return function(input, ctx)
   local registry = require("straps.registry")
   local me = ctx and ctx.bufnr
-  if type(me) ~= "number" or not vim.api.nvim_buf_is_valid(me) then
-    error("send_message: no session buffer in context", 0)
-  end
-  local function bvar(b, name)
-    local ok, v = pcall(function() return vim.b[b][name] end)
-    if ok then return v end
-  end
-  local function is_session(b)
-    return type(b) == "number" and b > 0 and vim.api.nvim_buf_is_valid(b)
-      and bvar(b, "straps_session") == true
-  end
 
   local text = input.text
   if type(text) ~= "string" or not text:match("%S") then
@@ -915,33 +874,8 @@ return function(input, ctx)
       .. " not a report (put a long one in a file and send its path)"):format(#text), 0)
   end
 
-  local my_parent = bvar(me, "straps_parent")
-  local to = input.to
-  local target
-  if to == "parent" then
-    if not is_session(my_parent) then
-      error("send_message: this session has no parent", 0)
-    end
-    target = my_parent
-  else
-    if type(to) ~= "string" or not to:match("^%d+$") then
-      error("send_message: to must be a buffer number as digits, or \"parent\"", 0)
-    end
-    target = tonumber(to)
-    if not is_session(target) then
-      error(("send_message: buffer %s is not a straps session in this Neovim"):format(tostring(to)), 0)
-    end
-  end
-  if target == me then
-    error("send_message: that is this session", 0)
-  end
-
-  local gated = false
-  pcall(function() gated = registry.granted(me)["spawn:gated"] == true end)
-  local sibling = is_session(my_parent) and bvar(target, "straps_parent") == my_parent
-  if gated and target ~= my_parent and bvar(target, "straps_parent") ~= me and not sibling then
-    error("send_message: a permission-gated session may message only its parent, its own children, or its immediate siblings", 0)
-  end
+  local target, reason = require("straps.delegation").message_target(me, input.to)
+  if not target then error("send_message: " .. reason, 0) end
 
   local label = "buffer " .. tostring(me)
   pcall(function() label = require("straps.ui").session_label(me) end)

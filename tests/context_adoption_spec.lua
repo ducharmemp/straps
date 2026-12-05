@@ -105,6 +105,22 @@ after_each(function()
   end
 end)
 
+it("retains the tool result before a commentary and final answer when keeping two turns", function()
+  local b = vim.api.nvim_create_buf(false, true)
+  buffers[#buffers + 1] = b
+  local evidence = string.rep("protected evidence; ", 900)
+  state.append(b, "user", nil, "inspect")
+  state.append(b, "tool_use", { id = "recent", name = "read_file" }, '{}')
+  state.append(b, "tool_result", { id = "recent" }, evidence)
+  state.append(b, "assistant", { phase = "commentary" }, "checking")
+  state.append(b, "assistant", { phase = "final_answer" }, "checked")
+  state.append(b, "user", nil, "continue")
+  straps.config.context_management.mode = "mechanical"
+  straps.config.context_management.keep_turns = 2
+  management.boundary(b, context(b), {}, {}, nil)
+  assert.is_true(vim.tbl_contains(contents(b), evidence))
+end)
+
 it("adopts real bounded leaves and merges, preserves chronology, and recovers omitted originals after reopening", function()
   local b = fixture()
   local before, original = protected(b), contents(b)

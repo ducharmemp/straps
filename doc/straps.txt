@@ -523,12 +523,19 @@ You type your message directly under the trailing `%%[straps:user]%%` marker,
 the same buffer the loop reads and appends to. Editing earlier history before
 you send is intentional, not an accident.
 
-During an ordinary run, tool results continue the current user turn. Straps
-returns native reasoning to the same provider, model, endpoint and credential
-while the visible history still matches. A user message, including steering,
-ends the continuation. Straps keeps reasoning in memory; saved sessions and
-forks contain only visible history. Image submissions, contextual mode and
-context-managed requests omit private reasoning history.
+OpenAI and Codex requests can include encrypted reasoning from earlier user
+turns in the same loaded session. Editing prior history invalidates reasoning
+from the affected point onward. Replay requires the same model, endpoint,
+credential and effective instructions. The model determines whether to use
+prior reasoning. Retention has no size limit. Use :bunload on the session to
+release its items. Saved transcripts and forks contain only visible history.
+Anthropic thinking replay ends with the user turn. Image submissions,
+contextual mode and context-managed requests omit private reasoning history.
+
+OpenAI and Codex distinguish assistant progress messages (`commentary`) from
+final messages (`final_answer`). Straps saves each public phase with its text.
+During a run, a completed commentary-only response can continue within the
+turn limit. Reopening a transcript does not start a request.
 
 Sessions are durable: the buffer is backed by a real file under
 |straps-config| `session_dir` (`*.straps`), persisted at every block boundary,
@@ -593,7 +600,10 @@ yourself.
 
 Transcript grammar. Blocks are marker lines `%%[straps:KIND]%%` (with compact
 JSON attrs for tool blocks) followed by content; KIND is one of
-`system user assistant tool_use tool_result`. `fn.render` (|straps-fn|) draws a
+`system user assistant assistant_message assistant_commentary assistant_final_answer
+assistant_null tool_use tool_result`. The four `assistant_` kinds record a
+Responses item with absent, commentary, final_answer or null phase. Each keeps
+its own text and surrounding whitespace. `fn.render` (|straps-fn|) draws a
 display-only layer of conceal + extmarks + folds over the raw markers; nothing
 mutates the buffer text. A `*.straps` file opened with |:edit| or |:buffer| gets
 the same layer the first time a window shows it. `:setlocal conceallevel=0`
@@ -2135,6 +2145,9 @@ wait early: the result lists each child still running, the message follows,
 and the agent calls `spawn_wait` again to keep waiting. A child left running
 this way still sends its completion notice when it ends.
 
+Spawned children use the `max_turns` setting from |straps-config|. Omit
+`max_turns` from `spawn` calls; supplying it raises an error.
+
 To check whether the child used a tool, pass `report_calls = { "check_parser" }`
 to `spawn`. List 1 to 32 distinct tool names visible to the parent. Grant access
 separately with `allow` if needed. `spawn_wait` reports how many times the child
@@ -2287,8 +2300,12 @@ send_message	Tool. Send a message to another session in this Neovim:
 		idle one finds it appended and is NOT started. On an idle
 		session the block lands after any text the user had typed in
 		the trailing prompt. In the `spawn` permission category
-		(|fn.capability|): a top-level session confirms each send
-		unless `:StrapsAuto spawn` is set. A readonly/allow-gated
+		(|fn.capability|). Stock `send_message`, `spawn_wait`, and
+		`spawn` skip ordinary confirmation. Custom confirmation
+		vetoes still apply. `spawn` asks once per parent session per
+		resolved provider route other than the parent’s current
+		route before sharing the child’s task and metadata.
+		A readonly/allow-gated
 		child may always send `to="parent"`; any other target needs
 		a grant and must be its parent, one of its own children, or
 		an immediate sibling sharing a valid session parent.

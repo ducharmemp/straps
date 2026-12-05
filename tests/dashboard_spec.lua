@@ -248,6 +248,8 @@ end)
 it("p retains focus and readonly; P follows only when toggled; unchanged detail preserves changedtick", function()
   local s1 = state.new_session(); vim.b[s1].straps_task = "one"
   local s2 = state.new_session(); vim.b[s2].straps_task = "two"
+  state.append(s1, "assistant", nil, "previous reply")
+  state.append(s1, "assistant", { phase = "final_answer" }, "phase preview text")
   ui.show_session(s1, "none")
   local buf = ui.open_agents("")
   local row1 = assert(find_row(buf, function(e) return e and e.bufnr == s1 end))
@@ -261,6 +263,7 @@ it("p retains focus and readonly; P follows only when toggled; unchanged detail 
     if vim.api.nvim_buf_get_name(b):match("^straps://agents%-detail/") then detail_win, detail_buf = w, b end
   end
   assert(detail_win and detail_buf, "detail window/buffer not found")
+  assert(table.concat(lines_of(detail_buf), "\n"):find("phase preview text", 1, true))
   assert(vim.bo[detail_buf].modifiable == false, "detail must be readonly")
   local ct0 = vim.b[detail_buf].changedtick or vim.api.nvim_buf_get_changedtick(detail_buf)
   require("straps.agents").details(buf)

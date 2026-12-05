@@ -226,17 +226,6 @@ local function source_blocks(bufnr, original, exclude_tail)
   return blocks
 end
 
-local function cutoff(blocks, keep)
-  local seen = 0
-  for i = #blocks, 1, -1 do
-    if blocks[i].kind == "assistant" then
-      seen = seen + 1
-      if seen >= keep then return i - 1 end
-    end
-  end
-  return 0
-end
-
 local function protected(bufnr, first, last)
   if held(bufnr) then return true end
   local original, blocks = lines(bufnr), state.list_blocks(bufnr)
@@ -578,7 +567,7 @@ end
 
 local function eligible(bufnr, cfg, original, blocks, mode)
   local result = {}
-  local last = cutoff(blocks, math.max(1, cfg.keep_turns or 2))
+  local last = (state.assistant_turn_start(blocks, math.max(1, cfg.keep_turns or 2)) or 1) - 1
   if last < 1 or not complete(blocks, 1, #blocks) then return result end
   local function add(first, final)
     local sources = {}

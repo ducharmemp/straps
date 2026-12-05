@@ -4,7 +4,7 @@ vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
 
 local registry, bridge, state, parent, controller, ctx, allocated, attached, started, committed, last_child, fail_attach, discarded, cancelled_plans
-local directory, previous_directory
+local directory, previous_directory, prepared
 local function mutate(source, name, before, after)
   if vim.env.STRAPS_CHILD_MUTANT ~= name then return source end
   local first, last = assert(source:find(before, 1, true))
@@ -21,6 +21,7 @@ before_each(function()
   directory = vim.fn.tempname()
   previous_directory = require("straps").config.session_dir
   require("straps").config.session_dir = directory
+  require("straps.provider").register()
   require("straps.layers.agents").register_spawn()
   registry.define({ name = "fn.system_prompt", kind = "fn", source = 'return function() return "PROMPT" end' })
   registry.define({ name = "fn.spawn_depth_limit", kind = "fn", source = 'return function() return 4 end' })
@@ -41,7 +42,11 @@ before_each(function()
   package.loaded["straps.contextual_children"] = bridge
   state = require("straps.state")
   allocated, attached, started, committed, fail_attach, discarded, cancelled_plans = 0, 0, 0, 0, false, 0, 0
-  bridge.install({ prepare = controller.prepare_child, attach = function(plan, child, subset, token)
+  prepared = 0
+  bridge.install({ prepare = function(...)
+    prepared = prepared + 1
+    return controller.prepare_child(...)
+  end, attach = function(plan, child, subset, token)
     controller.attach_child(plan, child)
     if fail_attach then error("injected attachment failure") end
     assert.equals("receipt", token)
@@ -133,6 +138,16 @@ it("rejects forged family and different exact call before allocation", function(
   end]] })
   assert.is_false(run({ task = "work" }))
   assert.equals(0, allocated)
+end)
+
+it("rejects max_turns before preparing a contextual spawn", function()
+  assert.is_nil(registry.get("tool.spawn").input_schema.properties.max_turns)
+  local ok, err = run({ task = "work", max_turns = 1 })
+  assert.is_false(ok)
+  assert.matches("config.max_turns", err, 1, true)
+  assert.equals(0, prepared)
+  assert.equals(0, allocated)
+  assert.equals(0, started)
 end)
 
 it("removes allocated child when attachment fails", function()

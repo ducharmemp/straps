@@ -58,7 +58,7 @@ module.exports = grammar({
 
     system_marker: (_) => marker('system'),
     user_marker: (_) => marker('user'),
-    assistant_marker: (_) => marker('assistant'),
+    assistant_marker: (_) => token(prec(2, choice(...['assistant', 'assistant_message', 'assistant_commentary', 'assistant_final_answer', 'assistant_null'].map(k => `%%[straps:${k}]%%`)))),
     tool_use_marker: (_) => marker('tool_use'),
     tool_result_marker: (_) => marker('tool_result'),
 

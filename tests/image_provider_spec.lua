@@ -122,7 +122,8 @@ describe("one-shot native PNG transport", function()
       assert.are.same({ 0, 0 }, before_http)
       assert.equals(1, resolved)
       assert.equals(1, timer_arms)
-      assert.are.same({ { type = "text_delta", text = "visible reply" } }, emitted)
+      assert.are.same({ { type = "text_delta", text = "visible reply", item_start = route ~= "anthropic" or nil, output_index = route ~= "anthropic" and 0 or nil,
+        content_index = route ~= "anthropic" and 0 or nil } }, emitted)
       assert.are.same({ { type = "text", text = "visible reply" } }, result.content)
       assert.is_true(result.complete)
       local item = route == "anthropic" and seen.body.messages[1].content[2] or seen.body.input[1].content[2]

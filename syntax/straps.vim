@@ -47,7 +47,7 @@ syn region strapsToolResultBody
 " regions above wherever they overlap.
 syn match strapsSystemMarker    "^%%\[straps:system\]%%.*$"
 syn match strapsUserMarker      "^%%\[straps:user\]%%.*$"
-syn match strapsAssistantMarker "^%%\[straps:assistant\]%%.*$"
+syn match strapsAssistantMarker "^%%\[straps:assistant\%(_message\|_commentary\|_final_answer\|_null\)\?\]%%.*$"
 syn match strapsToolUseMarker    "^%%\[straps:tool_use\]%%.*$"     nextgroup=strapsToolUseBody skipnl
 syn match strapsToolResultMarker "^%%\[straps:tool_result\]%%.*$" nextgroup=strapsToolResultBody skipnl
 

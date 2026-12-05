@@ -1280,6 +1280,35 @@ end
   assert(buf_text(bufnr):find("stopped after 2 turns", 1, true), "exhaustion note missing")
 end)
 
+it("spawn uses config.max_turns independently of the parent buffer", function()
+  allow_all()
+  local saved = straps.config.max_turns
+  finally(function() straps.config.max_turns = saved end)
+  straps.config.max_turns = 2
+  local parent = state.new_session()
+  vim.b[parent].straps_max_turns = 1
+  local before = #vim.api.nvim_list_bufs()
+  local ok, err = pcall(registry.call, "tool.spawn", { task = "probe", max_turns = false }, { bufnr = parent })
+  assert(not ok and tostring(err):find("config.max_turns", 1, true), tostring(err))
+  assert.equals(before, #vim.api.nvim_list_bufs())
+
+  _G.straps_scope_calls = 0
+  define("tool.ping", "tool", "ping", [[return function() return "pong" end]])
+  define("fn.provider", "fn", "test: request three turns", [==[
+return function()
+  _G.straps_scope_calls = _G.straps_scope_calls + 1
+  local n = _G.straps_scope_calls
+  if n >= 3 then return { stop_reason = "end_turn", content = { { type = "text", text = "done" } } } end
+  return { stop_reason = "tool_use", content = { { type = "tool_use", id = "p" .. n, name = "ping", input = { n = n } } } }
+end
+]==])
+  local result = registry.call("tool.spawn", { task = "ping" }, { bufnr = parent })
+  local child = assert(tonumber(result:match("buffer (%d+)")), result)
+  wait_done(child)
+  assert.equals(2, _G.straps_scope_calls)
+  assert.equals("max_turns", vim.b[child].straps_run_reason)
+end)
+
 -- --------------------------------------------------- auto mode / capabilities
 
 it("fn.capability classifies every category and its input-split arms", function()

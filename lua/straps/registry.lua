@@ -108,6 +108,7 @@ local function ensure_scope(bufnr, parent)
         scopes[bufnr] = nil
         grants[bufnr] = nil
         executing_for[bufnr] = nil
+        require("straps.delegation").clear(bufnr)
       end,
     })
   elseif parent ~= nil and s.parent ~= parent then
@@ -774,7 +775,7 @@ local function gate_tool(name, input, ctx, opts)
     scope_chain[#scope_chain + 1] = { cursor, scopes[cursor], scopes[cursor].parent }
     cursor = scopes[cursor].parent
   end
-  local handle, stamp, ceiling_revision
+  local handle, stamp, ceiling_revision, delegation_facts
   local prev_active = active
   if ctx and ctx.bufnr then active = ctx.bufnr end
   local entry = resolve(full)
@@ -782,7 +783,19 @@ local function gate_tool(name, input, ctx, opts)
     active = prev_active
     return false, ("straps.registry: no entry named %q"):format(full)
   end
-
+  local stock = default_identities[full] == entry.identity and require("straps.delegation").includes(name)
+  local managed = stock and (authorization or opts and opts.confirm or require("straps.delegation").is_session(session))
+  local confirm_entry = stock and resolve_in(scope, "hook.confirm")
+  local function delegation_current()
+    if not delegation_facts then return true end
+    if resolve_in(scope, "hook.confirm") ~= confirm_entry then return false, "confirmation policy changed" end
+    local prior = active
+    active = scope
+    local ok, now = pcall(require("straps.delegation").targets, name, session, frozen)
+    active = prior
+    if not ok or not vim.deep_equal(now, delegation_facts) then return false, name .. ": delegation target changed" end
+    return true
+  end
   local gate_cwd = vim.fn.getcwd()
   local gate_win = vim.api.nvim_get_current_win()
   local gate_ctx = ctx and { bufnr = ctx.bufnr, cancelled = ctx.cancelled } or nil
@@ -808,6 +821,8 @@ local function gate_tool(name, input, ctx, opts)
     for _, link in ipairs(scope_chain) do
       if scopes[link[1]] ~= link[2] or scopes[link[1]].parent ~= link[3] then return false, "resolution scope changed" end
     end
+    local target_ok, target_reason = delegation_current()
+    if not target_ok then return false, target_reason end
     if not authorization then return true end
     if authorization.ceilings.revision(session) ~= ceiling_revision then return false, "capability ceiling changed" end
     local ceiling_ok, why = authorization.ceilings.check(session, view(entry), frozen)
@@ -838,11 +853,16 @@ local function gate_tool(name, input, ctx, opts)
     if not permitted then return true, permission_reason end
     local block = run_guards("before", name, frozen, ctx)
     if block then return true, block end
+    if managed then
+      local why
+      delegation_facts, why = require("straps.delegation").targets(name, session, frozen)
+      if not delegation_facts then return true, why end
+    end
     if authorization then
       local allowed, why = valid(ctx)
       if not allowed then return true, why end
       local description = vim.deepcopy(calls[handle].description)
-      local decision = authorization.assess(handle, description, ctx)
+      local decision = authorization.assess(handle, description, ctx, stock == true)
       local current_call = calls[handle]
       if not current_call then return true, "execution family cancelled" end
       if not vim.deep_equal(description, current_call.description) then return true, "assessment mutated call" end
@@ -850,14 +870,29 @@ local function gate_tool(name, input, ctx, opts)
         return true, type(decision) == "table" and type(decision.reason) == "string" and decision.reason or "contextual authorization denied"
       end
     end
-    if opts and opts.confirm then
+    local confirm = opts and opts.confirm
+    if managed and not confirm and confirm_entry and confirm_entry.identity ~= default_identities["hook.confirm"] then
+      confirm = function(...)
+        local allowed, why = M.call("hook.confirm", ...)
+        return allowed, why, "hook"
+      end
+    end
+    if confirm then
       local detached = vim.deepcopy(frozen)
-      local allowed, why, source = opts.confirm(name, detached, ctx)
+      local allowed, why, source = confirm(name, detached, ctx)
       if not vim.deep_equal(detached, frozen) then return true, "confirmation mutated tool input" end
       if not allowed then
         local prefix = source == "hook" and "blocked by hook.confirm: " or "user denied: "
         return true, prefix .. (why or "")
       end
+    end
+    if delegation_facts and name == "spawn" then
+      local allowed, why = valid(ctx, nil, true)
+      if not allowed then return true, why end
+      allowed, why = require("straps.delegation").approve(ctx, delegation_facts, function()
+        return valid(ctx, nil, true)
+      end)
+      if not allowed then return true, why end
     end
     return false
   end)
@@ -908,7 +943,15 @@ local function gate_tool(name, input, ctx, opts)
     defining_for[co] = name == "registry_define" and default_identities[full] == entry.identity and (opts and opts.confirm) and active or nil
     local builtin = entry.identity == default_identities[full]
     local read = builtin and name == "read_file" and { path = frozen.path, cwd = vim.fn.getcwd() } or nil
-    local ok_run, raw, extra = pcall(entry.fn, frozen, run_ctx or ctx)
+    local prepare_child_route
+    if delegation_facts and name == "spawn" then
+      prepare_child_route = function(child)
+        local ok, why = valid(run_ctx, true)
+        assert(ok, why)
+        require("straps.delegation").bind(child, delegation_facts)
+      end
+    end
+    local ok_run, raw, extra = pcall(entry.fn, frozen, run_ctx or ctx, prepare_child_route)
     local observed = ok_run and (read or (builtin and name == "glob" and extra)) or nil
     defining_for[co] = outer_defining
     if matched then reports.outcome(attempt, ok_run and "returned" or "raised") end
@@ -999,6 +1042,14 @@ function M.call(name, ...)
   local entry = resolve(name)
   if not entry then
     error(("straps.registry: no entry named %q"):format(name), 0)
+  end
+  if name == "hook.confirm" then
+    local tool, input, ctx = ...
+    local allowed, why = M.child_permission(tool, input, ctx)
+    if not allowed then return false, why end
+  elseif name == "fn.provider" then
+    local _, ctx = ...
+    assert(require("straps.delegation").check_provider(ctx), "spawn: child provider route changed")
   end
   return entry.fn(...)
 end

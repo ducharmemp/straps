@@ -330,7 +330,7 @@ end
 local function empty_assistant(bufnr, b)
   if b.kind ~= "assistant" then return false end
   local lines = vim.api.nvim_buf_get_lines(bufnr, b.marker_lnum - 1, math.max(b.marker_lnum, b.last_lnum), false)
-  lines[1] = (lines[1] or ""):gsub("^%%%%%[straps:assistant%]%%%%", "")
+  lines[1] = (lines[1] or ""):gsub("^%%%%%[straps:[a-z_]+%]%%%%", "")
   for _, line in ipairs(lines) do
     if line:find("%S") then return false end
   end

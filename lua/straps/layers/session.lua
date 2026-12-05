@@ -39,7 +39,7 @@ function M.register()
       .. " so the human reading the transcript always sees what was removed and"
       .. " why, and the message structure the API requires stays intact."
       .. " Locked and never excisable: the system block, and everything from"
-      .. " the last assistant block onward (the turn in flight — this very"
+      .. " the start of the current assistant turn onward (the turn in flight — this very"
       .. " call's own blocks). Excising is idempotent, one undoable step per"
       .. " call (revert with undo_edit on the transcript file). Parameters:"
       .. " session (optional) — a subagent buffer handle from spawn (must be"
@@ -99,20 +99,7 @@ return function(input, ctx)
 
   local blocks = state.list_blocks(bufnr)
 
-  -- The turn in flight starts at the LAST assistant block: the loop appends an
-  -- empty assistant marker before the provider call, then EVERY tool_use marker
-  -- of the batch before executing any of them, and appends each result after.
-  -- So this very call's tool_use block (and its siblings') sit at or after that
-  -- index; excising one would orphan a tool_result, which the API rejects. The
-  -- same line is what makes editing a RUNNING child safe — the provider streams
-  -- text deltas into the tail block, and the tail is never eligible.
-  local inflight = 0
-  for i = #blocks, 1, -1 do
-    if blocks[i].kind == "assistant" then
-      inflight = i
-      break
-    end
-  end
+  local inflight = state.assistant_turn_start(blocks, 1) or 0
 
   local function region_lines(from_lnum, to_lnum)
     if to_lnum < from_lnum then return {} end
@@ -310,7 +297,8 @@ return function(input, ctx)
         -- in the snapshot is suspect — refuse rather than eat a neighbour.
         local marker = vim.api.nvim_buf_get_lines(bufnr,
           b.marker_lnum - 1, b.marker_lnum, false)[1] or ""
-        if not marker:find("^%%%%%[straps:" .. b.kind .. "%]%%%%") then
+        local prefix = "%%[straps:" .. state.marker_kind(b.kind, b.attrs) .. "]%%"
+        if not vim.startswith(marker, prefix) then
           error(("transcript_excise: the transcript changed underneath us"
             .. " (block %d is no longer %s) — nothing was excised; list again")
             :format(i, b.kind), 0)
@@ -336,7 +324,7 @@ return function(input, ctx)
         -- The marker line itself is emitted verbatim — it IS a marker, and
         -- escaping it would destroy the block.
         if with_marker then
-          repl[#repl + 1] = "%%[straps:" .. b.kind .. "]%%"
+          repl[#repl + 1] = prefix
         end
         repl[#repl + 1] = state.escape_line(content)
         -- Keep the blank separator line before the next marker if there was one.

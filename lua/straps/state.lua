@@ -18,6 +18,20 @@ local KINDS = {
   tool_use = true,
   tool_result = true,
 }
+local item_kinds = {
+  assistant_message = {},
+  assistant_commentary = { phase = "commentary" },
+  assistant_final_answer = { phase = "final_answer" },
+  assistant_null = { phase = vim.NIL },
+}
+
+function M.marker_kind(kind, attrs)
+  if kind ~= "assistant" or not attrs then return kind end
+  for name, item in pairs(item_kinds) do
+    if attrs.phase == item.phase then return name end
+  end
+  return "assistant_message"
+end
 local DRAFT_MARKER = "%%[straps:draft]%%"
 local draft_ns = vim.api.nvim_create_namespace("straps.draft")
 local draft_marks = {}
@@ -401,7 +415,8 @@ end
 -- directly on the prompt marker line), never silently dropped.
 local function match_marker(line)
   local kind, rest = line:match("^%%%%%[straps:([a-z_]+)%]%%%%(.*)$")
-  if not kind or not KINDS[kind] then
+  local item = item_kinds[kind]
+  if not item and not KINDS[kind] then
     return nil
   end
   if kind == "tool_use" or kind == "tool_result" then
@@ -416,8 +431,9 @@ local function match_marker(line)
     return kind, attrs, nil
   end
   local inline = rest:gsub("^ ", "", 1)
-  return kind, nil, inline ~= "" and inline or nil
+  return item and "assistant" or kind, item and vim.tbl_extend("force", {}, item), inline ~= "" and inline or nil
 end
+M.match_marker = match_marker
 
 -- Buffer lines -> { {kind, attrs, content}, ... }. Total: garbage before the
 -- first marker is ignored; content is trimmed of leading/trailing blank lines.
@@ -433,11 +449,15 @@ local function parse_blocks(bufnr)
       cur.lines[#cur.lines + 1] = unescape_line(line)
     end
   end
-  for _, b in ipairs(blocks) do
+  for i, b in ipairs(blocks) do
     local lines = b.lines
     local first, last = 1, #lines
-    while first <= last and lines[first]:match("^%s*$") do first = first + 1 end
-    while last >= first and lines[last]:match("^%s*$") do last = last - 1 end
+    if b.kind == "assistant" and b.attrs then
+      if i < #blocks and lines[last] == "" then last = last - 1 end
+    else
+      while first <= last and lines[first]:match("^%s*$") do first = first + 1 end
+      while last >= first and lines[last]:match("^%s*$") do last = last - 1 end
+    end
     b.content = table.concat(lines, "\n", first, last)
     b.lines = nil
   end
@@ -448,7 +468,7 @@ end
 --- shaped for the Anthropic Messages API. Runs of assistant + tool_use blocks
 --- and runs of tool_result blocks each collapse into one message; adjacent
 --- same-role messages are merged (the API requires alternation).
-function M.parse(bufnr)
+function M.parse(bufnr, first_block)
   local blocks = parse_blocks(bufnr)
   local system = nil
   local start = 1
@@ -489,7 +509,7 @@ function M.parse(bufnr)
     pending_orphans = {}
   end
 
-  for i = start, #blocks do
+  for i = math.max(start, first_block or 1), #blocks do
     local b = blocks[i]
     if b.kind ~= "tool_result" then
       flush_orphans()
@@ -500,7 +520,7 @@ function M.parse(bufnr)
       end
     elseif b.kind == "assistant" then
       if b.content ~= "" then -- empty assistant text is omitted
-        push("assistant", { type = "text", text = b.content })
+        push("assistant", { type = "text", text = b.content, phase = b.attrs and b.attrs.phase })
       end
     elseif b.kind == "tool_use" then
       local id = b.attrs and b.attrs.id
@@ -547,6 +567,9 @@ function M.parse(bufnr)
   return { system = system, messages = messages }
 end
 
+function M.messages(bufnr, first_block)
+  return M.parse(bufnr, first_block).messages
+end
 --- Public block index for compaction & friends (1-based):
 --- { {kind, attrs, marker_lnum, first_lnum, last_lnum}, ... }.
 --- The content range excludes the marker line itself; last_lnum is the last
@@ -600,6 +623,21 @@ function M.list_blocks(bufnr)
   return out
 end
 
+function M.assistant_turn_start(blocks, count)
+  if count <= 0 then return #blocks + 1 end
+  local start
+  for i = #blocks, 1, -1 do
+    local kind = blocks[i].kind
+    if kind == "assistant" or kind == "tool_use" then
+      start = i
+    elseif start then
+      count = count - 1
+      if count == 0 then return start end
+      start = nil
+    end
+  end
+  if count == 1 then return start end
+end
 function M._blocks_cache_size()
   local n = 0
   for _ in pairs(blocks_cache) do
@@ -1082,9 +1120,9 @@ function M.open_session_file(path)
     local running = ok_loop and type(loop.running) == "function" and loop.running(bufnr)
     local found = 0
     if not running then
-      vim.api.nvim_buf_call(bufnr, function()
-        found = vim.fn.search("\\V\\^" .. MARKER_PREFIX .. "assistant]%%", "nw")
-      end)
+      for _, block in ipairs(M.list_blocks(bufnr)) do
+        if block.kind == "assistant" then found = block.marker_lnum; break end
+      end
     end
     if found > 0 then
       vim.notify("straps: " .. vim.fn.fnamemodify(abspath, ":t")
@@ -1097,8 +1135,8 @@ end
 
 --- Append a block: marker line (+ compact-JSON attrs), then escaped content.
 function M.append(bufnr, kind, attrs, text)
-  local marker = MARKER_PREFIX .. kind .. "]%%"
-  if attrs then
+  local marker = MARKER_PREFIX .. M.marker_kind(kind, attrs) .. "]%%"
+  if attrs and kind ~= "assistant" then
     marker = marker .. " " .. vim.json.encode(attrs)
   end
   local lines = { marker }

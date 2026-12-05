@@ -813,6 +813,11 @@ return function(req, ctx, opts, image)
     stream = true,
     messages = vim.deepcopy(req.messages),
   }
+  for _, message in ipairs(body.messages or {}) do
+    for _, block in ipairs(type(message.content) == "table" and message.content or {}) do
+      if block.type == "text" then block.phase = nil end
+    end
+  end
   -- Extended thinking (config.effort, default "off"). Anthropic has two
   -- incompatible thinking mechanisms depending on model generation, and
   -- sending the wrong one 400s the whole request:
@@ -1203,6 +1208,11 @@ return function(req, ctx, opts, image)
         return on_line
       end)
     end
+    if not require("straps.delegation").check_provider(ctx, argv) then
+      watchdog_close()
+      resolve({ ok = false, status = 400, err = "spawn: child provider route changed" })
+      return
+    end
     local ok_spawn, spawned = pcall(require("straps.provider_transport").system, argv, transport, function(res)
       watchdog_close()
       if ctx.cancelled() then
@@ -1474,7 +1484,12 @@ return function(req, ctx, image)
             output = block_text(blk),
           }
         elseif blk.type == "text" then
-          text_parts[#text_parts + 1] = blk.text or ""
+          if role == "assistant" then
+            local phase = require("straps.openai_output").phase(blk.phase)
+            input[#input + 1] = { role = role, content = blk.text or "", phase = phase }
+          else
+            text_parts[#text_parts + 1] = blk.text or ""
+          end
         elseif role == "user" then
           text_parts[#text_parts + 1] = block_text(blk)
         end
@@ -1537,6 +1552,7 @@ return function(req, ctx, image)
     request_url = url
     return headers
   end
+  if codex then body.input = vim.deepcopy(input) end
   local extra_headers = codex and codex_request() or {}
   if req.context_max_output and not codex then body.max_output_tokens = req.context_max_output end
   local prepared = { body = body, provider = "openai", model = model_id, model_entry = model_entry,
@@ -1549,30 +1565,40 @@ return function(req, ctx, image)
   prepared.calibration_identity = calibration_identity()
   if ctx and ctx.context_prepare then return prepared end
   local reasoning = not image and require("straps.turn_reasoning")
-  local route, private_request, payload
-  local public_input = body.input
-  local function prepare_attempt()
+  local management = not image and require("straps.context_management")
+  local route, private_request, replacements, payload, eligible
+  local function prepare_attempt(managed)
     local auth = require("straps.provider").auth_headers("openai", api_key)
     route = { provider = "openai", model = body.model, endpoint = request_url, source = key_source,
+      instructions = vim.fn.sha256(vim.json.encode(body.instructions)),
       credential = vim.fn.sha256(vim.json.encode({ auth, extra_headers, account_id })) }
-    local replacements = reasoning and public_input == input and not require("straps.context_management").enabled(ctx.bufnr)
-      and reasoning.lookup(ctx, req, route) or {}
-    private_request = next(replacements) ~= nil
+    eligible = reasoning and vim.deep_equal(body.input, input) and not managed
+      and (not ctx.bufnr or not management.has_pending(ctx.bufnr))
+    if reasoning and not eligible then reasoning.exclude(ctx, req) end
+    local retained = eligible and reasoning.retained(ctx, req, route) or {}
+    replacements = eligible and reasoning.lookup(ctx, req, route) or {}
+    private_request = next(replacements) ~= nil or next(retained) ~= nil
+    local wire = body
     if private_request then
       local items = {}
       for i, first in ipairs(starts) do
         if replacements[i] then
           vim.list_extend(items, replacements[i])
         else
-          for j = first, (starts[i + 1] or (#input + 1)) - 1 do items[#items + 1] = input[j] end
+          local last = (starts[i + 1] or (#input + 1)) - 1
+          local insertions, k = retained[i] or {}, 1
+          for j = first, last + 1 do
+            while insertions[k] and insertions[k].before == j - first + 1 do
+              items[#items + 1], k = insertions[k].item, k + 1
+            end
+            if j <= last then items[#items + 1] = input[j] end
+          end
         end
       end
-      body.input = items
-    else
-      body.input = public_input
+      wire = vim.tbl_extend('force', body, { input = items })
     end
     if not image then require("straps.context_management").check(prepared, ctx) end
-    payload = require("straps.state").utf8_scrub(vim.json.encode(body))
+    payload = require("straps.state").utf8_scrub(vim.json.encode(wire))
   end
 
   -- streamed_text records that a text delta reached the transcript; a retry
@@ -1584,16 +1610,11 @@ return function(req, ctx, image)
     -- watchdog timer, so a refused key raises with nothing to close.
     local auth_argv = require("straps.provider").auth_headers("openai", api_key)
     vim.list_extend(auth_argv, extra_headers)
-    local content = {}        -- finished blocks in order
-    local text_block = nil    -- the single streamed text block (created lazily)
-    local text_index = nil    -- output_index of the text item last appended to
-    local tool_blocks = {}    -- output_index -> tool_use block
-    local tool_order = {}     -- preserves first-seen order of function_call items
+    local output = require("straps.openai_output").new()
+    local text_index, emitted = nil, {}
     local usage = nil
     local finalized = false
-    local done_items, last_index, terminal_output = {}, -1, nil
     local private_response = false
-    local incomplete_output = false
     local function merge_usage(u)
       if type(u) ~= "table" then return end
       usage = usage or {}
@@ -1649,85 +1670,12 @@ return function(req, ctx, image)
       end
     end
 
-    local function tool_slot(idx, item)
-      local slot = tool_blocks[idx]
-      if not slot then
-        slot = { type = "tool_use", partial = "" }
-        tool_blocks[idx] = slot
-        tool_order[#tool_order + 1] = idx
-      end
-      if type(item) == "table" then
-        if type(item.call_id) == "string" and item.call_id ~= "" then slot.id = item.call_id end
-        if type(item.name) == "string" and item.name ~= "" then slot.name = item.name end
-        if type(item.arguments) == "string" and item.arguments ~= "" then slot.partial = item.arguments end
-      end
-      return slot
-    end
-
     local finish, emit = resolve, ctx.emit
-    local function finalize(stop_reason, completed_only, complete)
-      if finalized then return end
+    local function finalize(stop_reason, complete, snapshot)
+      local result = output:finish(stop_reason, complete, snapshot, reasoning and private_request)
+      result.usage = usage
       finalized = true
-      -- Text first (one assistant text block), then tools in output order. A
-      -- truncated response keeps only the function calls the API finished, so a
-      -- half-written call never runs with empty input.
-      if text_block and text_block.text ~= "" then
-        content[#content + 1] = text_block
-      end
-      local tools = 0
-      for _, idx in ipairs(tool_order) do
-        local b = tool_blocks[idx]
-        if not b.done then complete = false end
-        if b.done or not completed_only then
-          local ok, input = pcall(vim.json.decode, b.partial ~= "" and b.partial or "{}")
-          b.input = (ok and type(input) == "table") and input or vim.empty_dict()
-          b.partial, b.done = nil, nil
-          content[#content + 1] = b
-          tools = tools + 1
-        end
-      end
-      if tools > 0 then stop_reason = "tool_use" end
-      complete = complete == true and not incomplete_output
-      local native
-      if reasoning and complete and tools > 0 then
-        local output = terminal_output
-        if not output then
-          output = {}
-          for i = 0, last_index do
-            if not done_items[i] then output = {}; break end
-            output[#output + 1] = done_items[i]
-          end
-        end
-        local encrypted, matched, texts = false, 0, {}
-        for index, item in ipairs(output) do
-          if type(item) ~= "table" or (item.status and item.status ~= "completed") then break end
-          if item.type == "reasoning" then
-            if type(item.encrypted_content) ~= "string" or item.encrypted_content == "" then break end
-            encrypted = true
-          elseif item.type == "function_call" then
-            local block = content[(text_block and 1 or 0) + matched + 1]
-            local ok, args = pcall(vim.json.decode, item.arguments)
-            if not block or block.id ~= item.call_id or block.name ~= item.name or not ok or not vim.deep_equal(block.input, args) then break end
-            matched = matched + 1
-          elseif item.type == "message" and item.role == "assistant" and type(item.content) == "table" then
-            local parts = {}
-            for _, part in ipairs(item.content) do
-              local text = type(part) == "table" and (part.type == "output_text" and part.text or part.type == "refusal" and part.refusal)
-              if type(text) ~= "string" then parts = nil; break end
-              parts[#parts + 1] = text
-            end
-            if not parts then break end
-            if #parts > 0 then texts[#texts + 1] = table.concat(parts) end
-          else
-            break
-          end
-          if index == #output and (encrypted or private_request) and matched == tools
-            and table.concat(texts, "\n\n") == (text_block and text_block.text or "") then
-            native = output
-          end
-        end
-      end
-      finish({ ok = true, content = content, stop_reason = stop_reason, usage = usage, complete = complete, native = native })
+      finish(result)
     end
 
     -- Stream-level failures whose code means "try again" retry like HTTP 429/5xx,
@@ -1737,63 +1685,35 @@ return function(req, ctx, image)
       finalized = true
       if proc then pcall(function() proc:kill(9) end) end
       finish({ ok = false, body = table.concat(raw), err = err, private_response = private_response,
-        retryable = text_block == nil and type(err) == "table" and retry_codes[err.code] == true })
+        retryable = not streamed_text and type(err) == "table" and retry_codes[err.code] == true })
     end
 
-    local function append_text(ev)
-      if type(ev.delta) ~= "string" or ev.delta == "" then return end
-      local delta = ev.delta
-      if not text_block then
-        text_block = { type = "text", text = "" }
-      elseif text_index ~= ev.output_index and text_block.text ~= "" then
-        delta = "\n\n" .. delta
-      end
-      text_index = ev.output_index
-      text_block.text = text_block.text .. delta
-      streamed_text = true
-      emit({ type = "text_delta", text = delta })
-    end
 
     local function handle_event(ev)
       if finalized then return end
       local t = ev.type
       if (type(t) == "string" and t:find("reasoning", 1, true)) or (type(ev.item) == "table" and ev.item.type == "reasoning") then private_response = true end
-      local idx = ev.output_index
-      if type(idx) == "number" and idx >= 0 and idx == math.floor(idx) then
-        last_index = math.max(last_index, idx)
-        if t == "response.output_item.done" then done_items[idx] = ev.item end
+      local delta, idx = output:event(ev)
+      if delta and delta ~= "" then
+        if streamed_text and text_index ~= idx then delta = "\n\n" .. delta end
+        streamed_text, text_index = true, idx
+        emit({ type = "text_delta", text = delta, item_start = not emitted[idx], output_index = idx, content_index = ev.content_index or 0 })
+        emitted[idx] = true
       end
-      if t == "response.output_text.delta" or t == "response.refusal.delta" then
-        append_text(ev)
-      elseif t == "response.output_item.added" or t == "response.output_item.done" then
-        if type(ev.item) == "table" and ev.item.status == "incomplete" then incomplete_output = true end
-        if type(ev.item) == "table" and ev.item.type == "function_call" then
-          local slot = tool_slot(ev.output_index or 0, ev.item)
-          if t == "response.output_item.done" and ev.item.status ~= "incomplete" then slot.done = true end
-        end
-      elseif t == "response.function_call_arguments.delta" then
-        local slot = tool_slot(ev.output_index or 0)
-        if type(ev.delta) == "string" then slot.partial = slot.partial .. ev.delta end
-      elseif t == "response.function_call_arguments.done" then
-        if type(ev.arguments) == "string" then tool_slot(ev.output_index or 0).partial = ev.arguments end
-      elseif t == "response.done" and type(ev.response) == "table" and ev.response.status == "incomplete" then
+      if t == "response.done" and type(ev.response) == "table" and ev.response.status == "incomplete" then
         handle_event({ type = "response.incomplete", response = ev.response })
       elseif t == "response.done" and type(ev.response) == "table" and ev.response.status == "failed" then
         handle_event({ type = "response.failed", response = ev.response })
       elseif t == "response.completed" or t == "response.done" then
         merge_usage(type(ev.response) == "table" and ev.response.usage)
         local status = type(ev.response) == "table" and ev.response.status
-        local output = type(ev.response) == "table" and ev.response.output
-        if type(output) == "table" then terminal_output = output end
-        for _, item in ipairs(type(output) == "table" and output or {}) do
-          if type(item) == "table" and item.status == "incomplete" then incomplete_output = true end
-        end
-        finalize("end_turn", false, status == "completed" or (t == "response.completed" and status == nil))
+        finalize("end_turn", status == "completed" or (t == "response.completed" and status == nil),
+          type(ev.response) == "table" and ev.response.output or nil)
       elseif t == "response.incomplete" then
         local r = type(ev.response) == "table" and ev.response or {}
         merge_usage(r.usage)
         local reason = type(r.incomplete_details) == "table" and r.incomplete_details.reason
-        finalize(reason == "max_output_tokens" and "max_tokens" or "end_turn", true)
+        finalize(reason == "max_output_tokens" and "max_tokens" or "end_turn", false, r.output)
       elseif t == "response.failed" then
         local r = type(ev.response) == "table" and ev.response or {}
         fail(type(r.error) == "table" and r.error or { message = "response.failed with no error detail" })
@@ -1803,10 +1723,16 @@ return function(req, ctx, image)
       end
     end
 
+    local invalid_stream = false
     local function on_data(data)
+      if finalized or invalid_stream or data == "[DONE]" then return end
       local ok, msg = pcall(vim.json.decode, data)
-      if not ok or type(msg) ~= "table" then return end
-      pcall(handle_event, msg)
+      if not ok or type(msg) ~= "table" then
+        invalid_stream = true
+        if image then fail({ message = "invalid Responses stream" }) end
+      elseif not pcall(handle_event, msg) then
+        fail({ message = "invalid Responses stream" })
+      end
     end
 
     local function on_line(line)
@@ -1854,6 +1780,11 @@ return function(req, ctx, image)
         finish, emit = done, emit_delta
         return on_line
       end)
+    end
+    if not require("straps.delegation").check_provider(ctx, argv) then
+      watchdog_close()
+      resolve({ ok = false, status = 400, err = "spawn: child provider route changed" })
+      return
     end
     local ok_spawn, spawned = pcall(require("straps.provider_transport").system, argv, transport, function(res)
       watchdog_close()
@@ -1903,10 +1834,16 @@ return function(req, ctx, image)
 
   local attempt, refreshed = 1, false
   while attempt <= 3 do
-    prepare_attempt()
+    local tick = not image and ctx.bufnr and vim.api.nvim_buf_get_changedtick(ctx.bufnr)
+    local managed = management and management.enabled(ctx.bufnr)
+    prepare_attempt(managed)
     if calibration then prepared.calibration_identity = calibration_identity() end
-    if not image then pcall(registry.try_call, "fn.log",
-      { ev = "request", bytes = #payload, wire_bytes = #payload, model = body.model, buf = ctx.bufnr }) end
+    if not image then
+      pcall(registry.try_call, "fn.log", { ev = "request", bytes = #payload, wire_bytes = #payload, model = body.model, buf = ctx.bufnr })
+      if (tick and (not vim.api.nvim_buf_is_loaded(ctx.bufnr) or tick ~= vim.api.nvim_buf_get_changedtick(ctx.bufnr)))
+        or managed ~= management.enabled(ctx.bufnr) then error("OpenAI request invalidated before dispatch", 0) end
+    end
+    if ctx.phase_guard then assert(ctx.phase_guard(route) == true, "commentary continuation route changed") end
     local sent = calibration and not private_request and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
@@ -1930,10 +1867,16 @@ return function(req, ctx, image)
     end
     if res.ok then
       if image then for _, delta in ipairs(res.deltas) do ctx.emit(delta) end end
-      if reasoning and res.native then reasoning.save(ctx, req, route, res.content, res.native) end
+      if eligible and res.complete then reasoning.stage(ctx, req, res.content, res.insertions) end
+      if eligible and res.native then
+        local last = #(req.messages or {})
+        local prefix = last > 0 and req.messages[last].role == 'assistant' and (replacements[last] or vim.list_slice(input, starts[last])) or nil
+        reasoning.save(ctx, req, route, res.content, res.native, prefix, res.commentary_only)
+      end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = model_id,
-        complete = res.complete == true }
+        complete = res.complete == true, ordered_output = true, commentary_only = res.commentary_only,
+        phase_route = res.commentary_only and route or nil }
     end
 
     local redact = private_request or res.private_response or (res.body and (res.body:find("encrypted_content", 1, true) or res.body:find("reasoning", 1, true)))
@@ -2097,6 +2040,10 @@ return function(req, ctx)
     model_entry = entry,
   }, { __index = ctx })
 
+  if provider ~= 'openai' or not registry.is_default(backend) then
+    require('straps.turn_reasoning').exclude_buffer(ctx, req)
+  end
+  assert(require("straps.delegation").check_provider(backend_ctx), "spawn: child provider route changed")
   local result = registry.call(backend, req, backend_ctx)
   if bufnr and not (ctx and (ctx.context_prepare or ctx.context_isolated))
     and type(result) == "table" and result.stop_reason ~= "cancelled" then
@@ -3192,27 +3139,7 @@ return function(bufnr, opts)
     if pending_turns[owners[i]] then protected[i] = true end
   end
 
-  -- Cutoff: index of the keep_turns-th assistant block from the end. Every
-  -- tool_use/tool_result block BEFORE it is eligible; everything at or after
-  -- it belongs to the turns being kept.
-  local cutoff = 1
-  if keep_turns <= 0 then
-    cutoff = #blocks + 1
-  else
-    local seen = 0
-    for i = #blocks, 1, -1 do
-      if blocks[i].kind == "assistant" then
-        seen = seen + 1
-        if seen == keep_turns then
-          cutoff = i
-          break
-        end
-      end
-    end
-    if seen < keep_turns then
-      cutoff = 1 -- fewer assistant turns than keep_turns: nothing is old
-    end
-  end
+  local cutoff = require("straps.state").assistant_turn_start(blocks, keep_turns) or 1
 
   local function human(n)
     if n >= 1024 * 1024 then
@@ -3426,7 +3353,7 @@ your tool calls and streamed text live as you work.
   investigation would flood this transcript with tool results you will not
   need again — the child burns its own context, you keep the conclusion.
   For evidence that a child ran a particular tool, pass report_calls=[name]
-  to spawn. Grant permission separately. Read the dispatch count in spawn_wait
+  to spawn. Child permissions come from allow and the parent's ceiling. Read the dispatch count in spawn_wait
   and use the call ID to inspect the child transcript before claiming a check passed.
 - To run N investigations in PARALLEL, emit N spawn calls in one turn (or
   across turns), collect the handles, then one spawn_wait over all of
@@ -4415,6 +4342,7 @@ function M.image_destination(bufnr)
 end
 
 function M.image_response(argv, options, timeout_ms, ctx, resolve, parse)
+  if not require("straps.delegation").check_provider(ctx, argv) then resolve({ ok = false }); return end
   local chunks, size, stderr_tail = {}, 0, ""
   local limit = 4 * 1024 * 1024
   local timer = vim.uv.new_timer()

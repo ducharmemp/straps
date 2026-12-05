@@ -3,11 +3,11 @@ local root = vim.fn.fnamemodify(here, ":p:h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
 
-local straps = require("straps").setup({})
+local directory = vim.fn.tempname()
+local straps = require("straps").setup({ provider = "anthropic", base_url = "https://common-gate.invalid", gzip = false })
 local registry = require("straps.registry")
 local state = require("straps.state")
 local loop = require("straps.loop")
-local directory = vim.fn.tempname()
 straps.config.session_dir = directory
 straps.config.max_spawn_depth = 8
 local parent, child, fixture, buffers
@@ -333,7 +333,45 @@ it("rejects forged wrapped context when the outer body runs in a coroutine", fun
 end)
 
 it("runs the real parallel readonly loop without admitting nested writes", function()
-  fixture.parallel_entries, fixture.turn = 0, 0
+  fixture.parallel_entries = 0
+  local path, key, config_home = vim.env.PATH, vim.env.ANTHROPIC_API_KEY, vim.env.XDG_CONFIG_HOME
+  finally(function()
+    vim.env.PATH, vim.env.ANTHROPIC_API_KEY, vim.env.XDG_CONFIG_HOME = path, key, config_home
+  end)
+  local bin = directory .. "/bin"
+  local calls = bin .. "/calls"
+  vim.fn.mkdir(bin, "p")
+  local function write_response(name, blocks, reason)
+    local events = {}
+    local function add(event, data)
+      data.type = event
+      vim.list_extend(events, { "event: " .. event, "data: " .. vim.json.encode(data), "" })
+    end
+    add("message_start", { message = { usage = { input_tokens = 1 } } })
+    for i, block in ipairs(blocks) do
+      add("content_block_start", { index = i - 1, content_block = block })
+      if block.type == "tool_use" and block.name == "read_file" then
+        add("content_block_delta", { index = i - 1, delta = { type = "input_json_delta", partial_json = '{"first":true}' } })
+      end
+      add("content_block_stop", { index = i - 1 })
+    end
+    add("message_delta", { delta = { stop_reason = reason } })
+    add("message_stop", {})
+    assert.equals(0, vim.fn.writefile(events, bin .. "/" .. name))
+  end
+  write_response("tools", {
+    { type = "tool_use", id = "common-a", name = "read_file", input = {} },
+    { type = "tool_use", id = "common-b", name = "glob", input = {} },
+  }, "tool_use")
+  write_response("done", { { type = "text", text = "done" } }, "end_turn")
+  assert.equals(0, vim.fn.writefile({
+    "#!/bin/sh", "set -eu", 'cd "${0%/*}"', 'test "$7" = https://common-gate.invalid/v1/messages',
+    'cat >/dev/null', 'if [ -e calls ]; then response=done; else response=tools; fi',
+    'printf "%s\\n" "$response" >>calls', 'cat "$response"', 'printf "STRAPS_HTTP_STATUS:200\\n" >&2',
+  }, bin .. "/curl"))
+  assert.equals(1, vim.fn.setfperm(bin .. "/curl", "rwx------"))
+  vim.env.PATH, vim.env.ANTHROPIC_API_KEY, vim.env.XDG_CONFIG_HOME = bin .. ":" .. path, "common-gate-test-key", bin
+  child = spawn(parent, {})
   local source = [[return function(input, ctx)
     local f = _G.common_gate_fixture
     f.parallel_entries = f.parallel_entries + 1
@@ -343,17 +381,6 @@ it("runs the real parallel readonly loop without admitting nested writes", funct
   registry.set_active_scope(child)
   define("tool.read_file", source, "read", true)
   define("tool.glob", source, "read", true)
-  define("fn.provider", [[return function()
-    local f = _G.common_gate_fixture
-    f.turn = f.turn + 1
-    if f.turn == 1 then
-      return { stop_reason = "tool_use", content = {
-        { type = "tool_use", id = "common-a", name = "read_file", input = { first = true } },
-        { type = "tool_use", id = "common-b", name = "glob", input = {} },
-      } }
-    end
-    return { stop_reason = "end_turn", content = { { type = "text", text = "done" } } }
-  end]])
   registry.set_active_scope(nil)
   state.append_text(child, "run harmless parallel fixture")
   loop.start(child)
@@ -361,5 +388,5 @@ it("runs the real parallel readonly loop without admitting nested writes", funct
   expect(fixture.overlap, true)
   expect(fixture.parallel_entries, 2)
   expect(fixture.count, 0)
-  expect(fixture.turn, 2)
+  expect(vim.fn.readfile(calls), { "tools", "done" })
 end)

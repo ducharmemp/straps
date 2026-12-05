@@ -1570,7 +1570,7 @@ do
       { items[2].encrypted_content, items[5].content[1].text, items[6].encrypted_content })
   end)
 
-  it("openai backend: steering discards encrypted items but keeps tool history", function()
+  it("openai backend: steering retains encrypted reasoning with its tool history", function()
     local b = state.new_session()
     state.append(b, "user", nil, "trigger-steered-round")
     loop.start(b)
@@ -1579,20 +1579,25 @@ do
     local input = read_latest_oai_body().input
     assert.are.same({ "function_call_output", "call_1", "new steering instruction" },
       { input[#input - 1].type, input[#input - 1].call_id, input[#input].content })
-    assert(not vim.json.encode(input):find("private-cipher-", 1, true), "steering retained encrypted reasoning")
+    assert.are.equal("private-cipher-one", input[2].encrypted_content)
   end)
   it("openai backend: transcript and event log omit encrypted reasoning", function()
     local log = table.concat(vim.fn.readfile(tmp .. "/oai_events.log"), "\n")
     assert(not (oai_text .. log):find("private-cipher-", 1, true))
   end)
 
-  it("openai backend: the next run on the same model excludes encrypted reasoning", function()
+  it("openai backend: the next run on the same model retains both encrypted rounds", function()
     state.append_text(oai_buf, "a new turn on the same model")
     loop.start(oai_buf)
     assert(vim.wait(15000, function() return not loop.running(oai_buf) end, 50))
     local input = read_latest_oai_body().input
     assert.are.equal("a new turn on the same model", input[#input].content)
-    assert(not vim.json.encode(input):find("private-cipher-", 1, true), "new run retained encrypted reasoning")
+    local order = {}
+    for _, item in ipairs(input) do
+      order[#order + 1] = item.encrypted_content or (item.call_id and (item.type .. ":" .. item.call_id)) or item.role
+    end
+    assert.are.same({ "user", "private-cipher-one", "function_call:call_1", "function_call_output:call_1", "assistant",
+      "private-cipher-two", "function_call:call_2", "function_call_output:call_2", "assistant", "user" }, order)
   end)
   it("openai backend: usage maps to the Anthropic names with cached tokens split out", function()
     local resp
@@ -1614,6 +1619,7 @@ do
     vim.wait(15000, function() return not loop.running(oai_buf) end, 50)
     local body = read_latest_oai_body()
     assert(body.model == "gpt-5-mini-session", "per-buffer OpenAI model ignored: " .. tostring(body.model))
+    assert.is_nil(vim.json.encode(body.input):find("private-cipher-", 1, true))
   end)
 
   it("openai backend: opted-in model receives reasoning.effort alongside tools", function()
@@ -1728,9 +1734,11 @@ do
     assert(text:find("fake response failed", 1, true), "response.failed error not surfaced:\n" .. text:sub(-600))
   end)
 
-  it("openai backend: refusal text streams, and separate output items are joined by a blank line", function()
-    local _, text = run_session("trigger-refusal please")
-    assert(text:find("first-item\n\nfake-refusal-text", 1, true), "refusal/second item text wrong:\n" .. text:sub(-600))
+  it("openai backend: retains refusal text as a separate ordered assistant item", function()
+    local buf = run_session("trigger-refusal please")
+    local messages = state.parse(buf).messages
+    local items = messages[#messages].content
+    assert.are.same({ "first-item", "fake-refusal-text" }, { items[1].text, items[2].text })
   end)
 
   it("openai backend: a function call whose arguments arrive only in output_item.done runs", function()

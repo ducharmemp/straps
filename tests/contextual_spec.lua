@@ -26,6 +26,41 @@ local function adopt()
   submit()
   screens[#screens].answer(true)
 end
+it("skips contextual assessment for a stock local message and consumes its exact target once", function()
+  require("straps.layers.agents").register_tools()
+  require("straps.layers.agents").register_hooks()
+  boot(true)
+  adopt()
+  assert.equals("active", auth.snapshot(1).status)
+  local recipient = vim.api.nvim_create_buf(false, true)
+  vim.b[1].straps_session = true
+  vim.b[recipient].straps_session = true
+  local context = { bufnr = 1 }
+  local family = adapters.loop.begin(context)
+  local input = { to = tostring(recipient), text = "delegation status" }
+  local ok, why, run = registry.gate_tool("send_message", input, context)
+  assert.is_true(ok, why)
+  assert.equals(0, assessed)
+  assert.same({}, consent_screens)
+  assert.is_true(run(context))
+  assert.has_error(function() run(context) end, "straps.registry: gate result already used")
+  local next_ok, next_why, stale = registry.gate_tool("send_message", input, context)
+  assert.is_true(next_ok, next_why)
+  vim.api.nvim_buf_delete(recipient, { force = true })
+  assert.is_false(stale(context))
+  local replacement = vim.api.nvim_create_buf(false, true)
+  vim.b[replacement].straps_session = true
+  local direct = { to = tostring(replacement), text = "vetoed" }
+  registry.define({ name = "hook.confirm", kind = "hook", source = 'return function() return false, "custom veto" end' })
+  assert.has_error(function() registry.call("tool.send_message", direct, context) end, "blocked by hook.confirm: custom veto")
+  registry.define({ name = "fn.session_notify", kind = "fn", source = 'return function() error("custom delivery ran") end' })
+  local custom, custom_reason = registry.gate_tool("send_message", direct, context)
+  assert.is_false(custom)
+  assert.equals("send_message: stock delivery unavailable", custom_reason)
+  vim.api.nvim_buf_delete(replacement, { force = true })
+  vim.b[1].straps_session = nil
+  adapters.loop.finish(family)
+end)
 local function gate()
   local ctx = { bufnr = 1 }
   local family = adapters.loop.begin(ctx)
@@ -227,6 +262,9 @@ end)
 
 it("spawns a shipped child from a restricted parent and executes its delegated exec capability", function()
   production_defaults()
+  local original_straps = package.loaded.straps
+  package.loaded.straps = { config = { provider = "anthropic" } }
+  require("straps.provider").register()
   package.loaded["straps.contextual_children"] = nil
   local bridge = require("straps.contextual_children")
   local original_loop, child = package.loaded["straps.loop"]
@@ -243,6 +281,7 @@ it("spawns a shipped child from a restricted parent and executes its delegated e
   config.disclosure = { approved = true }
   contextual.setup(config)
   adapters.human.create(1, { ceiling = { allow = { "spawn", "exec", "edit" } } })
+  vim.b[1].straps_session = true
   adopt()
   local subset = { targets = {}, effects = {}, capabilities = { "exec" }, sources = { auth.snapshot(1).adopted[1] } }
   local allowed, reason, run, ctx = production_gate("spawn", { task = "execute local command", allow = { "exec" }, delegation = subset })
@@ -259,6 +298,8 @@ it("spawns a shipped child from a restricted parent and executes its delegated e
   assert.is_true(ok, tostring(output))
   assert.matches("delegated%-production", output)
   assert.is_false(production_gate("write_file", { path = vim.fn.tempname(), content = "denied" }, child))
+  vim.b[1].straps_session = nil
+  package.loaded.straps = original_straps
 end)
 
 it("adopts an unattested legacy transcript through regeneration and captures the new identity", function()

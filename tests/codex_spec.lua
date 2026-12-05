@@ -611,7 +611,7 @@ it("Codex sends the entry's lowest level when the effort's level is not in the e
   clear_all()
 end)
 
-it("an API-key request is unchanged: /v1/responses on api.openai.com with max_output_tokens and no Codex headers", function()
+it("an API-key request uses /v1/responses on api.openai.com with max_output_tokens and no Codex headers", function()
   clear_all()
   registry.call("fn.api_key_store", "openai", "sk-file")
   provider_call({ model = "gpt-5" })
@@ -622,7 +622,7 @@ it("an API-key request is unchanged: /v1/responses on api.openai.com with max_ou
   end
   local body = last_request()
   assert(body.max_output_tokens and body.text == nil and body.prompt_cache_key == nil)
-  assert(body.include == nil and body.tool_choice == nil and body.parallel_tool_calls == nil and body.reasoning == nil)
+  assert(vim.deep_equal(body.include, { "reasoning.encrypted_content" }) and body.tool_choice == nil and body.parallel_tool_calls == nil and body.reasoning == nil)
   clear_all()
 end)
 

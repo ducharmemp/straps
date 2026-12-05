@@ -1422,10 +1422,6 @@ step(function()
   vim.env.ANTHROPIC_API_KEY = saved_key
 
   -- ------------------------------------------------------------ openai backend
-  -- Fake curl serving OpenAI Responses SSE. Turn 1 streams a reasoning item
-  -- (ignored) and a function_call (echo via bash), turn 2 streams text. A body
-  -- containing "trigger-stream-error" gets an `error` event. Captures argv +
-  -- request bodies so we can assert the translated wire shape and Bearer auth.
   vim.fn.mkdir(tmp .. "/openai", "p")
   write_exec(tmp .. "/openai/curl", ([[#!/usr/bin/env bash
 D=%q
@@ -1460,14 +1456,21 @@ elif grep -q trigger-truncated "$D/oai_body.$N"; then
   printf 'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_t","call_id":"call_t","name":"bash","arguments":""}}\n\n'
   printf 'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_t","delta":"{\\"command\\":\\"touch '"$D"'/oai_truncated_ran\\"}"}\n\n'
   printf 'event: response.incomplete\ndata: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":10,"output_tokens":8192}}}\n\n'
-elif [ "$N" = 1 ]; then
+elif [ "$N" = 1 ] || { grep -q trigger-steered-round "$D/oai_body.$N" && ! grep -q call_1 "$D/oai_body.$N"; }; then
   printf 'event: response.created\ndata: {"type":"response.created","sequence_number":0,"response":{"status":"in_progress"}}\n\n'
   printf 'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}\n\n'
+  printf 'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"private-cipher-one"}}\n\n'
   printf 'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":""}}\n\n'
   printf 'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"{\\"command\\":\\"echo "}\n\n'
   printf 'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_1","delta":"openai-e2e-output\\"}"}\n\n'
   printf 'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":"{\\"command\\":\\"echo openai-e2e-output\\"}"}}\n\n'
   printf 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1200,"output_tokens":20,"input_tokens_details":{"cached_tokens":1100}}}}\n\n'
+elif [ "$N" = 2 ]; then
+  printf 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"delta":"public preamble"}\n\n'
+  printf 'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","id":"msg_pre","content":[{"type":"output_text","text":"public preamble","annotations":[]}]}}\n\n'
+  printf 'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"private-cipher-two"}}\n\n'
+  printf 'event: response.output_item.done\ndata: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"bash","arguments":"{\\"command\\":\\"echo second-output\\"}"}}\n\n'
+  printf 'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
 else
   printf 'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","content":[]}}\n\n'
   printf 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"openai "}\n\n'
@@ -1519,7 +1522,7 @@ do
   end)
 
   it("openai backend: request 1 is translated Responses shape (instructions + input + tools + model)", function()
-    local body = read_oai_body(initial_oai_n - 1)
+    local body = read_oai_body(1)
     assert(body.model == "gpt-5-test", "model wrong: " .. tostring(body.model))
     assert(body.stream == true, "stream should be true")
     assert(body.store == false, "store should be false")
@@ -1536,7 +1539,7 @@ do
   end)
 
   it("openai backend: request 2 carries the function_call + function_call_output items", function()
-    local body = read_oai_body(initial_oai_n)
+    local body = read_oai_body(2)
     local call_i, out_i
     for i, item in ipairs(body.input) do
       if item.type == "function_call" then call_i = i end
@@ -1555,11 +1558,47 @@ do
     assert(tostring(out.output):find("openai-e2e-output", 1, true), "tool output not sent back")
   end)
 
+  it("openai backend: request 3 retains both encrypted reasoning items in output order", function()
+    assert.are.equal(3, initial_oai_n)
+    local items = read_oai_body(3).input
+    local order = {}
+    for _, item in ipairs(items) do
+      order[#order + 1] = item.id or (item.type == "function_call_output" and ("output:" .. item.call_id)) or item.role
+    end
+    assert.are.same({ "user", "rs_1", "fc_1", "output:call_1", "msg_pre", "rs_2", "fc_2", "output:call_2" }, order)
+    assert.are.same({ "private-cipher-one", "public preamble", "private-cipher-two" },
+      { items[2].encrypted_content, items[5].content[1].text, items[6].encrypted_content })
+  end)
+
+  it("openai backend: steering discards encrypted items but keeps tool history", function()
+    local b = state.new_session()
+    state.append(b, "user", nil, "trigger-steered-round")
+    loop.start(b)
+    assert(loop.steer(b, "new steering instruction", { quiet = true }))
+    assert(vim.wait(15000, function() return not loop.running(b) end, 50))
+    local input = read_latest_oai_body().input
+    assert.are.same({ "function_call_output", "call_1", "new steering instruction" },
+      { input[#input - 1].type, input[#input - 1].call_id, input[#input].content })
+    assert(not vim.json.encode(input):find("private-cipher-", 1, true), "steering retained encrypted reasoning")
+  end)
+  it("openai backend: transcript and event log omit encrypted reasoning", function()
+    local log = table.concat(vim.fn.readfile(tmp .. "/oai_events.log"), "\n")
+    assert(not (oai_text .. log):find("private-cipher-", 1, true))
+  end)
+
+  it("openai backend: the next run on the same model excludes encrypted reasoning", function()
+    state.append_text(oai_buf, "a new turn on the same model")
+    loop.start(oai_buf)
+    assert(vim.wait(15000, function() return not loop.running(oai_buf) end, 50))
+    local input = read_latest_oai_body().input
+    assert.are.equal("a new turn on the same model", input[#input].content)
+    assert(not vim.json.encode(input):find("private-cipher-", 1, true), "new run retained encrypted reasoning")
+  end)
   it("openai backend: usage maps to the Anthropic names with cached tokens split out", function()
     local resp
     for _, line in ipairs(vim.fn.readfile(tmp .. "/oai_events.log")) do
       local ev = vim.json.decode(line)
-      if ev.ev == "response" and ev.stop_reason == "tool_use" then resp = ev end
+      if ev.ev == "response" and ev.stop_reason == "tool_use" then resp = ev; break end
     end
     assert(resp, "no response event for the tool_use turn")
     assert(resp.input_tokens == 100, "input_tokens is " .. tostring(resp.input_tokens) .. ", want 100")
@@ -1595,6 +1634,7 @@ do
       assert(type(body.tools) == "table" and #body.tools > 0, "tools should be present")
       assert(type(body.reasoning) == "table" and body.reasoning.effort == "high",
         "opted-in model with tools should receive reasoning.effort=high, got " .. vim.inspect(body.reasoning))
+      assert(vim.tbl_contains(body.include or {}, "reasoning.encrypted_content"), "encrypted reasoning was not requested")
       assert(body.reasoning_effort == nil, "Chat Completions reasoning_effort must not be sent")
     end)
     straps.config.effort, straps.config.efforts, straps.config.openai_models =
@@ -2698,7 +2738,7 @@ do
     vim.wait(15000, function() return not loop.running(b) end, 50)
     return b, table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n")
   end
-  local text1, argv1, body1, body2
+  local text1, argv1, body1, body2, body3
   local lines_keyed, argv_keyed
   local gz_argv, gz_body
   local nomodel_text, nomodel_ok, nomodel_err
@@ -2728,22 +2768,51 @@ event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"use bash"}}
-
-event: content_block_start
-data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"Lt1","name":"bash"}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private-thought"}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo llama-e2e-output\"}"}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"private-"}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signature"}}
 
 event: content_block_stop
 data: {"type":"content_block_stop","index":0}
 
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"private-redacted-data"}}
+
 event: content_block_stop
 data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"Lt1","name":"bash"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo llama-e2e-output\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+EOF
+elif [ "$N" = 2 ] && [ -f "$D/tool" ]; then
+cat <<'EOF'
+event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":60}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"Lt2","name":"bash","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo second-llama-output\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
 
 event: message_delta
 data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
@@ -2806,6 +2875,7 @@ printf 'GZIPPED'
     argv1 = read("argv")
     body1 = vim.json.decode(read("body.1"))
     body2 = vim.json.decode(read("body.2"))
+    body3 = vim.json.decode(read("body.3"))
     straps.config.llamacpp_models = saved.llamacpp_models
 
     reset()
@@ -2992,12 +3062,25 @@ end]] })
   it("llamacpp: full tool round-trip completes, thinking stays out of the transcript", function()
     assert(text1:find("llama-e2e-output", 1, true), "bash tool_result missing:\n" .. text1)
     assert(text1:find("llama done", 1, true), "final text missing:\n" .. text1)
-    assert(not text1:find("use bash", 1, true), "thinking text leaked into the transcript")
+    assert(not text1:find("private-", 1, true), "private thinking block leaked into transcript")
     local last = body2.messages[#body2.messages]
     assert(last.content[1].type == "tool_result" and last.content[1].content:find("llama-e2e-output", 1, true),
       "second request lacks the tool_result: " .. vim.inspect(last))
   end)
 
+  it("llamacpp: request 2 preserves signed and redacted blocks before the tool use", function()
+    local assistant = body2.messages[#body2.messages - 1]
+    assert.are.equal("assistant", assistant.role)
+    assert.are.same({ type = "thinking", thinking = "private-thought", signature = "private-signature" }, assistant.content[1])
+    assert.are.same({ type = "redacted_thinking", data = "private-redacted-data" }, assistant.content[2])
+    assert.are.equal("Lt1", assistant.content[3].id)
+  end)
+  it("llamacpp: request 3 keeps signed and redacted blocks across a tool-only middle round", function()
+    local messages = body3.messages
+    assert.are.same(body2.messages[2].content, messages[2].content)
+    assert.are.same({ "Lt1", "Lt2", "Lt2" },
+      { messages[3].content[1].tool_use_id, messages[4].content[1].id, messages[5].content[1].tool_use_id })
+  end)
   it("llamacpp: vim.b straps_llamacpp_model wins over config.llamacpp_model", function()
     assert(body1.model == "buffer-model", "model wrong: " .. tostring(body1.model))
     assert(body1.max_tokens == 1234, "llamacpp_models max_output not used: " .. tostring(body1.max_tokens))

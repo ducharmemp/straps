@@ -523,6 +523,13 @@ You type your message directly under the trailing `%%[straps:user]%%` marker,
 the same buffer the loop reads and appends to. Editing earlier history before
 you send is intentional, not an accident.
 
+During an ordinary run, tool results continue the current user turn. Straps
+returns native reasoning to the same provider, model, endpoint and credential
+while the visible history still matches. A user message, including steering,
+ends the continuation. Straps keeps reasoning in memory; saved sessions and
+forks contain only visible history. Image submissions, contextual mode and
+context-managed requests omit private reasoning history.
+
 Sessions are durable: the buffer is backed by a real file under
 |straps-config| `session_dir` (`*.straps`), persisted at every block boundary,
 so it survives a restart and |:StrapsResume| just reopens it.
@@ -825,7 +832,8 @@ cache_ttl		(string|nil) nil (5-minute default TTL). "1h" opts
 gzip			(boolean) true. gzip the Anthropic request body
 			(Content-Encoding: gzip), 3-4x fewer upload bytes per
 			turn. Falls back to the plain body when gzip is not on
-			PATH. Set false for a proxy that rejects compressed
+			PATH. Requests carrying private reasoning use plain JSON.
+			Set false for a proxy that rejects compressed
 			requests. The llama.cpp provider never compresses:
 			`llama-server` answers a gzip body with HTTP 415.
 compact_keep_turns	(number) 2. Assistant turns |fn.compact| keeps intact.

@@ -755,7 +755,7 @@ return function(req, ctx, opts, image)
     base_url, url_err = providers.base_url("anthropic", config)
   end
   if not base_url then error("straps provider: " .. url_err, 0) end
-  local auth_headers = opts.auth_headers
+  local auth_headers = vim.deepcopy(opts.auth_headers)
   if auth_headers == nil then
     auth_headers = opts.base_url == nil
       and providers.auth_headers("anthropic",
@@ -811,7 +811,7 @@ return function(req, ctx, opts, image)
     model = model_id,
     max_tokens = config.max_tokens or model_max or config.default_max_tokens or 8192,
     stream = true,
-    messages = req.messages,
+    messages = vim.deepcopy(req.messages),
   }
   -- Extended thinking (config.effort, default "off"). Anthropic has two
   -- incompatible thinking mechanisms depending on model generation, and
@@ -873,13 +873,13 @@ return function(req, ctx, opts, image)
   -- LuaJIT pitfall: empty Lua tables json-encode as {} not []; omit empty
   -- arrays entirely rather than sending a bogus empty object.
   if req.tools and #req.tools > 0 then
-    body.tools = req.tools
+    body.tools = vim.deepcopy(req.tools)
     if cache_on then
       -- Breakpoint on the last tool: tools lead the prefix (tools -> system
       -- -> messages), so this lets a NEW session reuse the cached tool
       -- definitions even though its system block (env layer: date, cwd,
       -- git state) differs from the previous session's.
-      req.tools[#req.tools].cache_control = cache_mark()
+      body.tools[#body.tools].cache_control = cache_mark()
     end
   end
   -- Optional request controls, passed through by the loop/caller when set.
@@ -891,9 +891,6 @@ return function(req, ctx, opts, image)
     body.stop_sequences = req.stop_sequences
   end
   if cache_on then
-    -- The moving conversation breakpoint: each turn's prefix extends the
-    -- previous turn's cache. Valid on text, tool_use and tool_result blocks
-    -- alike. parse() builds fresh tables every turn, so mutating is safe.
     local last_msg = body.messages and body.messages[#body.messages]
     local blocks = last_msg and last_msg.content
     if type(blocks) == "table" and #blocks > 0 then
@@ -940,8 +937,22 @@ return function(req, ctx, opts, image)
   if calibration then
     prepared.calibration_identity = calibration.identity(prepared, base_url .. "/v1/messages", table.concat(auth_headers, "\n"))
   end
-  if ctx and ctx.context_prepare then return prepared end
-  if not image then require("straps.context_management").check(prepared, ctx) end
+  local reasoning = not image and require("straps.turn_reasoning") or nil
+  local route = { provider = opts.label or effort_provider, model = model_id, endpoint = vim.fn.sha256(base_url .. "/v1/messages"),
+    account = vim.fn.sha256(vim.json.encode(auth_headers)) }
+  local ordinary = body.messages
+  local function apply_reasoning()
+    body.messages = ordinary
+    local replay = reasoning and reasoning.lookup(ctx, req, route)
+    if not replay or not next(replay) then return false end
+    body.messages = vim.deepcopy(ordinary)
+    for i, native in pairs(replay) do body.messages[i].content = vim.deepcopy(native) end
+    return true
+  end
+  if ctx and ctx.context_prepare then
+    apply_reasoning()
+    return prepared
+  end
   local payload = require("straps.state").utf8_scrub(vim.json.encode(body))
 
   -- Request-body compression (config.gzip, default on): the replayed
@@ -953,7 +964,7 @@ return function(req, ctx, opts, image)
   -- with nil falls back to the plain body, so gzip stays optional; a cancel
   -- during compression ends the call the same way a cancel during curl does.
   local wire, wire_headers = payload, {}
-  if not image and config.gzip ~= false and opts.gzip ~= false and vim.fn.executable("gzip") == 1 then
+  if not image and config.gzip ~= false and opts.gzip ~= false and vim.fn.executable("gzip") == 1 and not apply_reasoning() then
     local gz = ctx.await(function(resolve)
       local ok_spawn, p = pcall(require("straps.provider_transport").system, { "gzip", "-c", "-6" }, { stdin = payload }, resolve)
       if not ok_spawn then
@@ -980,7 +991,7 @@ return function(req, ctx, opts, image)
   local streamed_text = false
   local response_started = false
   local function start_request(resolve)
-    local content = {}    -- finished blocks, in stream order
+    local native, has_thinking, replayable = {}, false, true
     local blocks = {}     -- index -> in-flight block state
     local stop_reason = nil
     local usage = nil     -- merged token usage across message_start/delta
@@ -1049,44 +1060,44 @@ return function(req, ctx, opts, image)
     local function dispatch(etype, msg)
       if etype == "content_block_start" then
         local cb = msg.content_block or {}
-        if cb.type == "text" then
-          blocks[msg.index] = { type = "text", text = cb.text or "" }
-        elseif cb.type == "tool_use" then
-          blocks[msg.index] = { type = "tool_use", id = cb.id, name = cb.name, partial = "" }
-        elseif cb.type == "thinking" or cb.type == "redacted_thinking" then
-          -- Keep provider reasoning out of the durable transcript. Capture the
-          -- signature for a future signed-thinking grammar, but do not emit it.
-          blocks[msg.index] = {
-            type = cb.type,
-            thinking = cb.thinking or "",
-            signature = cb.signature or "",
-            data = cb.data, -- redacted_thinking carries opaque `data`
-          }
+        if cb.type == "text" or cb.type == "tool_use" or cb.type == "thinking" or cb.type == "redacted_thinking" then
+          if msg.index ~= #native then replayable = false end
+          native[#native + 1] = cb
+          blocks[msg.index] = cb
+          if cb.type == "text" then cb.text = cb.text or ""
+          elseif cb.type == "tool_use" then cb.partial = ""
+          else has_thinking = true end
+        else
+          replayable = false
         end
       elseif etype == "content_block_delta" then
         local b, d = blocks[msg.index], msg.delta or {}
-        if b and d.type == "text_delta" then
+        if b and b.type == "text" and d.type == "text_delta" then
           b.text = b.text .. (d.text or "")
           if (d.text or "") ~= "" then streamed_text = true end
           emit({ type = "text_delta", text = d.text or "" })
-        elseif b and d.type == "input_json_delta" then
+        elseif b and b.type == "tool_use" and d.type == "input_json_delta" then
           b.partial = b.partial .. (d.partial_json or "")
-        elseif b and d.type == "thinking_delta" then
-          b.thinking = b.thinking .. (d.thinking or "")
-        elseif b and d.type == "signature_delta" then
+        elseif b and b.type == "thinking" and d.type == "thinking_delta" then
+          b.thinking = (b.thinking or "") .. (d.thinking or "")
+        elseif b and b.type == "thinking" and d.type == "signature_delta" then
           b.signature = (b.signature or "") .. (d.signature or "")
+        else
+          replayable = false
         end
       elseif etype == "content_block_stop" then
         local b = blocks[msg.index]
         if b then
           if b.type == "tool_use" then
-            -- No-argument tool calls stream no input_json_delta at all;
-            -- decode "{}" so input is an empty OBJECT (not a LuaJIT list).
-            local ok, input = pcall(vim.json.decode, b.partial ~= "" and b.partial or "{}")
-            b.input = ok and input or vim.empty_dict()
+            if b.partial ~= "" then
+              local ok, input = pcall(vim.json.decode, b.partial)
+              if not ok then replayable = false end
+              b.input = ok and input or vim.empty_dict()
+            else
+              b.input = b.input or vim.empty_dict()
+            end
             b.partial = nil
           end
-          content[#content + 1] = b
           blocks[msg.index] = nil
         end
       elseif etype == "message_start" then
@@ -1103,7 +1114,14 @@ return function(req, ctx, opts, image)
       elseif etype == "message_stop" then
         local terminal = stop_reason == "end_turn" or stop_reason == "tool_use"
           or stop_reason == "stop_sequence" or stop_reason == "refusal"
-        finish({ ok = true, content = content, stop_reason = stop_reason, usage = usage,
+        local visible = {}
+        for i, b in ipairs(native) do
+          if blocks[i - 1] == nil then
+            if b.type == "text" then visible[#visible + 1] = { type = "text", text = b.text }
+            elseif b.type == "tool_use" then visible[#visible + 1] = { type = b.type, id = b.id, name = b.name, input = b.input } end
+          end
+        end
+        finish({ ok = true, content = visible, native = replayable and (has_thinking or body.messages ~= ordinary) and native or nil, stop_reason = stop_reason, usage = usage,
           complete = terminal and next(blocks) == nil })
       elseif etype == "error" then
         finish({ ok = false, err = msg.error or msg })
@@ -1122,7 +1140,9 @@ return function(req, ctx, opts, image)
       if data then
         local ok, msg = pcall(vim.json.decode, data)
         if ok and type(msg) == "table" then
-          pcall(dispatch, event or msg.type, msg)
+          if not pcall(dispatch, event or msg.type, msg) then replayable = false end
+        else
+          replayable = false
         end
       end
     end
@@ -1225,7 +1245,7 @@ return function(req, ctx, opts, image)
     -- run dying on an escaped error.
     if not ok_spawn then
       watchdog_close()
-      resolve({ ok = false, err = "curl could not be spawned: " .. tostring(spawned) })
+      resolve({ ok = false, err = "curl could not be spawned" })
       return
     end
     proc = spawned
@@ -1237,12 +1257,21 @@ return function(req, ctx, opts, image)
     end)
   end
 
+  local plain_payload, plain_wire, plain_headers = payload, wire, wire_headers
   for attempt = 1, 3 do
+    local replaying = apply_reasoning()
+    if not image then require("straps.context_management").check(prepared, ctx) end
+    if replaying then
+      payload = require("straps.state").utf8_scrub(vim.json.encode(body))
+      wire, wire_headers = payload, {}
+    else
+      payload, wire, wire_headers = plain_payload, plain_wire, plain_headers
+    end
     -- Logging can never break a request: fn.log itself is a no-op unless
     -- config.log_file is set, and both calls are pcall-wrapped anyway.
     if not image then pcall(registry.try_call, "fn.log",
       { ev = "request", bytes = #payload, wire_bytes = #wire, model = body.model, buf = ctx.bufnr }) end
-    local sent = calibration and vim.deepcopy(prepared) or nil
+    local sent = not replaying and calibration and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
     local res = ctx.await(start_request)
@@ -1268,6 +1297,9 @@ return function(req, ctx, opts, image)
     end
     if res.ok then
       if image then for _, delta in ipairs(res.deltas) do ctx.emit(delta) end end
+      if reasoning and res.native and res.complete and res.stop_reason == "tool_use" then
+        reasoning.save(ctx, req, route, res.content, res.native)
+      end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = body.model,
         complete = res.complete == true }
@@ -1319,7 +1351,11 @@ return function(req, ctx, opts, image)
       end
     else
       local detail
-      if type(res.err) == "table" then
+      if replaying then
+        detail = "native continuation request failed"
+      elseif response_started and not (type(res.err) == "string" and res.err:match("^stream stalled:")) then
+        detail = "stream ended before a complete response"
+      elseif type(res.err) == "table" then
         detail = vim.json.encode(res.err)
       elseif res.err then
         detail = tostring(res.err)
@@ -1387,7 +1423,7 @@ return function(req, ctx, image)
   --   text        -> a { role, content } message item
   --   tool_use    -> a { type = "function_call", call_id, name, arguments } item
   --   tool_result -> a { type = "function_call_output", call_id, output } item
-  local input = {}
+  local input, starts = {}, {}
   local function block_text(b)
     -- tool_result content can be a string or an array of {type=text,text=}.
     if type(b) == "string" then return b end
@@ -1408,7 +1444,8 @@ return function(req, ctx, image)
     end
     return ""
   end
-  for _, m in ipairs(req.messages or {}) do
+  for i, m in ipairs(req.messages or {}) do
+    starts[i] = #input + 1
     local role = m.role == "assistant" and "assistant" or "user"
     local content = m.content
     if type(content) == "string" then
@@ -1454,6 +1491,7 @@ return function(req, ctx, image)
     stream = true,
     store = false,
     input = input,
+    include = { "reasoning.encrypted_content" },
   }
   if req.system ~= nil and req.system ~= "" then
     body.instructions = req.system
@@ -1510,9 +1548,32 @@ return function(req, ctx, image)
   end
   prepared.calibration_identity = calibration_identity()
   if ctx and ctx.context_prepare then return prepared end
-  if not image then require("straps.context_management").check(prepared, ctx) end
-
-  local payload = require("straps.state").utf8_scrub(vim.json.encode(body))
+  local reasoning = not image and require("straps.turn_reasoning")
+  local route, private_request, payload
+  local public_input = body.input
+  local function prepare_attempt()
+    local auth = require("straps.provider").auth_headers("openai", api_key)
+    route = { provider = "openai", model = body.model, endpoint = request_url, source = key_source,
+      credential = vim.fn.sha256(vim.json.encode({ auth, extra_headers, account_id })) }
+    local replacements = reasoning and public_input == input and not require("straps.context_management").enabled(ctx.bufnr)
+      and reasoning.lookup(ctx, req, route) or {}
+    private_request = next(replacements) ~= nil
+    if private_request then
+      local items = {}
+      for i, first in ipairs(starts) do
+        if replacements[i] then
+          vim.list_extend(items, replacements[i])
+        else
+          for j = first, (starts[i + 1] or (#input + 1)) - 1 do items[#items + 1] = input[j] end
+        end
+      end
+      body.input = items
+    else
+      body.input = public_input
+    end
+    if not image then require("straps.context_management").check(prepared, ctx) end
+    payload = require("straps.state").utf8_scrub(vim.json.encode(body))
+  end
 
   -- streamed_text records that a text delta reached the transcript; a retry
   -- after that would write the same text again, so it ends the retries.
@@ -1530,6 +1591,8 @@ return function(req, ctx, image)
     local tool_order = {}     -- preserves first-seen order of function_call items
     local usage = nil
     local finalized = false
+    local done_items, last_index, terminal_output = {}, -1, nil
+    local private_response = false
     local incomplete_output = false
     local function merge_usage(u)
       if type(u) ~= "table" then return end
@@ -1624,7 +1687,47 @@ return function(req, ctx, image)
         end
       end
       if tools > 0 then stop_reason = "tool_use" end
-      finish({ ok = true, content = content, stop_reason = stop_reason, usage = usage, complete = complete == true and not incomplete_output })
+      complete = complete == true and not incomplete_output
+      local native
+      if reasoning and complete and tools > 0 then
+        local output = terminal_output
+        if not output then
+          output = {}
+          for i = 0, last_index do
+            if not done_items[i] then output = {}; break end
+            output[#output + 1] = done_items[i]
+          end
+        end
+        local encrypted, matched, texts = false, 0, {}
+        for index, item in ipairs(output) do
+          if type(item) ~= "table" or (item.status and item.status ~= "completed") then break end
+          if item.type == "reasoning" then
+            if type(item.encrypted_content) ~= "string" or item.encrypted_content == "" then break end
+            encrypted = true
+          elseif item.type == "function_call" then
+            local block = content[(text_block and 1 or 0) + matched + 1]
+            local ok, args = pcall(vim.json.decode, item.arguments)
+            if not block or block.id ~= item.call_id or block.name ~= item.name or not ok or not vim.deep_equal(block.input, args) then break end
+            matched = matched + 1
+          elseif item.type == "message" and item.role == "assistant" and type(item.content) == "table" then
+            local parts = {}
+            for _, part in ipairs(item.content) do
+              local text = type(part) == "table" and (part.type == "output_text" and part.text or part.type == "refusal" and part.refusal)
+              if type(text) ~= "string" then parts = nil; break end
+              parts[#parts + 1] = text
+            end
+            if not parts then break end
+            if #parts > 0 then texts[#texts + 1] = table.concat(parts) end
+          else
+            break
+          end
+          if index == #output and (encrypted or private_request) and matched == tools
+            and table.concat(texts, "\n\n") == (text_block and text_block.text or "") then
+            native = output
+          end
+        end
+      end
+      finish({ ok = true, content = content, stop_reason = stop_reason, usage = usage, complete = complete, native = native })
     end
 
     -- Stream-level failures whose code means "try again" retry like HTTP 429/5xx,
@@ -1633,7 +1736,7 @@ return function(req, ctx, image)
     local function fail(err)
       finalized = true
       if proc then pcall(function() proc:kill(9) end) end
-      finish({ ok = false, body = table.concat(raw), err = err,
+      finish({ ok = false, body = table.concat(raw), err = err, private_response = private_response,
         retryable = text_block == nil and type(err) == "table" and retry_codes[err.code] == true })
     end
 
@@ -1651,12 +1754,15 @@ return function(req, ctx, image)
       emit({ type = "text_delta", text = delta })
     end
 
-    -- Reasoning items and reasoning/summary events are deliberately ignored.
-    -- Only visible output text, refusals and function calls enter the durable
-    -- transcript.
     local function handle_event(ev)
       if finalized then return end
       local t = ev.type
+      if (type(t) == "string" and t:find("reasoning", 1, true)) or (type(ev.item) == "table" and ev.item.type == "reasoning") then private_response = true end
+      local idx = ev.output_index
+      if type(idx) == "number" and idx >= 0 and idx == math.floor(idx) then
+        last_index = math.max(last_index, idx)
+        if t == "response.output_item.done" then done_items[idx] = ev.item end
+      end
       if t == "response.output_text.delta" or t == "response.refusal.delta" then
         append_text(ev)
       elseif t == "response.output_item.added" or t == "response.output_item.done" then
@@ -1678,6 +1784,7 @@ return function(req, ctx, image)
         merge_usage(type(ev.response) == "table" and ev.response.usage)
         local status = type(ev.response) == "table" and ev.response.status
         local output = type(ev.response) == "table" and ev.response.output
+        if type(output) == "table" then terminal_output = output end
         for _, item in ipairs(type(output) == "table" and output or {}) do
           if type(item) == "table" and item.status == "incomplete" then incomplete_output = true end
         end
@@ -1773,6 +1880,7 @@ return function(req, ctx, image)
         status = status,
         curl_success = res.code == 0,
         raw_complete = raw_complete,
+        private_response = private_response,
         body = table.concat(raw),
         err = res.code ~= 0
           and ("curl exited with code " .. res.code .. ": "
@@ -1795,10 +1903,11 @@ return function(req, ctx, image)
 
   local attempt, refreshed = 1, false
   while attempt <= 3 do
+    prepare_attempt()
     if calibration then prepared.calibration_identity = calibration_identity() end
     if not image then pcall(registry.try_call, "fn.log",
       { ev = "request", bytes = #payload, wire_bytes = #payload, model = body.model, buf = ctx.bufnr }) end
-    local sent = calibration and vim.deepcopy(prepared) or nil
+    local sent = calibration and not private_request and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
     local res = ctx.await(start_request)
@@ -1821,11 +1930,13 @@ return function(req, ctx, image)
     end
     if res.ok then
       if image then for _, delta in ipairs(res.deltas) do ctx.emit(delta) end end
+      if reasoning and res.native then reasoning.save(ctx, req, route, res.content, res.native) end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = model_id,
         complete = res.complete == true }
     end
 
+    local redact = private_request or res.private_response or (res.body and (res.body:find("encrypted_content", 1, true) or res.body:find("reasoning", 1, true)))
     if require("straps.context_management").enabled(ctx and ctx.bufnr)
       and res.status == 400 and res.curl_success and res.raw_complete and not response_started then
       local valid, parsed = pcall(vim.json.decode, res.body or "")
@@ -1833,7 +1944,7 @@ return function(req, ctx, image)
       if type(e) == "table" and e.code == "context_length_exceeded" then
         error(setmetatable({ kind = "context_overflow", rejected = true, response_started = false,
           provider = "openai", route = prepared.route, status = 400, code = e.code,
-          message = type(e.message) == "string" and e.message or e.code },
+          message = not redact and type(e.message) == "string" and e.message or e.code },
           { __tostring = function(value) return value.message end }), 0)
       end
     end
@@ -1865,7 +1976,7 @@ return function(req, ctx, image)
         return { content = {}, stop_reason = "cancelled", complete = false }
       end
       if not cred then
-        error("straps provider (" .. label .. "): HTTP 401 and " .. tostring(rerr), 0)
+        error("straps provider (" .. label .. "): HTTP 401 and " .. (redact and "refresh failed" or tostring(rerr)), 0)
       end
       api_key = cred.access
       if codex then
@@ -1889,7 +2000,7 @@ return function(req, ctx, image)
     else
       if codex and (usage_limit or res.status == 429) then
         local e = type(res.err) == "table" and res.err or {}
-        local plan = type(e.plan_type) == "string" and (" (" .. e.plan_type:lower() .. " plan)") or ""
+        local plan = not redact and type(e.plan_type) == "string" and (" (" .. e.plan_type:lower() .. " plan)") or ""
         local when = ""
         if type(e.resets_at) == "number" then
           when = (" Try again in ~%d min."):format(math.max(0, math.floor((e.resets_at * 1000 - require("straps.oauth").now_ms()) / 60000 + 0.5)))
@@ -1898,7 +2009,9 @@ return function(req, ctx, image)
           label, plan, when, res.status and tostring(res.status) or "?"), 0)
       end
       local detail
-      if type(res.err) == "table" then
+      if redact then
+        detail = "provider error details withheld"
+      elseif type(res.err) == "table" then
         detail = vim.json.encode(res.err)
       elseif res.err then
         detail = tostring(res.err)

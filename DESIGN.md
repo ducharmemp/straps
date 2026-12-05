@@ -1178,7 +1178,8 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
 - Request compression (`config.gzip`, default true): the encoded body is
   piped through `gzip -c -6` once per provider call (before the retry loop,
   via `ctx.await`, killed on cancel) and curl sends the compressed bytes with
-  `Content-Encoding: gzip`. The replayed transcript is the whole request and
+  `Content-Encoding: gzip`. Requests carrying private reasoning skip compression
+  and revalidate the history before each send. The replayed transcript is the whole request and
   is re-uploaded every turn; measured on live sessions, 350-546KB of JSON
   became 115-145KB. gzip stays optional: no gzip on PATH, a spawn failure,
   or a non-zero exit falls back to the plain body with no header; a cancel
@@ -1192,11 +1193,11 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
   body on stdin to avoid argv length limits) via `vim.system` with a stdout
   callback.
   Buffer partial lines; parse SSE (`event:`/`data:` lines). Handle:
-  `content_block_start` (text | tool_use), `content_block_delta`
+  `content_block_start` (text | tool_use | thinking | redacted_thinking), `content_block_delta`
   (`text_delta` → `ctx.emit{type="text_delta", text=...}`;
   `input_json_delta` → accumulate partial_json; `thinking_delta` → accumulate
   without emitting it into the durable transcript; `signature_delta` →
-  accumulate onto the thinking block's `signature` for a future state grammar),
+  retain the signature with its thinking block for in-memory tool continuation),
   `content_block_stop`
   (tool_use: `input = vim.json.decode(partial ~= "" and partial or "{}")`),
   `message_delta` (capture stop_reason), `message_stop` (resolve),
@@ -1345,10 +1346,14 @@ gpt-6.1-sol.
   `provider.effort_applies` reads only the entry's own list, since it cannot
   tell the login; a list stored from the Codex catalog in a pin or model
   pref stays on the entry after a switch to an API key, or after the catalog
-  changes, until the model is picked again. Reasoning
-  items and reasoning/summary events are ignored so provider reasoning never
-  enters the durable transcript. With `store=false` no reasoning items are
-  passed back between turns.
+  changes, until the model is picked again. With `store=false`, the adapter
+  requests encrypted reasoning items for tool continuation. The ordinary run
+  keeps native assistant output in memory and sends it back to the same model,
+  endpoint and credential while tool results continue an unchanged user turn.
+  The Messages adapter uses the same lifetime for thinking and redacted thinking.
+  New user input (including steering), a changed visible prefix, or the end of
+  the run discards that history. The editable transcript contains no reasoning.
+  Image submissions, contextual mode and context-managed requests omit private history.
 - Same idle watchdog and backoff scaffolding; retries HTTP 408/429/500/502/503,
   curl failures, and stream `error`/`response.failed` events whose code is
   `rate_limit_exceeded` or `server_error`, provided no text has streamed yet

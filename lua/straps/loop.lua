@@ -912,6 +912,23 @@ local function run_turns(bufnr, ctx, run)
   local state = require("straps.state")
   local cfg = get_config()
 
+  local function dispatch(request, transcript_system)
+    local reasoning = require("straps.turn_reasoning")
+    if not contextual and not require("straps.context_management").enabled(bufnr) and registry.is_default("fn.provider") then
+      local live = state.parse(bufnr)
+      if live.system == transcript_system and vim.deep_equal(live.messages, request.messages) then
+        reasoning.bind(run, ctx, request, transcript_system)
+      else
+        run.reasoning = nil
+      end
+    else
+      run.reasoning = nil
+    end
+    local ok, result = pcall(registry.call, "fn.provider", request, ctx)
+    reasoning.release(request)
+    return ok, result
+  end
+
   local function cancelled_note()
     harness_note(bufnr, "run cancelled (:StrapsStop)")
     return "cancelled"
@@ -921,7 +938,6 @@ local function run_turns(bufnr, ctx, run)
   log(bufnr, { ev = "run_start" })
   registry.call_hooks("hook.on_run_start", ctx)
 
-  -- Per-buffer override (subagents get their own, usually tighter, budget).
   local max_turns = cfg.max_turns
   pcall(function()
     max_turns = vim.b[bufnr].straps_max_turns or max_turns
@@ -1068,7 +1084,7 @@ local function run_turns(bufnr, ctx, run)
       image.revoke()
       run.image = nil
     else
-      dispatched, resp = pcall(registry.call, "fn.provider", request, ctx)
+      dispatched, resp = dispatch(request, parsed.system)
     end
     if not dispatched and recovery and not run.cancelled and not run.provider_emitted
       and type(resp) == "table" and rawget(resp, "kind") == "context_overflow"
@@ -1089,7 +1105,7 @@ local function run_turns(bufnr, ctx, run)
       validate_retry()
       if run.provider_emitted then error("context management: output appeared during overflow recovery", 0) end
       capture_evidence()
-      dispatched, resp = pcall(registry.call, "fn.provider", request, ctx)
+      dispatched, resp = dispatch(request, parsed.system)
     end
     flush_emissions(bufnr, run, true)
     local stream = run.evidence_stream

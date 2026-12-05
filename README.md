@@ -172,6 +172,8 @@ printf 'context for the task' | nvim - +'Straps! edit,exec -- fix the failing te
 
 `edit,exec` grants those permission categories to the session, the same set `:StrapsAuto` accepts (`edit`, `delete`, `exec`, `lua`, `net`, `spawn`; `all` grants every one; `define` and unknown global tools still prompt). The text after `--` is the request; piped stdin is appended to it. `!` sends the request at once. Each part is optional: `nvim +Straps` opens an empty session in the startup window. A plugin manager that loads straps on first use of the `Straps` command misses the piped text; load it at startup for the stdin form. See `:help :Straps`.
 
+During an ordinary agent run, Straps returns provider-issued reasoning to the same model across tool calls. A new user message, including steering, ends that continuation. Reasoning stays out of saved transcripts and forks. Image submissions, contextual mode, and context-managed requests do not use private reasoning history.
+
 ## Malleable tooling
 
 The registry contains four entry types:

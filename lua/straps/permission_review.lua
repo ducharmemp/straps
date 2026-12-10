@@ -572,6 +572,7 @@ local function open_review(entry)
   for _, lhs in ipairs(FIXED_KEYS) do
     if handlers[lhs] then map(lhs, handlers[lhs]) end
   end
+  api.nvim_create_autocmd("BufEnter", { buffer = buf, callback = function() vim.cmd.stopinsert() end })
   api.nvim_create_autocmd("BufWipeout", {
     buffer = buf,
     once = true,
@@ -608,6 +609,7 @@ end
 open_entry = function(entry)
   if not entry then return false end
   if in_cmdwin() then return true end
+  vim.cmd.stopinsert()
   if entry.kind == "presenter" then
     if entry.status == "queued" then
       for _, other in ipairs(entries) do

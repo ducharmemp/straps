@@ -2530,3 +2530,106 @@ describe("session titles in the permission UI", function()
     assert.are.equal("◆ allow bash echo " .. ("y"):rep(20) .. " · " .. ui.session_label(buf), row_of(buf))
   end)
 end)
+
+describe("review from insert mode", function()
+  local job
+  local function lua(code, ...)
+    return vim.rpcrequest(job, "nvim_exec_lua", code, { ... })
+  end
+  local function input(keys)
+    vim.rpcrequest(job, "nvim_input", keys)
+    settle()
+  end
+  local function facts()
+    return lua([[
+      local review = require("straps.permission_review")
+      local win = review.review_window()
+      return {
+        mode = vim.api.nvim_get_mode().mode,
+        focused = win == vim.api.nvim_get_current_win(),
+        preview = win and vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, -1, false) or false,
+        decided = vim.g.decided,
+      }
+    ]])
+  end
+  local function type_in_draft()
+    lua([[vim.api.nvim_set_current_win(vim.g.session_win)]])
+    input("Go")
+    assert.are.equal("i", lua([[return vim.api.nvim_get_mode().mode]]))
+  end
+
+  before_each(function()
+    job = vim.fn.jobstart({ vim.env.NVIM_PROG or vim.v.progpath, "--embed", "-u", "NONE" }, { rpc = true })
+    vim.rpcrequest(job, "nvim_ui_attach", 100, 30, { rgb = true })
+    lua([[
+      vim.opt.rtp:prepend(...)
+      vim.o.mouse = "a"
+      vim.g.decided = 0
+      require("straps").setup({ session_dir = vim.fn.tempname(), terminal_status = false })
+      vim.cmd.runtime("plugin/straps.lua")
+      vim.cmd("Straps")
+      vim.g.session_win = vim.api.nvim_get_current_win()
+      vim.keymap.set("i", "<F5>", "<Cmd>StrapsPermission<CR>")
+    ]], root)
+  end)
+
+  after_each(function()
+    vim.fn.jobstop(job)
+  end)
+
+  local function add_confirm()
+    lua([[
+      require("straps.dock").defer(vim.api.nvim_win_get_buf(vim.g.session_win), {
+        kind = "confirm", mode = "deferred", present = function() end,
+        done = function(index) vim.g.decided = index end,
+        spec = { name = "bash", target = "ls", title = "allow bash", preview = "ls -la",
+          choices = { { key = "y", label = "yes", index = 1 }, { key = "n", label = "no", index = 2 } } },
+      })
+    ]])
+  end
+
+  it("opening the review leaves insert mode and the answer key decides", function()
+    add_confirm()
+    type_in_draft()
+    input("<F5>")
+    assert.are.same({ mode = "n", focused = true, preview = { "ls -la" }, decided = 0 }, facts())
+    input("x")
+    assert.are.same({ "ls -la" }, facts().preview)
+    input("y")
+    assert.are.same({ mode = "n", focused = false, preview = false, decided = 1 }, facts())
+  end)
+
+  it("clicking an open review from insert mode leaves insert mode", function()
+    add_confirm()
+    lua([[vim.cmd("StrapsPermission")]])
+    type_in_draft()
+    assert.are.equal(false, facts().focused)
+    local row, col = unpack(lua([[return vim.api.nvim_win_get_position(require("straps.permission_review").review_window())]]))
+    vim.rpcrequest(job, "nvim_input_mouse", "left", "press", "", 0, row + 1, col + 2)
+    vim.rpcrequest(job, "nvim_input_mouse", "left", "release", "", 0, row + 1, col + 2)
+    settle()
+    assert.are.same({ mode = "n", focused = true, preview = { "ls -la" }, decided = 0 }, facts())
+    input("y")
+    assert.are.equal(1, facts().decided)
+  end)
+
+  it("a presenter opened from the review starts in normal mode", function()
+    lua([[
+      require("straps.dock").defer(vim.api.nvim_win_get_buf(vim.g.session_win), { kind = "presenter", present = function()
+        vim.cmd("new")
+        vim.bo.modifiable = false
+      end })
+    ]])
+    type_in_draft()
+    input("<F5>")
+    assert.are.equal("n", facts().mode)
+  end)
+
+  it("a request arriving while the person types keeps insert mode", function()
+    type_in_draft()
+    add_confirm()
+    settle()
+    input("y")
+    assert.are.same({ mode = "i", focused = false, preview = false, decided = 0 }, facts())
+  end)
+end)

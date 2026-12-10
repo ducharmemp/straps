@@ -368,7 +368,8 @@ local function spawn(input, ctx, transaction, prepare_route)
   if type(input.system) == "string" and input.system ~= "" then
     header = input.system .. "\n\n" .. task
   end
-  state.append_text(child, header)
+  local parent_label = require("straps.ui").session_label(ctx.bufnr)
+  state.append_text(child, state.agent_message(parent_label, ctx.bufnr, header))
 
   if transaction then transaction.attach(child) end
   if prepare_route then prepare_route(child) end

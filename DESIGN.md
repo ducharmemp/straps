@@ -2656,7 +2656,7 @@ Clears the straps-render namespace and repopulates by walking
   as a notice is not the user's turn: it draws `┄┄┄┄ harness ┄┄┄…` for a
   harness notice (`[straps] …`) or `┄┄┄┄ agent N ┄┄┄…` for a peer message
   (`[straps] from agent <label> (buffer N): …`, written by
-  `tool.send_message`), both in StrapsRoleNotice. The classifier reads the
+  `tool.send_message` or by `tool.spawn` for the child's opening task), both in StrapsRoleNotice. The classifier reads the
   marker-line inline text first, then the body, on the RAW line — `state.parse`
   keeps leading whitespace, so an indented lookalike is the user's text to the
   model and renders as `you`. `ui.outline` labels the same way, with the label

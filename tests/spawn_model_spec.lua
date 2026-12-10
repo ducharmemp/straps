@@ -45,6 +45,14 @@ local function spawn(parent_vars, input, opts)
   return child
 end
 
+it("attributes the opening task to the parent agent", function()
+  local child = spawn({}, { system = "instructions", task = "probe" })
+  local parent = vim.b[child].straps_parent
+  local text = table.concat(vim.api.nvim_buf_get_lines(child, 0, -1, false), "\n")
+  local frame = require("straps.state").agent_message(require("straps.ui").session_label(parent), parent, "instructions\n\nprobe")
+  assert(text:find(frame, 1, true), text)
+end)
+
 local function dispatch(child)
   local ok, res = pcall(registry.call, "fn.provider", { messages = {} }, { bufnr = child })
   if not ok then return nil, res end

@@ -3518,6 +3518,48 @@ parent's (tools.lua) — a real decision the agent had no inputs for.
   commands), like bash. Tests in `tests/tool_run_quickfix_spec.lua`: file:line:col
   parsing + open, clean-run clears, prose-hint, stderr capture, open=false,
   empty-command error, and the summary cap keeping the full list.
+- `capture {command|buffer|tool+args, name?, timeout_ms?, allow_failure?, release?}` and
+  `pipe {from|buffer|command, command?, to, field?, args?, timeout_ms?}` —
+  `lua/straps/pipeline.lua`, registered by `lua/straps/layers/pipeline.lua` after the
+  layer skeleton pass so the earlier registry order is unchanged. capture keeps one
+  source's bytes in a per-session store (keyed by the session bufnr, dropped on
+  BufUnload/BufWipeout/BufDelete) and returns a receipt of handle, exit code and byte
+  counts; pipe feeds a handle, a buffer snapshot or command output, optionally through
+  a stdin transform, into the named tool. Both are `read` in fn.capability because
+  each stage passes `registry.gate_tool` itself with the loop's confirm callback
+  (hook.confirm then hook.before_tool): a command as `bash` with any stdin bytes in
+  a `stdin` field (the body is discarded and pipeline's own runner executes it with
+  raw byte streams, stdin, subprocess slot, process-group kill on timeout, overflow
+  and cancel; the command does not start when the identities of tool.bash,
+  hook.confirm, hook.before_tool, fn.capability, fn.readonly_policy or any guard
+  changed between taking the stamp before the gate (so during the confirmation too)
+  and the acquired subprocess slot), a buffer as `read_file` (read without
+  fn.mark_seen, refused before `nvim_buf_get_lines` when the size lower bound
+  exceeds the limit, joined with the 'fileformat' separator and a final one when
+  'eol' is set or 'fixeol' is set without 'binary'; an empty buffer, detected by
+  `wordcount().bytes == 0`, is zero bytes), and a destination or tool source as
+  itself, followed by the after-guards, whose withholding fails the stage.
+  hook.after_tool does not run on pipeline stages, so presentation hooks cannot
+  change captured bytes. A destination or tool source must be offered to the
+  session as fn.build_tools offers it (rules duplicated in pipeline's `advertised`): straps_tool_filter, the spawn depth and gating
+  rules, and ask_user hidden from subagents. Because pipeline runs its own process
+  and buffer reader, command and buffer refuse unless the session resolves the
+  default tool.bash and tool.read_file, and their after-guards see raw stdout,
+  stderr and content rather than the direct tools' formatted results. A refused
+  command stage that carried stdin reports only the refusal's prefix and keeps the
+  full reason in a diagnostic handle. Nested calls run with a ctx whose emit is a
+  no-op. Destination input is validated by a JSON-schema
+  subset (type, properties, required, items, enum, const, additionalProperties,
+  min/maxLength, minimum/maximum, min/maxItems, uniqueItems, anyOf, oneOf;
+  annotations ignored; an empty JSON object is an object only when decoded from
+  `{}`); any other keyword or a malformed schema refuses. A destination's refusal
+  text, error and result go to an ephemeral `pipe:N` handle (one kept at a time,
+  replaced only after the replacement fits the limits) rather than the receipt, so
+  the source bytes never enter the transcript unless the destination itself writes
+  them somewhere. The review split that shows clipped input is an unnamed scratch
+  buffer, so other sessions cannot open it by name. Both tools refuse while
+  contextual authorization is active (`registry.authorization_active()`), since its
+  assessment and replay record full inputs. Tests in `tests/capture_pipe_spec.lua`.
 
 #### Per-session findings-list isolation (quickfix is global!)
 

@@ -106,6 +106,7 @@ straps	straps.txt	/*straps*
 straps-agents	straps.txt	/*straps-agents*
 straps-agents-tool	straps.txt	/*straps-agents-tool*
 straps-auto	straps.txt	/*straps-auto*
+straps-capture-pipe	straps.txt	/*straps-capture-pipe*
 straps-checkhealth	straps.txt	/*straps-checkhealth*
 straps-commands	straps.txt	/*straps-commands*
 straps-config	straps.txt	/*straps-config*

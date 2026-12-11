@@ -60,6 +60,7 @@ function M.register()
       source = "return function() return \"\" end",
     })
   end
+  require("straps.layers.pipeline").register()
 end
 
 return M

@@ -1121,7 +1121,7 @@ tool.NAME|) and every write goes through |hook.confirm|. The defaults:
 File & shell:
 	read_file, write_file, edit_file, patch_file, path_info, tree,
 	fetch_url, glob, grep, bash, run_in_terminal, show_terminal, run_quickfix,
-	move_file(s), delete_file(s)
+	move_file(s), delete_file(s), capture, pipe (|straps-capture-pipe|)
 
 Editor-native (tree-sitter / LSP; with no server or parser the call fails
 with "<tool>: no LSP client ..." and the loop marks it an error):
@@ -1171,6 +1171,47 @@ instead. A redirect,
 `;`, `&&`, `||`, `$(`, backtick, `sudo` or any other pipeline stage lets the
 command run. From the second identical command (12+ characters) in a
 session, the result ends with a note suggesting a `registry_define`d tool.
+
+							*straps-capture-pipe*
+`capture` keeps one source in session memory and returns a receipt: a
+`command` (`{handle, exit, stdout_bytes, stderr_bytes}`), a file `buffer` read
+through its Neovim buffer with unsaved edits and the buffer's 'fileformat' and
+'eol' (`content_bytes`), or a `tool` called with `args` (`result_bytes`). Give
+exactly one. `pipe` sends data to the tool named by `to`: from a capture
+handle (`from = "h:1"` or `"h:1/stderr"`), a file `buffer`, or a `command`.
+A `command` given with `from` or `buffer` reads that data on stdin. Without
+`field`, the data must be a JSON object that becomes the destination's whole
+input; with `field`, the data fills that string argument and `args` supplies
+the rest. The input is validated against the destination's `input_schema`;
+a schema keyword the validator does not support refuses the call when the
+input reaches it. The receipt is `{delivered, to, input_bytes, result}`,
+where `result` is `"pipe:N/result"` holding the destination's own result, or
+null when that result does not fit the limits. The receipt carries no source
+bytes; a destination that writes its input into a transcript
+(`transcript_excise`, `send_message`, `spawn`, `fork`) puts them there.
+
+Each stage passes the gate as the direct call it stands for: a command as
+`bash` (with any stdin bytes in a `stdin` field), a buffer as `read_file`, a
+destination or tool source as itself, with |hook.confirm|, `hook.before_tool`
+and guards applied. Only tools offered to the session are reachable: a
+subagent's `tools` list, the spawn depth limit and the hidden `ask_user`
+apply. `hook.after_tool` does not run on pipeline stages. After-guards see a
+command's raw stdout and stderr separately and a buffer's raw content.
+`command` and `buffer` refuse when the session resolves a redefined `bash` or
+`read_file`. When the destination may prompt and the field listing would clip
+its input, or a
+prompting command reads data on stdin, the full input opens in a split while
+the prompt waits; if the split cannot open, the stage is refused. A refused or
+failed destination's message and a failed command's streams are kept as a
+`pipe:N` handle instead of entering the transcript; a session holds one
+`pipe:N` handle at a time, and the next pipe result or diagnostic replaces it.
+A nonzero exit keeps no capture unless `allow_failure = true`; a timeout,
+cancellation, or output past the limit keeps nothing. Limits: 16 MiB per
+capture, 64 MiB and 32 handles
+per session (`require("straps.pipeline").limits`). Handles belong to the
+session that made them and are dropped when its buffer unloads; `release`
+frees one handle or `"all"`. Both tools refuse to run while contextual
+authorization is active (|straps-contextual-authorization|).
 
 `run_in_terminal` runs its command in a |terminal| buffer that has no window,
 so agents running terminals do not change your layout. The result names the

@@ -546,6 +546,10 @@ function M.tool_body_running_here()
   return false
 end
 
+function M.authorization_active()
+  return authorization ~= nil
+end
+
 function M.any_tool_executing()
   for _, set in pairs(executing_for) do if next(set) then return true end end
   return next(executing_name) ~= nil

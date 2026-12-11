@@ -75,7 +75,7 @@ local function is_descendant(bufnr, ancestor)
   return false
 end
 
-local FOOTER = " :StrapsPermission / gy review "
+local FOOTER = " gy to review · :StrapsPermission "
 
 local function close_window(handle)
   if handle and api.nvim_win_is_valid(handle) then pcall(api.nvim_win_close, handle, true) end

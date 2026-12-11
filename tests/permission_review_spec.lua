@@ -2290,7 +2290,7 @@ describe("corner float position and waiting line width", function()
     api.nvim_win_close(float, true)
   end)
 
-  it("fits the waiting line into a 50-column split and keeps the gy review suffix", function()
+  it("fits the waiting line into a 50-column split and keeps the suffix", function()
     plain()
     local buf, win = session({ bash("w1", "echo " .. ("long-argument-"):rep(8)) })
     plain()

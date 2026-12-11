@@ -535,6 +535,28 @@ end
   registry.remove("hook.after_tool.compose", { scope = "global" })
 end)
 
+it("a command's nonzero exit code goes on the result marker and is not an error", function()
+  reset()
+  local function attrs(name, input)
+    scripted({ { name = name, input = input } })
+    local buf = state.new_session()
+    state.append_text(buf, "go")
+    loop.start(buf)
+    assert(vim.wait(5000, function() return not loop.running(buf) end, 10), name .. " did not finish")
+    for _, block in ipairs(state.list_blocks(buf)) do
+      if block.kind == "tool_result" then return block.attrs end
+    end
+  end
+  local failed = attrs("bash", { command = "exit 3" })
+  assert.are.equal(3, failed.exit)
+  assert.is_false(failed.is_error)
+  assert.is_nil(attrs("bash", { command = "true" }).exit)
+  assert.is_nil(attrs("ping", {}).exit)
+  define("tool.bash", "tool", "t", "return function() return 'exit code: 5' end", { type = "object" })
+  assert.is_nil(attrs("bash", { command = "true" }).exit)
+  registry.remove("tool.bash", { scope = "global" })
+end)
+
 it("run_in_terminal waits for exit after an async show_terminal guard", function()
   reset()
   _G.G.terminal_wait_ms = 30

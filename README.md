@@ -197,6 +197,16 @@ Direct global definitions, malformed or unclassified definition requests, and de
 
 To let a session tool run alongside other reads, set `read = true` on its definition and use `ctx.await` when it waits. Omit `write` or set it to `false`. A tool with `write = true` keeps the batch serial, even if it also reads. Custom tools without flags stay serial. These flags affect scheduling; they grant no permission to define or call a tool.
 
+### Capture and pipe tool output
+
+Use `capture` to run a command, read a loaded live file buffer, or call a tool once and reuse its output. Supply exactly one of `command`, `buffer`, or `tool`. For a tool source, pass its arguments in `args`. A successful capture returns `handle`, `exit: 0`, `stdout_bytes`, and `stderr_bytes`. The bytes stay in session memory; the capture result contains only the receipt.
+
+Use `pipe` to send output to a tool named by `to`. Supply a capture handle as `from` (`capture:N` or `capture:N/stdout` for stdout, `capture:N/stderr` for stderr), or supply a live file `buffer` or a source `command`. With `field`, `pipe` assigns the selected bytes to that top-level sink argument and takes the remaining sink arguments from `args`. Without `field`, stdout must be a JSON object that supplies the whole sink argument object; omit `args`. To run a shell transform on bytes from `from` or `buffer`, add `command` to that pipe call. The transform reads those bytes on stdin and supplies its stdout to the sink.
+
+**Each stage keeps its own permission checks.** Permission to capture output does not authorize the transform or the sink, and the pipeline is unavailable on contextual authorization routes. A nonzero command exit skips the sink. Straps does not retry a failed or uncertain execution. A pipe receipt with `delivered: true` means the sink returned; it does not certify semantic success.
+
+Handles are private to the current live session. Straps limits each capture to 16 MiB including stderr and each session to 64 MiB and 32 handles. In-flight captures reserve capacity against those limits. Straps rejects over-limit output instead of truncating it.
+
 ### Persistent entries
 
 Straps loads personal entries from:

@@ -451,6 +451,14 @@ local function finish_tool(ctx, block, cfg, run, attempt)
   return post_tool(ctx, block, cfg, ok, normalize_result(ok, result), matched, observed)
 end
 
+local command_tools = { bash = true, run_in_terminal = true, run_quickfix = true }
+
+local function exit_code(name, result)
+  if not command_tools[name] or not registry.is_default("tool." .. name) then return end
+  local code = tonumber(result:match("^exit code: (%-?%d+)"))
+  return code ~= 0 and code or nil
+end
+
 local function append_tool_result(bufnr, block, ok, result, run, attempt, observed)
   if transaction_faults[bufnr] then return end
   local management = require("straps.context_management")
@@ -477,7 +485,7 @@ local function append_tool_result(bufnr, block, ok, result, run, attempt, observ
     management.release(bufnr)
   end
   require("straps.state").append(bufnr, "tool_result",
-    { id = block.id, is_error = not ok }, tostring(result))
+    { id = block.id, is_error = not ok, exit = ok and exit_code(block.name, tostring(result)) or nil }, tostring(result))
   if attempt then reports.appended(attempt) end
   if run and run.turn_appended then run.turn_appended[block] = true end
   if observed and run and not run.cancelled then

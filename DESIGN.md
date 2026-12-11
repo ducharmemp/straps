@@ -367,7 +367,8 @@ A block starts with a **marker line** and runs until the next marker or EOF:
 
 `KIND` ∈ `system | user | assistant | assistant_message | assistant_commentary | assistant_final_answer | assistant_null | tool_use | tool_result`.
 Attrs: `tool_use` → `{"id":"...","name":"..."}`; `tool_result` →
-`{"id":"...","is_error":true|false}`; others none.
+`{"id":"...","is_error":true|false}`, plus `"exit":N` when a stock `bash`,
+`run_in_terminal` or `run_quickfix` command exits with a nonzero code; others none.
 
 - `tool_use` content = pretty-printed JSON of the tool input.
 - The writer puts one blank separator before each marker. The four `assistant_` markers preserve surrounding whitespace in each Responses item; the parser removes only the separator. Other block kinds trim leading and trailing blank lines.
@@ -2713,7 +2714,8 @@ batch of calls: the k-th call with an ID pairs with the k-th result with that
 ID, and empty assistant markers between the calls and the results are passed
 over. A user block or an assistant block with text ends the search. The
 result marker's boolean `is_error` supplies `ok` or
-`failed`. A nonnegative integer `count` supplies `count: N` when present;
+`failed`. A nonzero integer `exit` turns `ok` into `exit N`; the result still
+counts as a success for the model and the stall guard. A nonnegative integer `count` supplies `count: N` when present;
 the default tool runner does not write a count. Missing or invalid values
 are omitted. The summary never reads the result body.
 

@@ -363,7 +363,14 @@ local function tool_fold_summary(name, target, result, width)
   if result then
     if type(result.is_error) == "boolean" then
       chunks[#chunks + 1] = { " · ", "StrapsRule" }
-      chunks[#chunks + 1] = result.is_error and { "failed", "StrapsToolError" } or { "ok", "StrapsRule" }
+      local exit = result.exit
+      if result.is_error then
+        chunks[#chunks + 1] = { "failed", "StrapsToolError" }
+      elseif type(exit) == "number" and exit ~= 0 and math.abs(exit) < math.huge and exit % 1 == 0 then
+        chunks[#chunks + 1] = { ("exit %d"):format(exit), "StrapsToolError" }
+      else
+        chunks[#chunks + 1] = { "ok", "StrapsRule" }
+      end
     end
     local count = result.count
     if type(count) == "number" and count >= 0 and count < math.huge and count % 1 == 0 then

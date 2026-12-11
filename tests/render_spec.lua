@@ -252,6 +252,24 @@ it("fold summary colors an explicit failure", function()
   assert.same({ "failed", "StrapsToolError" }, chunks[4])
 end)
 
+it("fold summary shows a nonzero exit code from the result marker", function()
+  local b = vim.api.nvim_create_buf(false, true)
+  local function status(attrs)
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, {
+      '%%[straps:tool_use]%% {"id":"x","name":"bash"}', '{"command":"false"}',
+      '%%[straps:tool_result]%% {"id":"x",' .. attrs .. '}', "exit code: 9",
+    })
+    return ui._fold_summary(b, 1)[4]
+  end
+  assert.same({ "exit 1", "StrapsToolError" }, status('"is_error":false,"exit":1'))
+  assert.same({ "exit -1", "StrapsToolError" }, status('"is_error":false,"exit":-1'))
+  assert.same({ "failed", "StrapsToolError" }, status('"is_error":true,"exit":1'))
+  for _, exit in ipairs({ "0", "1.5", '"1"', "true" }) do
+    assert.same({ "ok", "StrapsRule" }, status('"is_error":false,"exit":' .. exit))
+  end
+  assert.same({ "ok", "StrapsRule" }, status('"is_error":false'))
+end)
+
 describe("structured fold metadata", function()
   local b
   before_each(function() b = vim.api.nvim_create_buf(false, true) end)

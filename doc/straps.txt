@@ -650,8 +650,11 @@ once. Steering you send, and any run you start, re-arms |watch_agent| wakes
 for that session.
 
 Progress. While a run is active a virtual-text indicator on the last line
-shows the phase, elapsed time, stream liveness and the stop/steer hints. The
-policy is the redefinable |hook.on_progress|.
+(to the right of the header, when that line is one) shows the phase, elapsed time, stream liveness and the stop/steer hints. The
+policy is the redefinable |hook.on_progress|. To show progress elsewhere, pass
+`{ inline = function() return false end }` as the third argument of
+`ui.progress()` and read `ui.progress_info(bufnr)`: `phase`, `turn`, `max`,
+`seconds` and `silent` (seconds without provider output), or nil when idle.
 
 Winbar. Session windows get a window-local winbar showing the effective model,
 effort and run status, plus live token usage once the first response arrives —
@@ -923,8 +926,6 @@ skill_paths		(list) {}. Extra skill roots, scanned last, so they win
 			a name collision.
 session_dir		(string|nil) nil -> stdpath("data")/straps/sessions.
 			Where `*.straps` transcripts are written.
-auto_compact_tokens	(number|nil) nil (off). Auto-compact when the estimated
-auto_compact_bytes	context passes this threshold. Both off by default.
 render			(boolean) true. Master switch for the |fn.render|
 			presentation layer.
 tools_expanded		(boolean) false. Fold tool blocks OPEN by default.
@@ -1733,13 +1734,30 @@ fn.autocmd_bridge(spec)		Bridge a Neovim autocmd back into a session as
 				the agent" seam.
 
 						*straps-context-management*
-OPT-IN CONTEXT MANAGEMENT~
+AUTOMATIC TRANSCRIPT ROLLOVER~
 
-`context_management = { enabled = false }` leaves the legacy compaction path
-active. Pending retrieved results remain protected even when disabled.
-Enable it with `enabled = true` and choose `mode = "mechanical"` or
-`mode = "summary"`. Override settings per session with
-`b:straps_context_management`. |:StrapsCompact| continues to call |fn.compact|.
+Straps checks the estimated request size before sending a file-backed session
+request. At 80% of the active route and model's usable input allowance, Straps
+makes one tool-free provider request to summarize the whole transcript. The
+summary request can incur provider charges. Unknown allowances skip rollover.
+There is no user setting for the threshold.
+
+An unsubmitted draft defers rollover while the ordinary request still fits.
+If it no longer fits, submit or clear the draft before continuing. Rollover
+requires a recorded original human submission; it cannot infer one from old
+transcripts. If the summary fails, Straps stops without switching transcripts. On success, the same buffer and run continue
+in a new .straps file. The successor contains the original system text, a
+link to the predecessor, the first and latest submitted human messages (a
+single submission appears once), a historical assistant summary and a user
+cue to continue. Follow the link to check exact wording or tool output.
+
+MANUAL ARCHIVE OPERATIONS~
+
+|:StrapsCompact| continues to call |fn.compact|. For the separate legacy
+archive controls, enable `context_management.enabled` and select mechanical
+or summary mode. `b:straps_context_management` overrides those settings for
+one session. Neither setting changes rollover. Pending retrieved results
+remain protected even when archive operations are disabled.
 
 The default budget counter estimates the serialized provider request with
 `bytes_per_token = 3`, `safety_margin = 1.3`, and 64 extra tokens. The estimate
@@ -1749,13 +1767,10 @@ custom provider is installed. `context_limit` describes a combined window and
 requires an effective `output_reserve`. The default `reserve_tokens = 4096`
 leaves room for protected archive evidence.
 
-Controls inside the `context_management` table:
-  trigger           0.85: pressure fraction of the available input allowance.
+Manual archive preview settings inside `context_management`:
   target            0.7: required post-compaction fraction.
   keep_turns        2: recent assistant turns to preserve.
   minimum_savings   128: minimum estimated tokens recovered.
-  idle_compaction   false: enable compaction after idle eligibility.
-  idle_seconds      300: idle interval when idle compaction is enabled.
   retry             true explicitly retries a failed summary source/config.
   summary           Bounded generation settings; see below.
 
@@ -1768,20 +1783,9 @@ do not establish fidelity. Codex per-request output-cap support is not
 established; the summary integration refuses that route without probing it.
 The standalone tests/context_quality_eval.lua runner has offline self-test and
 dry-run modes and a separately gated live mode. Offline modes do not measure
-model quality. See the README for the live gate, runfile, transport logging,
-artifact sanitization limits, and usage limitations. Summary compaction uses one shared bounded attempt across
-selected spans, recounts aggregate replacements, and stops at the target.
-No span is adopted when a required later span fails. Enabled context management
-permits one retry after a typed pre-output HTTP 400 context-overflow rejection.
-Core captures live/disk source, protections, effective configuration, tools and
-model note before dispatch. Recovery forces recount/reduction despite the soft
-trigger, requires minimum savings and a fitting target, and shares the normal
-boundary's summary attempt allowance. It recaptures pending results and retries
-in the same turn without rerunning tools or adding an assistant placeholder.
-Only the exact unchanged empty placeholder is excluded from retained-turn counts.
-Cancellation, emitted events including queued streaming output, edits, changed
-configuration/protection, ordinary errors, insufficient reduction and a second
-rejection prevent another retry. Failed recovery retains pending evidence.
+model quality. Summary preview uses one bounded attempt across selected spans,
+recounts aggregate replacements, and stops at the target. It adopts no span
+when a required later span fails.
 
 Summary settings default to `max_input_tokens = 8192`,
 `max_output_tokens = 1024`, `max_total_tokens = 65536`, `max_calls = 32`,
@@ -1900,18 +1904,8 @@ Results require version 1, the exact snapshot and a dense ordered array of uniqu
 known eligible indices. Input mutation, overlap and mode mismatch refuse.
 Core owns eligibility and protections; policies cannot expand the eligible set.
 
-Overflow errors use a trusted provider protocol: >lua
-  error({kind = "context_overflow", rejected = true, response_started = false,
-    provider = "...", route = "...", status = 400, code = "...", message = "..."}, 0)
-<
-Built-in backends classify complete successful-transport HTTP rejection bodies
-before output: OpenAI context_length_exceeded or Anthropic's exact
-invalid_request_error prompt-too-long shape. Custom same-process providers may
-raise the same table. Raw-field and emitted-event checks supply no unforgeable
-classifier proof. Failed recovery reports its current reduction/validation
-error; ordinary and second provider failures report their provider error.
-Compaction/control buffer variables record their operation diagnostics.
-context_management.transaction_status(bufnr) exposes terminal transaction state.
+context_management.transaction_status(bufnr) exposes terminal archive
+transaction state.
 
 A retrieval transaction conflict or uncertain outcome stops later internal loop
 writes and callbacks and blocks further runs for that buffer. Terminal cleanup
@@ -1943,8 +1937,8 @@ context_retrieve({id, source_index?, offset?, limit?})
         The loop clears only unchanged results captured in the final request
         after a complete, noncancelled end_turn or tool_use response. Provider
         failure and partial responses retain protection. Reopen and fork infer
-        protection from the transcript; disabled legacy compaction, manual
-        compaction, and excision also preserve pending results. Editing away
+        protection from the transcript; manual compaction and excision also
+        preserve pending results. Editing away
         the attribute releases protection without proving consumption.
         Pending markers grant no archive access or instruction authority.
         Originals are labeled untrusted archived evidence. Archived roles
@@ -2026,9 +2020,8 @@ fn.context_summarize(req, ctx) -> result
   })
 <
         The example delegates to the default generator. Replace the delegation
-        with a generator satisfying the same contract. Selecting summary mode
-        permits provider spending at automatic boundaries; setup alone does
-        not generate a summary.
+        with a generator satisfying the same contract. A summary preview with
+        ! permits provider spending; setup alone does not generate a summary.
 
 						*straps-subprocesses*
 SUBPROCESS GATE~

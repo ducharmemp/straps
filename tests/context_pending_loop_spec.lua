@@ -143,19 +143,11 @@ it("keeps disabled legacy compaction from rewriting pending retrievals", functio
   check(not management.has_pending(buf))
 end)
 
-it("captures after the enabled boundary and consumes after appended response text", function()
+it("consumes pending retrieval after appending response text without the legacy boundary", function()
   require("straps").config.context_management.enabled = true
-  local boundary, consumed_tail = false, false
-  management.boundary = function(b)
-    pending("boundary")
-    boundary = true
-    local parsed = state.parse(b)
-    return { system = parsed.system, messages = parsed.messages, tools = {} }
-  end
-  management.snapshot_pending = function(...)
-    check(boundary)
-    return original.snapshot_pending(...)
-  end
+  pending("boundary")
+  local consumed_tail = false
+  management.boundary = function() error("legacy boundary must not run") end
   management.consume_pending = function(capture, ctx)
     consumed_tail = text():find("response tail", 1, true) ~= nil
     return original.consume_pending(capture, ctx)
@@ -337,82 +329,6 @@ it("suppresses response emission and completion writes after consume conflict", 
     loop.start(buf); wait_done()
   end)
   check(management.has_pending(buf))
-end)
-
-local function boundary_fixture()
-  require("straps").config.context_management = { enabled = true, mode = "mechanical", input_limit = 100000,
-    reserve_tokens = 1000, trigger = 0.001, target = 0.95, minimum_savings = 20, keep_turns = 1 }
-  define("fn.context_budget", "fn", "return function(prepared, ctx) return require('straps.context_management').account(prepared, ctx) end")
-  for i = 1, 4 do
-    state.append(buf, "assistant", nil, "history " .. i)
-    state.append(buf, "tool_use", { id = "history-" .. i, name = "read_file" }, "{}")
-    state.append(buf, "tool_result", { id = "history-" .. i }, string.rep("old evidence ", 1000))
-  end
-  state.append(buf, "user", nil, "continue")
-end
-
-it("stops real enabled boundary conflicts without overwriting external disk bytes or live history", function()
-  boundary_fixture()
-  local path, before, boundary_calls = vim.api.nvim_buf_get_name(buf), nil, 0
-  _G.pending_external_change = function()
-    before = text()
-    vim.fn.writefile({ "external boundary change" }, path)
-  end
-  define("hook.on_turn_start", "hook", "return function() _G.pending_external_change() end")
-  watch_fault(function(fault)
-    management.boundary = function(...)
-      boundary_calls = boundary_calls + 1
-      local ok, result = pcall(original.boundary, ...)
-      fault()
-      check(not ok)
-      error(result, 0)
-    end
-    loop.start(buf); wait_done()
-  end)
-  check(boundary_calls == 1)
-  check(calls == 0)
-  local status = management.transaction_status(buf)
-  check(status and status.terminal == true and status.status == "conflict")
-  check(text() == before)
-  check(table.concat(vim.fn.readfile(path, "b"), "\n") == "external boundary change\n")
-  check(not operation(buf, function() error("must not run after boundary conflict") end))
-end)
-
-it("stops real enabled boundary postwrite ambiguity without ordinary teardown writes", function()
-  boundary_fixture()
-  local path, before = vim.api.nvim_buf_get_name(buf), text()
-  local fsync, syncs, boundary_calls, written = vim.uv.fs_fsync, 0, 0, nil
-  watch_fault(function(fault)
-    management.boundary = function(...)
-      boundary_calls = boundary_calls + 1
-      vim.uv.fs_fsync = function(handle)
-        local target = vim.uv.fs_readlink("/proc/self/fd/" .. handle)
-        if target == path then
-          syncs = syncs + 1
-          written = table.concat(vim.fn.readfile(path, "b"), "\n")
-          return nil, "injected transcript fsync failure"
-        end
-        return fsync(handle)
-      end
-      local ok, result = pcall(original.boundary, ...)
-      vim.uv.fs_fsync = fsync
-      fault()
-      check(not ok)
-      error(result, 0)
-    end
-    loop.start(buf); wait_done()
-  end)
-  check(boundary_calls == 1)
-  check(syncs == 1)
-  check(calls == 0)
-  local status = management.transaction_status(buf)
-  check(status and status.terminal == true and status.status == "ambiguous")
-  check(status.error:find("injected transcript fsync failure", 1, true) ~= nil)
-  check(text() == before)
-  check(written and written:find("[straps-context:", 1, true) ~= nil)
-  check(table.concat(vim.fn.readfile(path, "b"), "\n") == written)
-  check(written ~= before .. "\n")
-  check(not operation(buf, function() error("must not run after boundary ambiguity") end))
 end)
 
 it("fails closed when new transaction callbacks raise", function()

@@ -1328,7 +1328,7 @@ return function(bufnr, text, opts)
       if not vim.api.nvim_buf_is_valid(bufnr) then return end
       if loop.steer(bufnr, text, quiet) then return end
       local state = require("straps.state")
-      state.append(bufnr, "user", nil, text)
+      if source == "user" then require("straps.provenance").append(bufnr, text) else state.append(bufnr, "user", nil, text) end
       state.ensure_trailing_user(bufnr)
     end)
   end)

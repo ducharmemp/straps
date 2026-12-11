@@ -153,82 +153,16 @@ it("second fn.compact is a stable no-op", function()
   assert(buf_bytes(bufnr) == size, "second compact changed the buffer")
 end)
 
-it("auto_compact_bytes triggers fn.compact mid-run and logs it", function()
-  local logfile = vim.fn.tempname()
-  straps.config.auto_compact_bytes = 4000
-  straps.config.log_file = logfile
-  local ok, b2 = pcall(run_fat_session)
-  straps.config.auto_compact_bytes = nil
-  straps.config.log_file = nil
-  assert(ok, "auto-compact run failed: " .. tostring(b2))
-
-  local compact_ev
-  for _, line in ipairs(vim.fn.readfile(logfile)) do
-    local ev = vim.json.decode(line)
-    if ev.ev == "compact" then compact_ev = ev end
-  end
-  assert(compact_ev, "no {ev=compact} line in the log")
-  assert(type(compact_ev.summary) == "string", "compact event missing summary string")
-  -- old turns shrank mid-run: final buffer smaller than the uncompacted run's
-  assert(buf_bytes(b2) < size_before,
-    ("auto-compacted session (%d bytes) not smaller than uncompacted baseline (%d)")
-      :format(buf_bytes(b2), size_before))
-  local parsed = state.parse(b2)
-  assert(#parsed.messages > 0, "auto-compacted transcript no longer parses")
-end)
-
-it("auto_compact_tokens triggers and logs est_tokens", function()
-  local logfile = vim.fn.tempname()
-  straps.config.auto_compact_tokens = 1000 -- fat session is ~40KB -> ~11k est tokens
-  straps.config.log_file = logfile
-  local ok, b = pcall(run_fat_session)
-  straps.config.auto_compact_tokens = nil
-  straps.config.log_file = nil
-  assert(ok, "token-threshold run failed: " .. tostring(b))
-  local ev
-  for _, line in ipairs(vim.fn.readfile(logfile)) do
-    local e = vim.json.decode(line)
-    if e.ev == "compact" then ev = e end
-  end
-  assert(ev, "no compact event from auto_compact_tokens")
-  assert(type(ev.est_tokens) == "number" and ev.est_tokens > 1000,
-    "compact event missing/low est_tokens: " .. tostring(ev and ev.est_tokens))
-end)
-
-it("growth guard: compaction fires once, not every turn, near the limit", function()
-  -- Big baseline + tiny per-turn growth: without the guard this compacts on
-  -- every turn (each a cache-blowing rewrite); the guard requires ~20% growth
-  -- since the last compaction, so it fires exactly once across the run.
-  define("fn.provider", "fn", "test: tiny growth, 5 turns", [==[
-return function(req, ctx)
-  _G.gg_calls = (_G.gg_calls or 0) + 1
-  local n = _G.gg_calls
-  ctx.await(function(resolve) vim.defer_fn(resolve, 2) end)
-  return {
-    stop_reason = n < 5 and "tool_use" or "end_turn",
-    content = { { type = "tool_use", id = "g" .. n, name = "tiny", input = { n = n } } },
-  }
+for _, setting in ipairs({ "auto_compact_bytes", "auto_compact_tokens" }) do
+  it("ignores retired threshold " .. setting .. " during a live run", function()
+    straps.config[setting] = 1
+    local ok, b = pcall(run_fat_session)
+    straps.config[setting] = nil
+    assert(ok, tostring(b))
+    assert.equals(5, _G.compact_test_calls)
+    assert.truthy(buf_text(b):find("FAT-RESULT-1 " .. FAT, 1, true))
+  end)
 end
-]==])
-  _G.gg_calls = 0
-  local logfile = vim.fn.tempname()
-  straps.config.auto_compact_bytes = 10000
-  straps.config.log_file = logfile
-  local b = state.new_session()
-  state.append(b, "user", nil, "BIG " .. string.rep("y", 20000))
-  state.append(b, "user", nil, "go")
-  loop.start(b)
-  assert(vim.wait(10000, function() return not loop.running(b) end, 10), "run hung")
-  straps.config.auto_compact_bytes = nil
-  straps.config.log_file = nil
-
-  local compacts = 0
-  for _, line in ipairs(vim.fn.readfile(logfile)) do
-    if vim.json.decode(line).ev == "compact" then compacts = compacts + 1 end
-  end
-  assert(_G.gg_calls == 5, "provider should have run 5 turns, ran " .. tostring(_G.gg_calls))
-  assert(compacts == 1, "growth guard should compact exactly once, got " .. compacts)
-end)
 
 it("state.list_blocks is cached on changedtick and invalidated by any edit", function()
   local b = state.new_session()

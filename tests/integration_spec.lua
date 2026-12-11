@@ -999,9 +999,7 @@ it("submits the composer and starts a run with <CR>", function()
   vim.api.nvim_buf_set_lines(session, -2, -1, false, { "line one of the ask", "line two of the ask" })
   press_enter(session)
 
-  local t = table.concat(vim.api.nvim_buf_get_lines(session, 0, -1, false), "\n")
-  assert(t:find("%%[straps:user]%%\nline one of the ask\nline two of the ask", 1, true),
-    "typed text not present as a user block")
+  assert.are.equal("line one of the ask\nline two of the ask", require("straps.provenance").get(session).original)
 
   assert(vim.wait(10000, function() return not loop.running(session) end, 10),
     "run did not finish")
@@ -1056,9 +1054,6 @@ end
   assert(_G.__steer.calls == 2,
     "provider called " .. _G.__steer.calls .. " times, want 2 (steer at end_turn continues)")
   local t = table.concat(vim.api.nvim_buf_get_lines(session, 0, -1, false), "\n")
-  local first = t:find("%%[straps:user]%%\nfirst message", 1, true)
-  local second = t:find("%%[straps:user]%%\nsecond message", 1, true)
-  assert(first, "first message missing as a user block")
-  assert(second and second > first, "steered message missing as a user block after the first")
+  assert.are.same({ original = "first message", latest = "second message", distinct = true }, require("straps.provenance").get(session))
   assert(t:find("steered second reply", 1, true), "turn-2 output missing")
 end)

@@ -76,6 +76,13 @@ local function snapshot(side, record)
   return {tools = validate(data.tools), revision = revision, trusted = read(record) == revision}
 end
 
+function M.rollover_record(path)
+  local parent = assert(uv.fs_realpath(vim.fs.dirname(path)))
+  local dir = vim.fn.stdpath("state") .. "/straps/session-tools"
+  vim.fn.mkdir(dir, "p", 448)
+  return dir .. "/" .. vim.fn.sha256(parent .. "/" .. vim.fs.basename(path))
+end
+
 function M.read(path)
   return snapshot(files(path))
 end

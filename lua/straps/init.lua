@@ -136,8 +136,6 @@ M.config = {
   -- absolute path to relocate saved sessions. A literal nil stores nothing,
   -- so state.session_dir() falls back to the default — this line documents it.
   session_dir = nil,
-  auto_compact_tokens = nil,
-  auto_compact_bytes = nil,
   context_management = { enabled = false },
 
   -- Transcript rendering (fn.render): a display-only layer over the raw

@@ -24,7 +24,7 @@ local function submit(bufnr, human, text, active)
     if loop.running(bufnr) then
       if not active or not loop.steer(bufnr, text) then return end
     else
-      state.add_to_trailing_user(bufnr, text)
+      require("straps.provenance").append(bufnr, text)
     end
     if state.draft_text(bufnr) == text then state.clear_draft(bufnr) end
     if not active then loop.start(bufnr) end
@@ -44,7 +44,7 @@ function M.send(bufnr, human, now)
   if not text or not text:find("%S") then
     if active then return end
     if human then return human.send(bufnr) end
-    return loop.start(bufnr)
+    return require("straps.provenance").start(bufnr)
   end
   if not active or not now then return submit(bufnr, human, text, active) end
 

@@ -51,6 +51,58 @@ it("a running tool shows no liveness segment (local, no stream)", function()
   ui.progress(buf, { type = "done" })
 end)
 
+it("inline decides at each draw whether the transcript shows the text, and progress_info reports it either way", function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "line" })
+  local inline = true
+  local opts = { inline = function() return inline end }
+  ui.progress(buf, { type = "thinking", turn = 2, max = 64 }, opts)
+  assert(indicator_text(buf), "inline = true must draw")
+  inline = false
+  assert(vim.wait(2000, function() return indicator_text(buf) == nil end, 20), "the timer must remove the text")
+  local info = ui.progress_info(buf)
+  assert.are.same({ "thinking", 2, 64, 0 }, { info.phase, info.turn, info.max, info.silent })
+  ui.progress(buf, { type = "tool", name = "bash" }, opts)
+  info = ui.progress_info(buf)
+  assert.are.equal("bash", info.phase)
+  assert.is_nil(info.turn)
+  assert.is_nil(info.silent)
+  assert.is_nil(indicator_text(buf))
+  ui.progress(buf, { type = "tool_done", name = "bash" })
+  assert(indicator_text(buf), "a call without inline must draw")
+  ui.progress(buf, { type = "done" })
+  assert.is_nil(ui.progress_info(buf))
+end)
+
+it("the text stays on screen while inline decides", function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "line" })
+  local seen
+  local opts = { inline = function()
+    seen = indicator_text(buf)
+    return true
+  end }
+  ui.progress(buf, { type = "thinking", turn = 1, max = 8 }, opts)
+  ui.progress(buf, { type = "thinking", turn = 1, max = 8 }, opts)
+  assert(seen, "the text was gone while inline ran")
+  ui.progress(buf, { type = "done" })
+end)
+
+it("text on a header line starts after the header and other text at the end of the line", function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "%%[straps:assistant]%%" })
+  ui.progress(buf, { type = "thinking", turn = 1, max = 8 })
+  local function details()
+    return vim.api.nvim_buf_get_extmarks(buf, progress_ns, 0, -1, { details = true })[1][4]
+  end
+  assert.are.equal(53, details().virt_text_win_col)
+  vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "reply" })
+  ui.progress(buf, { type = "thinking", turn = 1, max = 8 })
+  assert.are.equal("eol", details().virt_text_pos)
+  assert.is_nil(details().virt_text_win_col)
+  ui.progress(buf, { type = "done" })
+end)
+
 it("note_activity flips a stale 'silent' back to 'receiving'", function()
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "line" })

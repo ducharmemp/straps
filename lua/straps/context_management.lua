@@ -44,6 +44,9 @@ local function held(bufnr)
   return (retrievals[bufnr] or 0) > 0 or M.has_pending(bufnr)
 end
 
+function M.rollover_protected(bufnr)
+  return pins[bufnr] ~= nil or held(bufnr)
+end
 function M.protect(bufnr)
   retrievals[bufnr] = (retrievals[bufnr] or 0) + 1
 end

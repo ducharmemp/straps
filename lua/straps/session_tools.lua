@@ -30,6 +30,20 @@ function M.update(buf, specs)
   s.skipped = vim.tbl_filter(function(spec) return not included[spec.name] end, s.skipped or {})
 end
 
+function M.rollover(buf, path, revision)
+  local s = sessions[buf]
+  assert(not s or (s.path == path and not s.pending and not s.blocked), "session tools are not ready")
+  assert((s and s.revision or nil) == revision, "session tool snapshot changed")
+  if revision then
+    assert(not registry.scope_parent(buf) and not registry.granted(buf)["spawn:gated"], "child session tool manifest")
+    local snap = store.read(path)
+    assert(snap.revision == revision and snap.trusted, "session tool snapshot changed or untrusted")
+  end
+  return function(next_path)
+    if s then s.path = next_path end
+  end
+end
+
 local function warn(message)
   vim.notify("straps: session tools: " .. tostring(message), vim.log.levels.WARN)
 end

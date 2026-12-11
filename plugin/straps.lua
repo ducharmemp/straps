@@ -264,8 +264,8 @@ command("StrapsContinue", function(opts)
     return
   end
   if human then return human.continue(bufnr, opts.args) end
-  require("straps.state").append(bufnr, "user", nil,
-    opts.args ~= "" and opts.args or "[straps] Continue where you left off.")
+  if opts.args ~= "" then require("straps.provenance").append(bufnr, opts.args)
+  else require("straps.state").append(bufnr, "user", nil, "[straps] Continue where you left off.") end
   loop.start(bufnr)
 end, { nargs = "?", desc = "straps: continue a stopped/interrupted run (optional instruction)" })
 

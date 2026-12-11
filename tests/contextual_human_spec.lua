@@ -303,7 +303,7 @@ it("stdin-only adoption displays and captures exact boundary bytes in the core e
   vim.g.straps_stdin_buf = stdin
   vim.cmd("Straps")
   local buf = last("create")[2]
-  assert.are.equal(" piped data ", state.last_user_text(buf))
+  assert.are.equal(raw, state.last_user_text(buf))
   vim.cmd("StrapsAdopt")
   local display = vim.api.nvim_get_current_buf()
   assert.are.equal(raw, table.concat(vim.api.nvim_buf_get_lines(display, 2, -1, false), "\n"))

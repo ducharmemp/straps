@@ -86,6 +86,31 @@ local function private_ids(body)
   return ids
 end
 
+it('counts encrypted replay for pressure and refuses a completed mixed-text refusal handoff', function()
+  local path = vim.api.nvim_buf_get_name(buf)
+  local models = straps.config.openai_models
+  straps.config.openai_models = { { id = 'test', input_limit = 200000 } }
+  output = function(n)
+    local answer = items(n)
+    if n == 1 then answer[1].encrypted_content = 'private-pressure/' .. ('x'):rep(500000); return answer end
+    answer[2].content[2] = { type = 'refusal', refusal = 'refused handoff' }
+    return { answer[2] }
+  end
+  local ok, err = pcall(function()
+    for _, text in ipairs({ 'first submission', 'second submission' }) do
+      require('straps.provenance').append(buf, text)
+      loop.start(buf)
+      assert(vim.wait(3000, function() return not loop.running(buf) end))
+    end
+    assert.equals(2, #bodies)
+    assert.is_truthy(bodies[2].instructions:find('Write a historical handoff', 1, true))
+    assert.is_nil(vim.json.encode(bodies[2]):find('private-pressure/', 1, true))
+    assert.matches('rollover: incomplete summary', table.concat(state.transcript_lines(buf), '\n'), 1, true)
+    assert.equals(path, vim.api.nvim_buf_get_name(buf))
+  end)
+  straps.config.openai_models = models
+  assert(ok, err)
+end)
 for _, route in ipairs({ 'env', 'codex' }) do
   it('replays the complete opaque output once after a new user message on ' .. route, function()
     key('key', route, 'account')

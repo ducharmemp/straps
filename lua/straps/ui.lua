@@ -161,7 +161,7 @@ local ROLE = {
 -- that tells an agent message from a harness notice.
 local function role_for(bufnr, blk)
   local base = ROLE[blk.kind]
-  if blk.kind ~= "user" then
+  if blk.kind ~= "user" or (blk.attrs and blk.attrs.submitted_human) then
     return base
   end
   local mline = vim.api.nvim_buf_get_lines(bufnr, blk.marker_lnum - 1, blk.marker_lnum, false)[1] or ""
@@ -214,7 +214,7 @@ local TURN_KIND = { user = true, assistant = true }
 local function block_headline(bufnr, blk, max)
   max = max or 60
   local mline = vim.api.nvim_buf_get_lines(bufnr, blk.marker_lnum - 1, blk.marker_lnum, false)[1] or ""
-  local text = vim.trim(mline:match("^%%%%%[straps:[a-z_]+%]%%%% ?(.*)$") or "")
+  local text = blk.attrs and blk.attrs.submitted_human and "" or vim.trim(mline:match("^%%%%%[straps:[a-z_]+%]%%%% ?(.*)$") or "")
   if text == "" and blk.first_lnum <= blk.last_lnum then
     for _, l in ipairs(vim.api.nvim_buf_get_lines(bufnr, blk.first_lnum - 1, blk.last_lnum, false)) do
       local t = vim.trim(l)
@@ -443,8 +443,8 @@ function M.foldtext()
 end
 
 -- Conceal the leading marker token on a marker line (display-only).
-local function conceal_marker(bufnr, row, line)
-  local mlen = marker_len(line)
+local function conceal_marker(bufnr, row, line, whole)
+  local mlen = whole and #line or marker_len(line)
   if mlen then
     vim.api.nvim_buf_set_extmark(bufnr, render_ns, row, 0, {
       end_col = mlen,
@@ -524,7 +524,7 @@ local function render_block(bufnr, blocks, idx, key_counts)
   end
   local role = role_for(bufnr, blk)
   if role then
-    conceal_marker(bufnr, row, line)
+    conceal_marker(bufnr, row, line, blk.attrs and blk.attrs.submitted_human)
     vim.api.nvim_buf_set_extmark(bufnr, render_ns, row, 0, {
       virt_text = role_chunks(role, blk.kind == "assistant" and turn_stats_suffix(bufnr, blocks, idx, key_counts) or nil),
       virt_text_pos = blk.kind == "assistant" and "overlay" or "inline",
@@ -1039,7 +1039,7 @@ function M.open_session(split_cmd, opts, captured)
     registry.grant(bufnr, "cap:" .. c)
   end
   if seed ~= "" then
-    state.seed_user(bufnr, seed)
+    state.seed_user(bufnr, seed, data ~= "" and (opts.instruction or "") or nil)
   end
   if captured == human and human then human.draft(bufnr, opts.instruction, data, state.last_user_text(bufnr)) end
 
@@ -1060,7 +1060,11 @@ function M.open_session(split_cmd, opts, captured)
 
   if opts.send then
     if (state.last_user_text(bufnr) or "") ~= "" then
-      if captured == human and human then human.send(bufnr) else require("straps.loop").start(bufnr) end
+      if captured == human and human then
+        human.send(bufnr)
+      else
+        require("straps.provenance").start(bufnr, opts.instruction)
+      end
     else
       vim.notify("straps: nothing to send — give :Straps! an instruction after `--` or pipe stdin",
         vim.log.levels.WARN)
@@ -1806,6 +1810,17 @@ function M.note_activity(bufnr)
   end
 end
 
+function M.progress_info(bufnr)
+  local st = progress_runs[bufnr]
+  if not st then return end
+  local now = vim.uv.hrtime()
+  return {
+    phase = st.phase, turn = st.turn, max = st.max,
+    seconds = math.floor((now - st.start) / 1e9),
+    silent = st.streaming and math.floor((now - (st.last_activity or st.start)) / 1e9) or nil,
+  }
+end
+
 local function progress_draw(bufnr)
   local st = progress_runs[bufnr]
   if not st then
@@ -1818,17 +1833,22 @@ local function progress_draw(bufnr)
   local secs = math.floor((now - st.start) / 1e9)
   local live = liveness_segment(st.streaming, (now - (st.last_activity or st.start)) / 1e6)
   local text = ("%s · %ds%s · <CR> steer · :StrapsStop stop"):format(st.label, secs, live)
+  local visible = not st.inline or st.inline()
+  if not vim.api.nvim_buf_is_valid(bufnr) or progress_runs[bufnr] ~= st then return end
   vim.api.nvim_buf_clear_namespace(bufnr, progress_ns, 0, -1)
+  if not visible then return end
   local tail = require("straps.state").transcript_end(bufnr)
   if tail == 0 then return end
+  local on_header = marker_len(vim.api.nvim_buf_get_lines(bufnr, tail - 1, tail, false)[1]) ~= nil
   vim.api.nvim_buf_set_extmark(bufnr, progress_ns, tail - 1, 0, {
     virt_text = { { text, "StrapsProgress" } },
-    virt_text_pos = "eol",
+    virt_text_pos = not on_header and "eol" or nil,
+    virt_text_win_col = on_header and RULE_WIDTH + 1 or nil,
   })
 end
 
 --- Default progress display for hook.on_progress events.
-function M.progress(bufnr, ev)
+function M.progress(bufnr, ev, opts)
   if type(ev) ~= "table" or not bufnr then
     return
   end
@@ -1840,7 +1860,7 @@ function M.progress(bufnr, ev)
   end
   local st = progress_runs[bufnr]
   if not st then
-    st = { start = vim.uv.hrtime(), label = "⏳ thinking", timer = vim.uv.new_timer() }
+    st = { start = vim.uv.hrtime(), label = "⏳ thinking", phase = "thinking", timer = vim.uv.new_timer() }
     progress_runs[bufnr] = st
     st.timer:start(500, 500, vim.schedule_wrap(function()
       if progress_runs[bufnr] == st then
@@ -1848,11 +1868,14 @@ function M.progress(bufnr, ev)
       end
     end))
   end
+  st.inline = opts and opts.inline or nil
   if ev.type == "tool" or ev.type == "gate" then
+    st.phase, st.turn, st.max = tostring(ev.name), nil, nil
     st.label = "⚙ " .. tostring(ev.name)
     st.streaming = false -- a local tool produces no stream bytes
   elseif ev.type == "thinking" then
     -- turn N/M makes turn burn visible during long runs (M = config.max_turns)
+    st.phase, st.turn, st.max = "thinking", ev.turn, ev.max
     if ev.turn and ev.max then
       st.label = ("⏳ thinking · turn %d/%d"):format(ev.turn, ev.max)
     else
@@ -1863,6 +1886,7 @@ function M.progress(bufnr, ev)
     st.streaming = true
     st.last_activity = vim.uv.hrtime()
   elseif ev.type == "tool_done" then
+    st.phase = "thinking"
     st.label = "⏳ thinking"
     st.streaming = false -- the next turn's "thinking" event re-arms it
   end -- start keeps the initial label; steer_queued keeps the current one

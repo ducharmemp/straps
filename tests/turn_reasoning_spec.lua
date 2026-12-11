@@ -33,6 +33,15 @@ describe('turn reasoning', function()
 
   after_each(function() vim.api.nvim_buf_delete(ctx.bufnr, { force = true }) end)
 
+  it('measures retained native replacements without binding a prepared request', function()
+    reasoning.release(req)
+    local prepared = { replay_route = route, body = req }
+    local delta = #vim.json.encode(expected[2]) - #vim.json.encode(req.messages[2].content)
+    assert.equals(delta, reasoning.replay_bytes(ctx.bufnr, run.reasoning, prepared, req.messages))
+    assert.equals(0, reasoning.replay_bytes(ctx.bufnr, run.reasoning, { replay_route = { model = 'other' } }, req.messages))
+    assert.same({}, reasoning.lookup(ctx, req, route))
+  end)
+
   it('replays snapshots at their assistant message indices across tool rounds', function()
     local replay = reasoning.lookup(ctx, req, copy(route))
     assert.same(expected, replay)

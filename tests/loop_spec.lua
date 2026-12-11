@@ -709,8 +709,8 @@ end
 
   -- transcript: a user block with the steering text, then turn 2's output
   local text = buf_text(bufnr)
-  local upos = text:find("%%[straps:user]%%\nalso do X", 1, true)
-  assert(upos, "transcript missing the steering user block")
+  local upos = text:find("\nalso do X", 1, true)
+  assert(upos and require("straps.provenance").get(bufnr).latest == "also do X", "transcript missing the submitted steering user block")
   local spos = text:find("second answer", 1, true)
   assert(spos and spos > upos, "turn-2 assistant output not after the steering block")
 

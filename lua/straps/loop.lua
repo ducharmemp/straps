@@ -127,12 +127,6 @@ local function get_config()
     -- first blank turn). max_tokens with no text always ends loudly, no nudge.
     blank_nudge_limit = cfg.blank_nudge_limit or 1,
     max_tool_result_bytes = cfg.max_tool_result_bytes or 100000,
-    -- Auto-compaction thresholds (both nil = off). Prefer auto_compact_tokens:
-    -- with prompt caching on, a stable transcript is already cheap (cache
-    -- reads), so compaction is a context-WINDOW tool, not a cost tool — set it
-    -- near the model's limit. auto_compact_bytes stays for back-compat.
-    auto_compact_tokens = cfg.auto_compact_tokens,
-    auto_compact_bytes = cfg.auto_compact_bytes,
   }
 end
 
@@ -889,8 +883,12 @@ local function drain_steering(bufnr)
   for _, entry in ipairs(queue) do
     local text, source = M.steering_entry(entry)
     if text then
-      state.append(bufnr, "user", nil, text)
-      if source == "user" then M.note_user_activity(bufnr) end
+      if source == "user" then
+        require("straps.provenance").append(bufnr, text)
+        M.note_user_activity(bufnr)
+      else
+        state.append(bufnr, "user", nil, text)
+      end
     end
   end
   vim.b[bufnr].straps_steering = nil
@@ -939,6 +937,7 @@ local function run_turns(bufnr, ctx, run)
       require("straps.buffer_reasoning").clear(bufnr)
       run.reasoning = nil
     end
+    if ctx.rollover_guard then ctx.rollover_guard() end
     local ok, result = pcall(registry.call, "fn.provider", request, ctx)
     reasoning.release(request)
     return ok, result
@@ -989,37 +988,6 @@ local function run_turns(bufnr, ctx, run)
     -- re-announces a mid-run switch (the pickers write vim.b between turns).
     registry.call_hooks("hook.on_turn_start", ctx, turn)
     if continuation and drain_steering(bufnr) then continuation = nil end
-    -- Auto-compaction (off unless a threshold is set): the loop is about to
-    -- read the whole buffer anyway, so the size check is cheap. Every compaction
-    -- rewrites old message blocks, which invalidates the messages cache tier
-    -- from the first edit onward (tools+system survive) — so it must be COARSE:
-    -- a growth guard stops it re-firing every turn (which would blow the cache
-    -- every turn) when keep_turns content alone already sits above the limit.
-    if not run.image and not require("straps.context_management").enabled(bufnr)
-      and not require("straps.context_management").has_pending(bufnr)
-      and (type(cfg.auto_compact_tokens) == "number" or type(cfg.auto_compact_bytes) == "number") then
-      local bytes = vim.api.nvim_buf_get_offset(bufnr, vim.api.nvim_buf_line_count(bufnr))
-      -- Prefer the REAL context fill the API reported last turn (input_tokens
-      -- is the whole replayed prompt the model just saw) over a byte guess.
-      -- Only fall back to bytes/3.5 before the first response, when there is
-      -- no usage yet. Users tune the threshold, so the divisor need only be in
-      -- the ballpark.
-      local real = run.usage and tonumber(run.usage.input_billed)
-      local est_tokens = real or math.floor(bytes / 3.5)
-      local over = (type(cfg.auto_compact_tokens) == "number" and est_tokens > cfg.auto_compact_tokens)
-        or (type(cfg.auto_compact_bytes) == "number" and bytes > cfg.auto_compact_bytes)
-      -- Coarseness guard: after a compaction, require ~20% growth before the
-      -- next one, so a session that stays near the limit doesn't thrash the
-      -- cache. (Post-compaction size is smaller, so this naturally spaces them.)
-      local grown = (not run.last_compact_bytes) or (bytes > run.last_compact_bytes * 1.2)
-      if over and grown then
-        local ok_c, summary = pcall(registry.try_call, "fn.compact", bufnr)
-        run.last_compact_bytes =
-          vim.api.nvim_buf_get_offset(bufnr, vim.api.nvim_buf_line_count(bufnr))
-        log(bufnr, { ev = "compact", est_tokens = est_tokens,
-          summary = (ok_c and type(summary) == "string") and summary or nil })
-      end
-    end
     local parsed_tick = vim.api.nvim_buf_get_changedtick(bufnr)
     local parsed = state.parse(bufnr)
     -- Newer models (including the default) reject a request that ends on an
@@ -1070,18 +1038,33 @@ local function run_turns(bufnr, ctx, run)
     -- Empty assistant marker first: the provider streams text_delta events
     -- into it via ctx.emit/state.append_text. Empty text is dropped by parse.
     local request = { system = system, messages = parsed.messages, tools = tools }
-    local allowance = {}
+    local final_guard
     if continuation and not can_continue() then return run.cancelled and cancelled_note() or "ok" end
     if run.image then
       assert(not require("straps.context_management").has_pending(bufnr), "PNG submission cannot use pending retrieval")
       run.image.check(request)
-    elseif require("straps.context_management").enabled(bufnr) then
-      local manager = require("straps.context_management")
-      local ok_boundary, result = pcall(manager.boundary, bufnr, ctx, run, tools, note, allowance)
-      local terminal = manager.transaction_status(bufnr)
-      if terminal then transaction_fault(bufnr, run, terminal) end
-      if not ok_boundary then error(result, 0) end
-      request = result
+    elseif not management.rollover_protected(bufnr) then
+      local function validate()
+        assert(not run.cancelled and runs[bufnr] == run and not vim.b[bufnr].straps_steering,
+          "rollover: run cancelled or steering pending")
+        assert(not management.rollover_protected(bufnr), "rollover: transcript protection changed")
+        assert(vim.api.nvim_buf_get_changedtick(bufnr) == parsed_tick, "rollover: transcript changed")
+        assert(not continuation or can_continue(), "rollover: continuation changed")
+        return true
+      end
+      local rolled
+      local function replay_bytes(prepared)
+        return require("straps.turn_reasoning").replay_bytes(bufnr, run.reasoning, prepared, parsed.messages, parsed.system, continuation and can_continue)
+      end
+      rolled, final_guard = require("straps.rollover").prepare(bufnr, ctx, request, validate, replay_bytes)
+      if rolled then
+        continuation = nil
+        require("straps.buffer_reasoning").clear(bufnr)
+        run.reasoning = nil
+        parsed = state.parse(bufnr)
+        parsed_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+        request = { system = system, messages = parsed.messages, tools = tools }
+      end
     end
     local captured_ok, capture, capture_status = true, nil, nil
     if management.has_pending(bufnr) then
@@ -1108,10 +1091,6 @@ local function run_turns(bufnr, ctx, run)
     capture_evidence()
     if continuation then continuation.tick = run.evidence_stream.tick end
     if run.image then run.image.marked() end
-    local recovery
-    if not run.image and management.enabled(bufnr) then
-      recovery = management.capture_recovery(bufnr, ctx, tools, note, allowance)
-    end
     progress(bufnr, ctx, { type = "thinking", turn = turn, max = max_turns }, "thinking")
     local turn_started, turn_waited = vim.uv.hrtime(), require("straps.attention").wait_ms(bufnr)
     local image_request = run.image ~= nil
@@ -1127,30 +1106,16 @@ local function run_turns(bufnr, ctx, run)
       image.revoke()
       run.image = nil
     else
-      dispatched, resp = dispatch(request, parsed.system, original_history and render_start)
-    end
-    if not dispatched and recovery and not run.cancelled and not run.provider_emitted
-      and type(resp) == "table" and rawget(resp, "kind") == "context_overflow"
-      and rawget(resp, "rejected") == true and rawget(resp, "response_started") == false
-      and type(rawget(resp, "provider")) == "string" and type(rawget(resp, "route")) == "string"
-      and rawget(resp, "status") == 400 and type(rawget(resp, "code")) == "string"
-      and type(rawget(resp, "message")) == "string" then
-      local recovered, result, validate_retry = pcall(management.recover, recovery, ctx)
-      local terminal = management.transaction_status(bufnr)
-      if terminal then transaction_fault(bufnr, run, terminal) end
-      if not recovered then error(result, 0) end
-      request = result
-      capture, capture_status = management.snapshot_pending(bufnr)
-      if capture_status then
-        if capture_status.terminal then transaction_fault(bufnr, run, capture_status) end
-        error(capture_status.error or "could not recapture pending retrieval", 0)
+      if final_guard then
+        ctx.rollover_guard = function(prepared)
+          assert(not run.cancelled and runs[bufnr] == run and not vim.b[bufnr].straps_steering
+            and vim.api.nvim_buf_get_changedtick(bufnr) == run.evidence_stream.tick, "rollover: successor changed before dispatch")
+          if not vim.deep_equal(registry.call("fn.build_tools"), tools) then error("rollover: tools changed before dispatch") end
+          final_guard(prepared)
+        end
       end
-      validate_retry()
-      if run.provider_emitted then error("context management: output appeared during overflow recovery", 0) end
-      capture_evidence()
-      render_start = run.evidence_stream.marker - 1
-      original_history = false
-      dispatched, resp = dispatch(request, parsed.system)
+      dispatched, resp = dispatch(request, parsed.system, original_history and render_start)
+      ctx.rollover_guard = nil
     end
     ctx.phase_guard = nil
     continuation = nil

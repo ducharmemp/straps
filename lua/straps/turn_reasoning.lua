@@ -43,6 +43,23 @@ local function continues(prefix, messages, commentary, guard)
   return true
 end
 
+function M.replay_bytes(buf, s, prepared, messages, system, commentary)
+  local route = prepared.replay_route
+  local replacements = {}
+  if s and s.prefix and s.system == system and vim.deep_equal(s.route, route)
+    and (not s.memory or s.memory.version == s.version) and continues(s.prefix, messages, s.commentary, commentary) then
+    replacements = s.native
+  end
+  local bytes = memory.replay_bytes(buf, route, replacements)
+  for i, native in pairs(replacements) do
+    local starts = prepared.input_starts
+    local ordinary = starts and vim.list_slice(prepared.body.input, starts[i], (starts[i + 1] or (#prepared.body.input + 1)) - 1)
+      or prepared.body.messages[i].content
+    bytes = bytes + #vim.json.encode(native) - #vim.json.encode(ordinary)
+  end
+  return bytes
+end
+
 function M.retained(ctx, req, route)
   local b = binding(ctx, req)
   if not b or not b.rows then return {} end

@@ -144,6 +144,7 @@ function Stream:visible()
       replay = replay and s.snapshot.role == 'assistant' and s.snapshot.phase == s.phase and type(s.snapshot.content) == 'table'
       for _, j in ipairs(ordered(s.parts)) do
         local p = s.parts[j]
+        if p.type == 'refusal' then self.refused = true end
         if p.type ~= 'output_text' then safe = false end
         if (p.type == 'output_text' or p.type == 'refusal') and type(p.value) == 'string' then
           texts[#texts + 1] = p.value
@@ -183,7 +184,7 @@ function Stream:finish(reason, complete, output, private_request)
       else before = before + 1 end
     end
   end
-  return { ok = true, content = blocks, stop_reason = tools > 0 and 'tool_use' or reason, complete = complete, insertions = insertions,
+  return { ok = true, content = blocks, stop_reason = tools > 0 and 'tool_use' or reason, complete = complete, refused = self.refused, insertions = insertions,
     commentary_only = complete and safe or nil, native = complete and (tools > 0 or safe) and (encrypted or private_request) and snapshots or nil }
 end
 

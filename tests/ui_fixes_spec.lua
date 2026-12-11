@@ -534,8 +534,7 @@ it("24: documented config knobs exist in M.config with their consumers' defaults
     assert.is_nil(cfg[k], k)
   end
   local src = table.concat(vim.fn.readfile(root .. "/lua/straps/init.lua"), "\n")
-  for _, k in ipairs({ "blank_nudge_limit", "cache_ttl", "request_timeout_ms", "log_file", "auto_compact_tokens",
-    "auto_compact_bytes" }) do
+  for _, k in ipairs({ "blank_nudge_limit", "cache_ttl", "request_timeout_ms", "log_file" }) do
     assert(src:find("\n  " .. k .. " = ", 1, true), k .. " missing from M.config")
   end
 end)

@@ -46,7 +46,7 @@ syn region strapsToolResultBody
 " Marker lines: matched last (whole line) so they win over the prose/body
 " regions above wherever they overlap.
 syn match strapsSystemMarker    "^%%\[straps:system\]%%.*$"
-syn match strapsUserMarker      "^%%\[straps:user\]%%.*$"
+syn match strapsUserMarker      "^%%\[straps:user\%(_original\|_submitted\)\?\]%%.*$"
 syn match strapsAssistantMarker "^%%\[straps:assistant\%(_message\|_commentary\|_final_answer\|_null\)\?\]%%.*$"
 syn match strapsToolUseMarker    "^%%\[straps:tool_use\]%%.*$"     nextgroup=strapsToolUseBody skipnl
 syn match strapsToolResultMarker "^%%\[straps:tool_result\]%%.*$" nextgroup=strapsToolResultBody skipnl

@@ -9,13 +9,13 @@ for _, name in ipairs({ "anthropic", "openai", "llamacpp" }) do
   registry.define({ name = "fn." .. name .. "_api_key", kind = "fn", source = [[return function() return "test-key", "env" end]] })
 end
 
-local function invoke(backend, events, cancel, exit_code)
+local function invoke(backend, events, cancel, exit_code, setup)
   local original = vim.system
   local cancelled = false
-  local calls = 0
+  local calls, wire = 0, nil
   vim.system = function(argv, opts, done)
     assert.equals("curl", argv[1])
-    calls = calls + 1
+    calls, wire = calls + 1, opts.stdin
     vim.schedule(function()
       for _, event in ipairs(events) do
         opts.stdout(nil, "data: " .. vim.json.encode(event) .. "\n\n")
@@ -35,10 +35,14 @@ local function invoke(backend, events, cancel, exit_code)
       return result
     end,
   }
-  local ok, result = pcall(registry.call, backend, { messages = { { role = "user", content = "hi" } } }, ctx)
+  local req = { messages = { { role = "user", content = "hi" } } }
+  local ok, result = pcall(function()
+    if setup then setup(req, ctx) end
+    return registry.call(backend, req, ctx)
+  end)
   vim.system = original
   assert.equals(1, calls)
-  return ok, result
+  return ok, result, wire
 end
 
 local function anthropic(reason, open)
@@ -51,6 +55,38 @@ local function anthropic(reason, open)
   return events
 end
 
+for _, provider in ipairs({ 'anthropic', 'openai' }) do
+  it('measures the dispatched ' .. provider .. ' tool continuation with native reasoning', function()
+    local backend = 'fn.provider_' .. provider
+    local reasoning = require('straps.turn_reasoning')
+    local buf = vim.api.nvim_create_buf(false, true)
+    local estimate
+    local events = provider == 'anthropic' and anthropic('end_turn') or {
+      { type = 'response.completed', response = { status = 'completed', output = {} } },
+    }
+    local ok, result, wire = invoke(backend, events, nil, nil, function(req, ctx)
+      ctx.bufnr = buf
+      local dry = vim.tbl_extend('force', ctx, { context_isolated = true, context_prepare = true })
+      local run, initial = {}, vim.deepcopy(req)
+      local tool = { type = 'tool_use', name = 'probe', id = 'call_1', input = { data = ('a"b'):rep(16000) } }
+      req.messages[2] = { role = 'assistant', content = { tool } }
+      req.messages[3] = { role = 'user', content = { { type = 'tool_result', tool_use_id = tool.id, content = 'ok' } } }
+      local prepared = registry.call(backend, vim.deepcopy(req), dry)
+      local native = provider == 'anthropic' and { { type = 'redacted_thinking', data = 'opaque' }, tool } or {
+        { type = 'reasoning', encrypted_content = 'opaque' },
+        { type = 'function_call', call_id = tool.id, name = tool.name, arguments = vim.json.encode(tool.input) },
+      }
+      reasoning.bind(run, ctx, initial)
+      reasoning.save(ctx, initial, prepared.replay_route, { tool }, native)
+      reasoning.bind(run, ctx, req)
+      estimate = #vim.json.encode(prepared.body) + reasoning.replay_bytes(buf, run.reasoning, prepared, req.messages)
+    end)
+    vim.api.nvim_buf_delete(buf, { force = true })
+    assert.is_true(ok, tostring(result))
+    assert.matches('opaque', wire)
+    assert.equals(#wire, estimate)
+  end)
+end
 for _, backend in ipairs({ "fn.provider_anthropic", "fn.provider_llamacpp" }) do
   describe(backend .. " completion", function()
     for _, reason in ipairs({ "end_turn", "tool_use", "stop_sequence", "refusal", "max_tokens", "pause_turn", "unknown" }) do

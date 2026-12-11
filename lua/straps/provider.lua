@@ -945,6 +945,8 @@ return function(req, ctx, opts, image)
   local reasoning = not image and require("straps.turn_reasoning") or nil
   local route = { provider = opts.label or effort_provider, model = model_id, endpoint = vim.fn.sha256(base_url .. "/v1/messages"),
     account = vim.fn.sha256(vim.json.encode(auth_headers)) }
+  prepared.route_identity = route.endpoint .. route.account
+  if ctx and ctx.context_prepare then prepared.replay_route = route end
   local ordinary = body.messages
   local function apply_reasoning()
     body.messages = ordinary
@@ -1270,7 +1272,7 @@ return function(req, ctx, opts, image)
   local plain_payload, plain_wire, plain_headers = payload, wire, wire_headers
   for attempt = 1, 3 do
     local replaying = apply_reasoning()
-    if not image then require("straps.context_management").check(prepared, ctx) end
+    if not image and not ctx.rollover_guard then require("straps.context_management").check(prepared, ctx) end
     if replaying then
       payload = require("straps.state").utf8_scrub(vim.json.encode(body))
       wire, wire_headers = payload, {}
@@ -1284,6 +1286,7 @@ return function(req, ctx, opts, image)
     local sent = not replaying and calibration and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
+    if ctx.rollover_guard then ctx.rollover_guard(prepared) end
     local res = ctx.await(start_request)
     if image and not (res and (res.ok or res.cancelled)) then error("PNG request failed", 0) end
     local u = type(res.usage) == "table" and res.usage or {}
@@ -1349,7 +1352,7 @@ return function(req, ctx, opts, image)
       or etype == "rate_limit_error" or etype == "overloaded_error"
       or curl_failure)
 
-    if retryable and attempt < 3 then
+    if retryable and attempt < 3 and not ctx.context_summary then
       -- Backoff without blocking: deferred resolve, cut short on cancel.
       local delay_ms = 1000 * attempt * attempt
       ctx.await(function(resolve)
@@ -1563,15 +1566,22 @@ return function(req, ctx, image)
     return calibration and calibration.identity(prepared, request_url, account_id or api_key)
   end
   prepared.calibration_identity = calibration_identity()
-  if ctx and ctx.context_prepare then return prepared end
+  prepared.route_identity = vim.fn.sha256(vim.json.encode({ request_url, account_id or api_key, key_source }))
+  local function replay_route()
+    local auth = require("straps.provider").auth_headers("openai", api_key)
+    return { provider = "openai", model = body.model, endpoint = request_url, source = key_source,
+      instructions = vim.fn.sha256(vim.json.encode(body.instructions)),
+      credential = vim.fn.sha256(vim.json.encode({ auth, extra_headers, account_id })) }
+  end
+  if ctx and ctx.context_prepare then
+    if vim.deep_equal(body.input, input) then prepared.replay_route, prepared.input_starts = replay_route(), starts end
+    return prepared
+  end
   local reasoning = not image and require("straps.turn_reasoning")
   local management = not image and require("straps.context_management")
   local route, private_request, replacements, payload, eligible
   local function prepare_attempt(managed)
-    local auth = require("straps.provider").auth_headers("openai", api_key)
-    route = { provider = "openai", model = body.model, endpoint = request_url, source = key_source,
-      instructions = vim.fn.sha256(vim.json.encode(body.instructions)),
-      credential = vim.fn.sha256(vim.json.encode({ auth, extra_headers, account_id })) }
+    route = replay_route()
     eligible = reasoning and vim.deep_equal(body.input, input) and not managed
       and (not ctx.bufnr or not management.has_pending(ctx.bufnr))
     if reasoning and not eligible then reasoning.exclude(ctx, req) end
@@ -1597,7 +1607,7 @@ return function(req, ctx, image)
       end
       wire = vim.tbl_extend('force', body, { input = items })
     end
-    if not image then require("straps.context_management").check(prepared, ctx) end
+    if not image and not ctx.rollover_guard then require("straps.context_management").check(prepared, ctx) end
     payload = require("straps.state").utf8_scrub(vim.json.encode(wire))
   end
 
@@ -1847,6 +1857,7 @@ return function(req, ctx, image)
     local sent = calibration and not private_request and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
+    if ctx.rollover_guard then ctx.rollover_guard(prepared) end
     local res = ctx.await(start_request)
     if image and not (res and (res.ok or res.cancelled)) then error("PNG request failed", 0) end
     local u = type(res.usage) == "table" and res.usage or {}
@@ -1875,7 +1886,7 @@ return function(req, ctx, image)
       end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = model_id,
-        complete = res.complete == true, ordered_output = true, commentary_only = res.commentary_only,
+        complete = res.complete == true, ordered_output = true, commentary_only = res.commentary_only, refused = res.refused,
         phase_route = res.commentary_only and route or nil }
     end
 
@@ -1908,7 +1919,7 @@ return function(req, ctx, image)
       or res.status == 502 or res.status == 503 or res.status == 408
       or curl_failure or res.retryable == true)
 
-    if res.status == 401 and (key_source == "oauth" or codex) and not refreshed then
+    if res.status == 401 and (key_source == "oauth" or codex) and not refreshed and not ctx.context_summary then
       refreshed = true
       local refresh_fn = codex and "fn.openai_codex_refresh" or "fn.openai_oauth_refresh"
       local cred, rerr = ctx.await(function(resolve)
@@ -1930,7 +1941,7 @@ return function(req, ctx, image)
           end
         end
       end
-    elseif retryable and attempt < 3 then
+    elseif retryable and attempt < 3 and not ctx.context_summary then
       local delay_ms = 1000 * attempt * attempt
       ctx.await(function(resolve)
         vim.defer_fn(function() resolve() end, delay_ms)

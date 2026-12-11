@@ -86,6 +86,17 @@ function M.prepare(s, route, req, rows)
   return entries, s.version
 end
 
+function M.replay_bytes(buf, route, replacements)
+  local s = buffers[buf]
+  local total = 0
+  if s and vim.deep_equal(s.route, route) then
+    for _, record in ipairs(s.records) do
+      if not replacements[record.index] then total = total + record.bytes end
+    end
+  end
+  return total
+end
+
 function M.commit(s, version, buf, req, visible, insertions)
   if buffers[buf] ~= s or s.version ~= version then return end
   local rows = state.transcript_end(buf)
@@ -100,7 +111,9 @@ function M.commit(s, version, buf, req, visible, insertions)
   for i = 1, offset do if not vim.deep_equal(live[n].content[i], req.messages[n].content[i]) then return end end
   for i, part in ipairs(visible) do if not vim.deep_equal(live[target].content[offset + i], part) then return end end
   for _, insertion in ipairs(insertions) do insertion.before = offset + insertion.before end
-  s.records[#s.records + 1] = { index = target, count = #live[target].content, rows = rows,
+  local bytes = 0
+  for _, insertion in ipairs(insertions) do bytes = bytes + #vim.json.encode(insertion.item) + 1 end
+  s.records[#s.records + 1] = { index = target, count = #live[target].content, rows = rows, bytes = bytes,
     digest = digests(live, function() end), insertions = insertions }
   s.rows = rows
 end

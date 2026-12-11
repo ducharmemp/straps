@@ -94,6 +94,12 @@ vim.api.nvim_create_autocmd("FileChangedShellPost", {
   end,
 })
 
+function M.reset_draft(bufnr)
+  vim.api.nvim_buf_clear_namespace(bufnr, draft_ns, 0, -1)
+  draft_marks[bufnr], marker_marks[bufnr] = nil, nil
+  draft_start(bufnr)
+end
+
 function M.draft_row(bufnr)
   local _, row = draft_start(bufnr)
   return row
@@ -205,6 +211,7 @@ local function unescape_line(line)
   end
   return line
 end
+M.unescape_line = unescape_line
 
 function M.utf8_cut(s, n)
   if #s <= n then
@@ -415,6 +422,14 @@ end
 -- directly on the prompt marker line), never silently dropped.
 local function match_marker(line)
   local kind, rest = line:match("^%%%%%[straps:([a-z_]+)%]%%%%(.*)$")
+  if kind == "user_seed" then
+    local count, digest = rest:match("^ (%d+) ([a-f0-9]+)$")
+    return "user", { seed = true, lines = tonumber(count), digest = digest }, nil
+  end
+  if kind == "user_original" or kind == "user_submitted" then
+    local count, digest = rest:match("^ (%d+) ([a-f0-9]+)$")
+    return "user", {submitted_human = kind == "user_original" and "original" or "latest", lines = tonumber(count), digest = digest}, nil
+  end
   local item = item_kinds[kind]
   if not item and not KINDS[kind] then
     return nil
@@ -452,7 +467,9 @@ local function parse_blocks(bufnr)
   for i, b in ipairs(blocks) do
     local lines = b.lines
     local first, last = 1, #lines
-    if b.kind == "assistant" and b.attrs then
+    if b.kind == "user" and b.attrs and b.attrs.lines then
+      if i < #blocks and last > b.attrs.lines and lines[last] == "" then last = last - 1 end
+    elseif b.kind == "assistant" and b.attrs then
       if i < #blocks and lines[last] == "" then last = last - 1 end
     else
       while first <= last and lines[first]:match("^%s*$") do first = first + 1 end
@@ -463,6 +480,7 @@ local function parse_blocks(bufnr)
   end
   return blocks
 end
+M.block_texts = parse_blocks
 
 --- Parse the transcript into { system = string|nil, messages = message[] }
 --- shaped for the Anthropic Messages API. Runs of assistant + tool_use blocks
@@ -1216,7 +1234,7 @@ end
 --- instruction from the command line, stdin piped into the session). Lines go
 --- through escape_line like append's, so piped text that reads as a marker
 --- cannot forge a block. Errors unless the last block is an empty user block.
-function M.seed_user(bufnr, text)
+function M.seed_user(bufnr, text, instruction)
   local blocks = parse_blocks(bufnr)
   local last = blocks[#blocks]
   if not (last and last.kind == "user" and last.content == "") then
@@ -1228,7 +1246,13 @@ function M.seed_user(bufnr, text)
   end
   with_pin(bufnr, function()
     local tail = M.draft_row(bufnr) or vim.api.nvim_buf_line_count(bufnr)
-    vim.api.nvim_buf_set_lines(bufnr, tail, tail, false, lines)
+    if instruction ~= nil then
+      local n = instruction == "" and 0 or #vim.split(instruction, "\n", { plain = true })
+      table.insert(lines, 1, ("%%%%[straps:user_seed]%%%% %d %s"):format(n, vim.fn.sha256(n .. ":" .. text)))
+      vim.api.nvim_buf_set_lines(bufnr, M.list_blocks(bufnr)[#blocks].marker_lnum - 1, tail, false, lines)
+    else
+      vim.api.nvim_buf_set_lines(bufnr, tail, tail, false, lines)
+    end
   end)
   M.persist(bufnr)
 end

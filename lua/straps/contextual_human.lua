@@ -50,8 +50,10 @@ function M.install(adapter, options)
   function callbacks.send(bufnr, composed, enqueue)
     local text = state.last_user_text(bufnr)
     local draft = drafts[bufnr]
-    if draft and #state.list_blocks(bufnr) > draft.block_count then drafts[bufnr], draft = nil, nil end
-    if draft and draft.data ~= "" and (composed or text ~= draft.displayed) then
+    local blocks = state.list_blocks(bufnr)
+    if draft and #blocks > draft.block_count then drafts[bufnr], draft = nil, nil end
+    local attrs = blocks[#blocks] and blocks[#blocks].attrs
+    if (not draft and attrs and attrs.seed) or (draft and draft.data ~= "" and (composed or text ~= draft.displayed)) then
       vim.notify("straps: review edited piped data with :StrapsAdopt before sending", vim.log.levels.WARN)
       return false
     end
@@ -62,11 +64,12 @@ function M.install(adapter, options)
       return false
     end
     if not draft or draft.data == "" then drafts[bufnr] = nil end
-    return submit(bufnr, text, enqueue or function() loop.start(bufnr) end)
+    return submit(bufnr, text, enqueue or function() require("straps.provenance").start(bufnr, text) end)
   end
   function callbacks.ask(bufnr, instruction, data, deliver)
     return submit(bufnr, instruction, function()
       deliver(instruction .. "\n\n" .. data)
+      require("straps.provenance").mark(bufnr, instruction)
       callbacks.draft(bufnr, instruction, data, state.last_user_text(bufnr))
       loop.start(bufnr)
     end)
@@ -78,7 +81,8 @@ function M.install(adapter, options)
   end
   function callbacks.continue(bufnr, text)
     local function enqueue()
-      state.append(bufnr, "user", nil, text ~= "" and text or "[straps] Continue where you left off.")
+      if text ~= "" then require("straps.provenance").append(bufnr, text)
+      else state.append(bufnr, "user", nil, "[straps] Continue where you left off.") end
       loop.start(bufnr)
     end
     if text ~= "" then return submit(bufnr, text, enqueue) end

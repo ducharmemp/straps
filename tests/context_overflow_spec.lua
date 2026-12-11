@@ -64,22 +64,11 @@ after_each(function()
   if vim.api.nvim_buf_is_valid(buf) then vim.api.nvim_buf_delete(buf, { force = true }) end
   assert(not failed, failed)
 end)
-it("recounts below trigger and retries once with retained turns, tools and note", function()
-  local first, second
-  _G.overflow_provider = function(req, ctx)
-    calls = calls + 1
-    if calls == 1 then first = vim.deepcopy(req); reject() end
-    second = vim.deepcopy(req)
-    return answer(ctx)
-  end
+it("reports a provider overflow without rewriting history or retrying", function()
   run()
-  check(calls == 2)
-  check(vim.deep_equal(first.tools, second.tools) and first.system == second.system)
-  check(text():find("answer", 1, true) ~= nil)
-  check(text():find("[straps-context:", 1, true) ~= nil)
-  local archived = vim.b[buf].straps_context_compaction
-  check(archived.last_block == 5)
-  check(text():find(string.rep("evidence", 400), 1, true) ~= nil)
+  check(calls == 1)
+  check(text():find('too large', 1, true) ~= nil)
+  check(text():find('[straps-context:', 1, true) == nil)
 end)
 it("does not rerun a tool when its continuation overflows", function()
   _G.overflow_provider = function(_, ctx)
@@ -89,49 +78,9 @@ it("does not rerun a tool when its continuation overflows", function()
     return answer(ctx)
   end
   run()
-  check(calls == 3)
+  check(calls == 2)
   check(tools == 1)
 end)
-for _, mode in ipairs({ "disabled", "string", "crafted", "cancel", "source", "config", "pin", "stream", "placeholder", "second" }) do
-  it("refuses another dispatch after " .. mode, function()
-    if mode == 'disabled' then straps.config.context_management.enabled = false end
-    _G.overflow_provider = function(_, ctx)
-      calls = calls + 1
-      if mode == 'string' then error('context_length_exceeded') end
-      if mode == 'crafted' then error({kind='context_overflow',rejected=true,response_started=false},0) end
-      if mode == 'cancel' then loop.stop(buf) end
-      if mode == 'source' then vim.api.nvim_buf_set_lines(buf,1,2,false,{'human edit'}) end
-      if mode == 'config' then straps.config.context_management.target = 0.5 end
-      if mode == 'pin' then management.pin(buf,3,5) end
-      if mode == 'stream' then ctx.emit({type='text_delta',text='partial'}) end
-      if mode == 'placeholder' then state.append_text(buf,'human placeholder edit') end
-      reject()
-    end
-    run()
-    check(calls == (mode == 'second' and 2 or 1))
-    check(not loop.running(buf))
-    if mode == 'source' then check(text():find('human edit',1,true) ~= nil) end
-    if mode == 'placeholder' then check(text():find('human placeholder edit',1,true) ~= nil) end
-    if mode == 'stream' then check(text():find('partial',1,true) ~= nil) end
-  end)
-end
-it("refuses retry after recovery validation queues output", function()
-  local recover = management.recover
-  management.recover = function(...)
-    local request, validate = recover(...)
-    local ctx = select(2, ...)
-    return request, function()
-      validate()
-      ctx.emit({ type = "text_delta", text = "recovery output" })
-    end
-  end
-  local ok, err = pcall(run)
-  management.recover = recover
-  assert(ok, err)
-  check(calls == 1)
-  check(text():find("output appeared during overflow recovery", 1, true) ~= nil)
-end)
-
 it("retains pending evidence on refusal without extra retrieval resources", function()
   state.append(buf,'tool_use',{id='pending',name='context_retrieve'},'{}')
   local status = management.append_result(buf,{id='pending'},'protected pending evidence')
@@ -141,23 +90,6 @@ it("retains pending evidence on refusal without extra retrieval resources", func
   check(management.has_pending(buf))
   check(text():find('protected pending evidence',1,true) ~= nil)
 end)
-for _, phase in ipairs({ 'thinking', 'turn' }) do
-  it("refuses recovery after a " .. phase .. " hook queues an emission", function()
-    if phase == 'thinking' then
-      define('hook.on_progress', 'hook', [[return function(ev,ctx)
-        if ev.type == 'thinking' then ctx.emit({type='text_delta',text='queued progress text'}) end
-      end]])
-    else
-      define('hook.on_turn_start', 'hook', [[return function(ctx)
-        ctx.emit({type='text_delta',text='queued progress text'})
-      end]])
-    end
-    run()
-    check(calls == 1)
-    check(text():find('queued progress text', 1, true) ~= nil)
-    check(text():find('[straps-context:', 1, true) == nil)
-  end)
-end
 for _, callback in ipairs({ 'preference', 'cancelled', 'delayed preference' }) do
   it("rejects preview context rebinding by " .. callback .. " before counting", function()
     local ctx, counted = {bufnr=buf}, 0
@@ -180,44 +112,6 @@ for _, callback in ipairs({ 'preference', 'cancelled', 'delayed preference' }) d
     check(calls == 0)
   end)
 end
-for _, mutation in ipairs({ 'context', 'source', 'config', 'pin' }) do
-  it("rejects capture preference " .. mutation .. " mutation before dispatch", function()
-    straps.config.provider, straps.config.model = nil, nil
-    _G.overflow_preference = function()
-      if text():sub(-#'%%[straps:assistant]%%') ~= '%%[straps:assistant]%%' then return end
-      if mutation == 'context' then _G.overflow_capture_ctx.bufnr = -1 end
-      if mutation == 'source' then vim.api.nvim_buf_set_lines(buf,1,2,false,{'capture source edit'}) end
-      if mutation == 'config' then straps.config.context_management.target = 0.5 end
-      if mutation == 'pin' then management.pin(buf,3,5) end
-    end
-    define('fn.provider_pref', 'fn', "return function() _G.overflow_preference(); return 'anthropic' end")
-    define('hook.on_turn_start','hook','return function(ctx) _G.overflow_capture_ctx = ctx end')
-    run()
-    check(calls == 0)
-    check(text():find('[straps-context:', 1, true) == nil)
-    if mutation == 'source' then check(text():find('capture source edit',1,true) ~= nil) end
-  end)
-end
-for _, mutation in ipairs({ 'context', 'source', 'config', 'pin', 'cancel' }) do
-  it("revalidates retry after pending snapshot " .. mutation .. " mutation", function()
-    local snapshot = management.snapshot_pending
-    management.snapshot_pending = function(...)
-      local captured, status = snapshot(...)
-      if calls ~= 1 or vim.b[buf].straps_context_compaction.status ~= 'applied' then return captured, status end
-      if mutation == 'context' then _G.overflow_capture_ctx.bufnr = -1 end
-      if mutation == 'source' then vim.api.nvim_buf_set_lines(buf,1,2,false,{'retry source edit'}) end
-      if mutation == 'config' then straps.config.context_management.target = 0.5 end
-      if mutation == 'pin' then management.pin(buf,3,5) end
-      if mutation == 'cancel' then loop.stop(buf) end
-      return captured, status
-    end
-    define('hook.on_turn_start','hook','return function(ctx) _G.overflow_capture_ctx = ctx end')
-    run()
-    check(calls == 1)
-    check(text():find('\nanswer\n',1,true) == nil)
-    if mutation == 'source' then check(text():find('retry source edit',1,true) ~= nil) end
-  end)
-end
 for _, resolver in ipairs({ 'provider', 'model' }) do
   it("guards delayed " .. resolver .. " resolution mutation before budget callbacks", function()
     local ctx, counted, preferences = {bufnr=buf}, 0, 0
@@ -235,19 +129,3 @@ for _, resolver in ipairs({ 'provider', 'model' }) do
     check(calls == 0)
   end)
 end
-it("shares summary call allowance with normal boundary recovery", function()
-  straps.config.context_management.mode = 'summary'
-  straps.config.context_management.trigger = 0.1
-  straps.config.context_management.summary = {max_calls=1}
-  local generated = 0
-  _G.overflow_summary = function() generated = generated + 1 end
-  define('fn.context_summarize','fn',[[return function(r)
-    _G.overflow_summary()
-    local refs={} for _,s in ipairs(r.sources) do refs[#refs+1]=s.ref end
-    return {summary='bounded',complete=true,source_refs=refs,stop_reason='end_turn'}
-  end]])
-  run()
-  check(generated == 1)
-  check(calls == 1)
-  check(text():find('summary call budget exhausted',1,true) ~= nil)
-end)

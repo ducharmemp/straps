@@ -372,7 +372,7 @@ function M.key(buf, key, origin)
     end
     if key == "cr" then ui().show_session(entry.bufnr, "none")
     elseif not require("straps.loop").running(entry.bufnr) then
-      if human and origin == human_key then human.send(entry.bufnr) else require("straps.loop").start(entry.bufnr) end
+      if human and origin == human_key then human.send(entry.bufnr) else require("straps.provenance").start(entry.bufnr) end
     end
     M.refresh()
   elseif key == "i" and entry.bufnr then

@@ -186,6 +186,46 @@ it("startup: `nvim - +'Straps -- hi'` seeds stdin and takes over the window (eve
   assert(body == "hi\n\nctx\nmore", "body: " .. vim.inspect(body))
 end)
 
+it("startup: immediate and deferred Send preserve the command instruction separately from stdin", function()
+  local tmp = vim.fn.tempname()
+  vim.fn.mkdir(tmp, "p")
+  local provider = [[require('straps.registry').define({ name = 'fn.provider', kind = 'fn', source = [=[
+    return function(req)
+      vim.g.sent = req.messages[1].content[1].text
+      return { stop_reason = 'end_turn', content = { { type = 'text', text = 'done' } } }
+    end]=] })]]
+  local probe = [[local b = vim.api.nvim_get_current_buf()
+    assert(vim.wait(5000, function() return vim.g.sent and not require('straps.loop').running(b) end))
+    local path = vim.api.nvim_buf_get_name(b)
+    vim.api.nvim_buf_delete(b, { force = true })
+    local reopened = require('straps.state').open_session_file(path)
+    io.stdout:write(vim.json.encode({ sent = vim.g.sent, submitted = require('straps.provenance').get(reopened) }))]]
+  for _, mode in ipairs({ "immediate", "deferred", "reopened", "edited" }) do
+    for _, instruction in ipairs({ "explain", "" }) do
+      local cmd = "Straps" .. (mode == "immediate" and "!" or "") .. (instruction ~= "" and " -- " .. instruction or "")
+      local args = { vim.v.progpath, "--headless", "-u", "NORC", "-i", "NONE", "--cmd", "set rtp^=" .. root,
+        "--cmd", "lua require('straps').setup({ session_dir = '" .. tmp .. "/" .. mode .. instruction .. "' })", "-", "-c", "lua " .. provider, "-c", cmd }
+      if mode ~= "immediate" then
+        vim.list_extend(args, { "-c", "lua assert(not require('straps.provenance').get(0).latest and not vim.g.sent)" })
+        if mode == "edited" then
+          vim.list_extend(args, { "-c", "lua require('straps.state').add_to_trailing_user(0, 'edit')" })
+        end
+        if mode ~= "deferred" then
+          vim.list_extend(args, { "-c", "lua local p = vim.api.nvim_buf_get_name(0); vim.cmd('bwipeout!'); vim.cmd('StrapsResume ' .. vim.fn.fnameescape(p))" })
+        end
+        vim.list_extend(args, { "-c", "StrapsSend" })
+      end
+      vim.list_extend(args, { "-c", "lua " .. probe, "-c", "qa!" })
+      local res = vim.system(args, { stdin = "quoted\nmaterial\n", cwd = tmp, clear_env = true, env = { PATH = os.getenv("PATH"), HOME = tmp } }):wait()
+      assert(res.code == 0 and res.stdout ~= "" and not res.stderr:find("Error"), tostring(res.stderr))
+      local result = vim.json.decode(res.stdout)
+      assert.are.equal((instruction == "" and "" or instruction .. "\n\n") .. "quoted\nmaterial" .. (mode == "edited" and "\n\nedit" or ""), result.sent)
+      local submitted = instruction ~= "" and mode ~= "edited" and instruction or nil
+      assert.are.same({ original = submitted, latest = submitted, distinct = false }, result.submitted, mode)
+    end
+  end
+end)
+
 it("startup: `nvim file +Straps` splits instead of replacing the file window", function()
   local tmp = vim.fn.tempname()
   vim.fn.mkdir(tmp, "p")

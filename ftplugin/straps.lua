@@ -14,6 +14,7 @@ local bufnr = vim.api.nvim_get_current_buf()
 -- appended after a `:lua` one fails with E5107. `:call` and plain Ex commands
 -- honor the bar, matching core ftplugins (query.lua, markdown.lua).
 local undo = {
+  "silent! call v:lua.require'straps.ui'.save_folds(0)",
   "setlocal foldmethod< foldexpr< foldtext< foldlevel< conceallevel< concealcursor<",
   "setlocal fillchars= breakindentopt< linebreak< breakindent< formatlistpat< omnifunc<",
 }

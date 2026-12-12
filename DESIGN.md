@@ -547,7 +547,7 @@ relative age — a preview-capable fuzzy backend when one is present
 (`ui._pick_session_rich`), else `vim.ui.select`.
 
 **ftdetect** — `ftdetect/straps.vim` (or an autocmd): `*.straps` → setf straps,
-so a file opened with `:e` gets folding through the ftplugin, with ui.setup's FileType autocmd covering setups without ftplugins. The first fold configuration registers window-entry handling for subsequent native buffer switches and splits.
+so a file opened with `:e` gets folding through the ftplugin, with ui.setup's FileType autocmd covering setups without ftplugins. The first fold configuration registers window-entry handling for subsequent native buffer switches and splits. The ftplugin's `b:undo_ftplugin` first calls `ui.save_folds(0)`, which records the window's foldlevel and each fold's open or closed state before the undo resets the fold options; when FileType sets straps again, `apply_fold_opts` restores that snapshot in place of the default foldlevel. A rollover's `edit!` runs without autocmds, so `rollover_store` saves and restores the system fold's state in each window showing the buffer.
 
 **config (init.lua)** — add `session_dir = nil` (nil → computed default);
 document.
@@ -1176,7 +1176,8 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
   unchanged, and the API rejects such a body ("invalid unicode code point").
   The transcript replays in full, so one bad byte would fail every later
   turn of the session. Both backends pass the encoded body through
-  `state.utf8_scrub`, which replaces each invalid sequence with U+FFFD.
+  `state.utf8_scrub`, which replaces each byte that is not part of a valid
+  UTF-8 sequence with U+FFFD.
   Code that cuts strings for the transcript uses `state.utf8_cut` and never
   a raw `s:sub(1, n)`.
 - Request compression (`config.gzip`, default true): the encoded body is

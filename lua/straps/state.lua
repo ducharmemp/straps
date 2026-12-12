@@ -11,6 +11,8 @@ local M = {}
 
 local MARKER_PREFIX = "%%[straps:"
 local ESC_PREFIX = "%%[[esc]]"
+local PREFIX_BYTE = MARKER_PREFIX:byte(1)
+assert(ESC_PREFIX:byte(1) == PREFIX_BYTE, "straps.state: ESC_PREFIX and MARKER_PREFIX must share a first byte")
 local KINDS = {
   system = true,
   user = true,
@@ -315,8 +317,9 @@ end
 
 local REPLACEMENT = "\239\191\189"
 
-local function seq_len(s, j)
-  local c = s:byte(j)
+local byte = string.byte
+
+local function seq_len(s, j, c)
   local len, lo, hi = 0, 0x80, 0xBF
   if c >= 0xC2 and c <= 0xDF then
     len = 2
@@ -329,12 +332,12 @@ local function seq_len(s, j)
   else
     return nil
   end
-  local b = s:byte(j + 1)
+  local b = byte(s, j + 1)
   if not b or b < lo or b > hi then
     return nil
   end
   for k = j + 2, j + len - 1 do
-    b = s:byte(k)
+    b = byte(s, k)
     if not b or b < 0x80 or b > 0xBF then
       return nil
     end
@@ -342,7 +345,39 @@ local function seq_len(s, j)
   return len
 end
 
+local function scrub_by_byte(s)
+  local n, i, start, out = s:len(), 1, 1, nil
+  while i <= n do
+    local c = byte(s, i)
+    if c < 0x80 then
+      i = i + 1
+    else
+      local len = seq_len(s, i, c)
+      if len then
+        i = i + len
+      else
+        out = out or {}
+        out[#out + 1] = s:sub(start, i - 1)
+        out[#out + 1] = REPLACEMENT
+        i = i + 1
+        start = i
+      end
+    end
+  end
+  if not out then
+    return s
+  end
+  out[#out + 1] = s:sub(start)
+  return table.concat(out)
+end
+
+local jit_status = type(rawget(_G, "jit")) == "table" and jit.status or nil
+local BYTE_SCAN_MIN = 1024
+
 function M.utf8_scrub(s)
+  if jit_status and #s >= BYTE_SCAN_MIN and jit_status() then
+    return scrub_by_byte(s)
+  end
   if not s:find("[\128-\255]") then
     return s
   end
@@ -352,7 +387,7 @@ function M.utf8_scrub(s)
     if not j then
       break
     end
-    local len = seq_len(s, j)
+    local len = seq_len(s, j, byte(s, j))
     if len then
       i = j + len
     else
@@ -368,6 +403,8 @@ function M.utf8_scrub(s)
   out[#out + 1] = s:sub(start)
   return table.concat(out)
 end
+M._utf8_scrub_by_byte = scrub_by_byte
+M._utf8_scrub_byte_scan_min = BYTE_SCAN_MIN
 
 local NOTICE_PREFIX = "[straps] "
 local AGENT_FRAME = "[straps] from agent %s (buffer %d): %s"
@@ -456,12 +493,14 @@ local function parse_blocks(bufnr)
   local blocks = {}
   local cur = nil
   for _, line in ipairs(M.transcript_lines(bufnr)) do
-    local kind, attrs, inline = match_marker(line)
+    local prefixed = line:byte(1) == PREFIX_BYTE
+    local kind, attrs, inline
+    if prefixed then kind, attrs, inline = match_marker(line) end
     if kind then
       cur = { kind = kind, attrs = attrs, lines = { inline } }
       blocks[#blocks + 1] = cur
     elseif cur then
-      cur.lines[#cur.lines + 1] = unescape_line(line)
+      cur.lines[#cur.lines + 1] = prefixed and unescape_line(line) or line
     end
   end
   for i, b in ipairs(blocks) do
@@ -617,7 +656,8 @@ function M.list_blocks(bufnr)
     local lines = M.transcript_lines(bufnr)
     local blocks = {}
     for lnum, line in ipairs(lines) do
-      local kind, attrs = match_marker(line)
+      local kind, attrs
+      if line:byte(1) == PREFIX_BYTE then kind, attrs = match_marker(line) end
       if kind then
         if blocks[#blocks] then
           blocks[#blocks].last_lnum = lnum - 1

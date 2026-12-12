@@ -2982,6 +2982,92 @@ end
 local fold_lifecycle = false
 local fold_expr = "v:lua.require'straps.ui'.foldexpr(v:lnum)"
 local fold_attached, fold_pending = {}, {}
+local fold_snapshots = {}
+M._fold_snapshots = fold_snapshots
+local MARKER_LINE = "^%%%%%[straps:[%w_]+%]%%%%"
+local SYSTEM_MARKER = "%%[straps:system]%%"
+
+local function fold_window(win)
+  if not vim.api.nvim_win_is_valid(win) then return nil end
+  local buf = vim.api.nvim_win_get_buf(win)
+  if vim.bo[buf].filetype ~= "straps" or vim.wo[win].foldmethod ~= "expr" or vim.wo[win].foldexpr ~= fold_expr then
+    return nil
+  end
+  local outline = package.loaded["straps.outline"]
+  if outline and outline.owns_folds(win, buf) then return nil end
+  return buf
+end
+
+local function fold_starts(buf)
+  local starts = {}
+  for l, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    if line:match(MARKER_LINE) and vim.fn.foldlevel(l) > 0
+      and (l == 1 or vim.fn.foldlevel(l - 1) == 0 or tostring(M.foldexpr(l)):sub(1, 1) == ">") then
+      starts[#starts + 1] = l
+    end
+  end
+  return starts
+end
+
+function M.save_folds(win)
+  pcall(function()
+    win = win == 0 and vim.api.nvim_get_current_win() or win
+    fold_snapshots[win] = nil
+    local buf = fold_window(win)
+    if not buf then return end
+    local snapshot = { buf = buf, tick = vim.api.nvim_buf_get_changedtick(buf), foldlevel = vim.wo[win].foldlevel, closed = {} }
+    vim.api.nvim_win_call(win, function()
+      for _, l in ipairs(fold_starts(buf)) do snapshot.closed[l] = vim.fn.foldclosed(l) ~= -1 end
+    end)
+    fold_snapshots[win] = snapshot
+  end)
+end
+
+function M.restore_folds(win)
+  local snapshot = fold_snapshots[win]
+  fold_snapshots[win] = nil
+  if not snapshot or not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= snapshot.buf then
+    return false
+  end
+  vim.api.nvim_win_call(win, function()
+    vim.wo[win][0].foldlevel = snapshot.foldlevel
+    if vim.api.nvim_buf_get_changedtick(snapshot.buf) ~= snapshot.tick then return end
+    for l, closed in pairs(snapshot.closed) do
+      if (vim.fn.foldclosed(l) ~= -1) ~= closed then
+        vim.cmd(("silent! %d%s"):format(l, closed and "foldclose" or "foldopen"))
+      end
+    end
+  end)
+  return true
+end
+
+local function system_fold()
+  return vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] == SYSTEM_MARKER and vim.fn.foldlevel(1) > 0
+end
+
+function M.system_fold_states(buf)
+  local states = {}
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    if fold_window(win) == buf then
+      vim.api.nvim_win_call(win, function()
+        if system_fold() then states[win] = vim.fn.foldclosed(1) ~= -1 end
+      end)
+    end
+  end
+  return states
+end
+
+function M.restore_system_folds(buf, states)
+  for win, closed in pairs(states) do
+    if fold_window(win) == buf then
+      vim.api.nvim_win_call(win, function()
+        if system_fold() and (vim.fn.foldclosed(1) ~= -1) ~= closed then
+          vim.cmd("silent! 1" .. (closed and "foldclose" or "foldopen"))
+        end
+      end)
+    end
+  end
+end
 
 local function editing_mode(mode)
   return mode:match("^[iR]") ~= nil
@@ -3037,6 +3123,13 @@ local function register_fold_lifecycle()
       end
     end,
   })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    callback = function(ev)
+      local win = tonumber(ev.match)
+      if win then fold_snapshots[win] = nil end
+    end,
+  })
 end
 
 function M.apply_fold_opts(bufnr, target_win)
@@ -3055,7 +3148,8 @@ function M.apply_fold_opts(bufnr, target_win)
       local text = "v:lua.require'straps.ui'.foldtext()"
       if vim.wo[win].foldtext ~= text then vim.wo[win][0].foldtext = text end
       if first then
-        vim.wo[win][0].foldlevel = expanded and 99 or 0
+        local restored_ok, restored = pcall(M.restore_folds, win)
+        if not (restored_ok and restored) then vim.wo[win][0].foldlevel = expanded and 99 or 0 end
         M.apply_window_opts(win)
         if render_on then
           vim.wo[win][0].conceallevel = 2

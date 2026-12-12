@@ -94,6 +94,8 @@ local function owned(a)
 end
 
 local function switch_file(buf, path)
+  local ui = require("straps.ui")
+  local folds_ok, folds = pcall(ui.system_fold_states, buf)
   api.nvim_buf_call(buf, function()
     vim.cmd("silent noautocmd keepalt file " .. vim.fn.fnameescape(path))
     local modelines = vim.o.modelines
@@ -103,6 +105,7 @@ local function switch_file(buf, path)
     assert(ok, err)
   end)
   state.reset_draft(buf)
+  if folds_ok then pcall(ui.restore_system_folds, buf, folds) end
 end
 
 function M.commit(buf, snap, lines, validate)

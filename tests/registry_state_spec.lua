@@ -569,7 +569,7 @@ it("state.utf8_cut never splits a multi-byte character", function()
   end
 end)
 
-it("state.utf8_scrub replaces invalid sequences and keeps valid ones", function()
+it("state.utf8_scrub replaces each byte outside a valid UTF-8 sequence and keeps valid ones", function()
   local fffd = "\239\191\189"
   local valid = "a\195\169\226\148\128\240\159\152\128z"
   assert(state.utf8_scrub(valid) == valid, "valid UTF-8 must pass through unchanged")
@@ -579,6 +579,254 @@ it("state.utf8_scrub replaces invalid sequences and keeps valid ones", function(
   assert(state.utf8_scrub("\192\175") == fffd .. fffd, "overlong encoding")
   assert(state.utf8_scrub("\237\160\128") == fffd .. fffd .. fffd, "surrogate")
   assert(utf8_valid(state.utf8_scrub("\255\254" .. valid .. "\195")), "scrub output must be valid")
+end)
+
+local function reference_scrub(s)
+  local function seq_len(j)
+    local c = s:byte(j)
+    local len, lo, hi = 0, 0x80, 0xBF
+    if c >= 0xC2 and c <= 0xDF then
+      len = 2
+    elseif c >= 0xE0 and c <= 0xEF then
+      len = 3
+      if c == 0xE0 then lo = 0xA0 elseif c == 0xED then hi = 0x9F end
+    elseif c >= 0xF0 and c <= 0xF4 then
+      len = 4
+      if c == 0xF0 then lo = 0x90 elseif c == 0xF4 then hi = 0x8F end
+    else
+      return nil
+    end
+    local b = s:byte(j + 1)
+    if not b or b < lo or b > hi then return nil end
+    for k = j + 2, j + len - 1 do
+      b = s:byte(k)
+      if not b or b < 0x80 or b > 0xBF then return nil end
+    end
+    return len
+  end
+  if not s:find("[\128-\255]") then return s end
+  local out, i, start = {}, 1, 1
+  while true do
+    local j = s:find("[\128-\255]", i)
+    if not j then break end
+    local len = seq_len(j)
+    if len then
+      i = j + len
+    else
+      out[#out + 1] = s:sub(start, j - 1)
+      out[#out + 1] = "\239\191\189"
+      i = j + 1
+      start = i
+    end
+  end
+  if start == 1 then return s end
+  out[#out + 1] = s:sub(start)
+  return table.concat(out)
+end
+
+local SCRUB_ALPHABET = { 0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF,
+  0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF }
+
+local SCRUB_PATHS = {
+  { "utf8_scrub", function(s) return state.utf8_scrub(s) end },
+  { "_utf8_scrub_by_byte", function(s) return state._utf8_scrub_by_byte(s) end },
+}
+
+local function hex(s)
+  return (s:gsub(".", function(c) return ("%02X"):format(c:byte()) end))
+end
+
+it("state.utf8_scrub alphabet holds both sides of every byte-range bound", function()
+  local has = {}
+  for _, b in ipairs(SCRUB_ALPHABET) do has[b] = true end
+  for _, pair in ipairs({ { 0x7F, 0x80 }, { 0xBF, 0xC0 }, { 0xC1, 0xC2 }, { 0xDF, 0xE0 }, { 0x9F, 0xA0 },
+    { 0x8F, 0x90 }, { 0xEF, 0xF0 }, { 0xF4, 0xF5 } }) do
+    assert(has[pair[1]] and has[pair[2]], ("alphabet lacks bound pair %02X/%02X"):format(pair[1], pair[2]))
+  end
+  assert(has[0x00], "alphabet lacks NUL")
+  for _, lead in ipairs({ 0xE1, 0xEC, 0xEE, 0xF1, 0xF3 }) do
+    assert(has[lead], ("alphabet lacks neighbor lead %02X"):format(lead))
+  end
+end)
+
+it("state.utf8_scrub and its byte scan match the reference on every string up to length 4 over the boundary alphabet", function()
+  local chars = {}
+  for i, b in ipairs(SCRUB_ALPHABET) do chars[i] = string.char(b) end
+  local count = 0
+  local function check(s)
+    count = count + 1
+    local want = reference_scrub(s)
+    for _, path in ipairs(SCRUB_PATHS) do
+      local got = path[2](s)
+      if want ~= got then
+        assert.are.equal(want, got, path[1] .. " input " .. hex(s))
+      end
+    end
+  end
+  local function walk(prefix, depth)
+    check(prefix)
+    if depth == 4 then return end
+    for _, c in ipairs(chars) do walk(prefix .. c, depth + 1) end
+  end
+  walk("", 0)
+  eq(count, 406901, "enumerated string count")
+end)
+
+it("state.utf8_scrub matches the reference on a large request-shaped payload with the JIT on and off", function()
+  local messages = {}
+  for i = 1, 3000 do
+    messages[i] = { role = i % 2 == 0 and "assistant" or "user",
+      content = { { type = "text", text = ("line %d — some text with an em dash and ASCII filler"):format(i) } } }
+  end
+  local valid = vim.json.encode({ messages = messages })
+  assert(#valid > 200000, "payload too small to exercise the scan")
+  local mid = math.floor(#valid / 2)
+  local cases = {
+    valid,
+    valid:sub(1, mid) .. "\255" .. valid:sub(mid + 1),
+    valid:sub(1, mid) .. "\226\148" .. valid:sub(mid + 1) .. "\240\159",
+  }
+  local function compare(mode)
+    for i, s in ipairs(cases) do
+      local want = reference_scrub(s)
+      assert.are.equal(want, state.utf8_scrub(s), mode .. " utf8_scrub payload case " .. i)
+      assert.are.equal(want, state._utf8_scrub_by_byte(s), mode .. " _utf8_scrub_by_byte payload case " .. i)
+    end
+  end
+  compare("JIT as configured")
+  local luajit = rawget(_G, "jit")
+  if type(luajit) ~= "table" then return end
+  local was_on = luajit.status()
+  local function run(enabled)
+    if enabled then luajit.on() else luajit.off() end
+    luajit.flush()
+    assert.are.equal(enabled, (luajit.status()), "JIT state not applied")
+    compare(enabled and "JIT on" or "JIT off")
+  end
+  local ok, err = pcall(function()
+    run(true)
+    run(false)
+  end)
+  if was_on then luajit.on() else luajit.off() end
+  if not ok then error(err, 0) end
+end)
+
+it("state.utf8_scrub gives the same output on both sides of the byte-scan length threshold", function()
+  local min = state._utf8_scrub_byte_scan_min
+  for _, n in ipairs({ min - 2, min - 1, min, min + 1 }) do
+    for _, tail in ipairs({ "\255", "\226\148", "\240\159\152\128", "\237\160\128" }) do
+      local s = ("a"):rep(n - #tail) .. tail
+      assert.are.equal(n, #s, "built length")
+      assert.are.equal(reference_scrub(s), state.utf8_scrub(s), ("length %d tail %s"):format(n, hex(tail)))
+    end
+  end
+end)
+
+it("state.utf8_scrub is never slower than the pattern scan it replaced, with the JIT on or off", function()
+  local luajit = rawget(_G, "jit")
+  if type(luajit) ~= "table" then return end
+  local function best_ms(fn, s, calls)
+    local best = math.huge
+    for _ = 1, 5 do
+      local t = vim.uv.hrtime()
+      for _ = 1, calls do fn(s) end
+      best = math.min(best, (vim.uv.hrtime() - t) / 1e6)
+    end
+    return best
+  end
+  local inputs = {
+    { "1 MB ASCII", ("abcdefghij"):rep(100000), 1 },
+    { "1 MB with an em dash every 80 bytes", (("a"):rep(77) .. "\226\128\148"):rep(12500), 1 },
+    { "1024-byte ASCII", ("a"):rep(1024), 200 },
+  }
+  local was_on = luajit.status()
+  local ok, err = pcall(function()
+    for _, enabled in ipairs({ true, false }) do
+      if enabled then luajit.on() else luajit.off() end
+      luajit.flush()
+      for _, input in ipairs(inputs) do
+        local label, s, calls = input[1], input[2], input[3]
+        local old = best_ms(reference_scrub, s, calls)
+        local new = best_ms(state.utf8_scrub, s, calls)
+        local ratio = new / old
+        if enabled then
+          assert(ratio <= 1 / 3, ("JIT on, %s: utf8_scrub %.3f ms vs pattern scan %.3f ms (ratio %.2f, need <= 0.33)")
+            :format(label, new, old, ratio))
+        else
+          assert(ratio <= 1.5, ("JIT off, %s: utf8_scrub %.3f ms vs pattern scan %.3f ms (ratio %.2f, need <= 1.5)")
+            :format(label, new, old, ratio))
+        end
+      end
+    end
+  end)
+  if was_on then luajit.on() else luajit.off() end
+  if not ok then error(err, 0) end
+end)
+
+it("state.utf8_scrub and its byte scan produce the expected literal output at each byte-range bound", function()
+  local r = "\239\191\189"
+  local cases = {
+    { "\127", "\127" },
+    { "\128", r },
+    { "\194\128", "\194\128" },
+    { "\194\127", r .. "\127" },
+    { "\194\192", r .. r },
+    { "\193\191", r .. r },
+    { "\223\191", "\223\191" },
+    { "\224\159\191", r .. r .. r },
+    { "\224\160\128", "\224\160\128" },
+    { "\225\128\128", "\225\128\128" },
+    { "\225\128\127", r .. r .. "\127" },
+    { "\225\128\192", r .. r .. r },
+    { "\236\191\191", "\236\191\191" },
+    { "\237\159\191", "\237\159\191" },
+    { "\237\160\128", r .. r .. r },
+    { "\239\191\191", "\239\191\191" },
+    { "\240\143\191\191", r .. r .. r .. r },
+    { "\240\144\128\128", "\240\144\128\128" },
+    { "\241\128\128\128", "\241\128\128\128" },
+    { "\243\191\191\191", "\243\191\191\191" },
+    { "\244\143\191\191", "\244\143\191\191" },
+    { "\244\144\128\128", r .. r .. r .. r },
+    { "\245\128\128\128", r .. r .. r .. r },
+    { "a\226\148", "a" .. r .. r },
+    { "\255a", r .. "a" },
+    { "a\0\255", "a\0" .. r },
+    { "", "" },
+  }
+  for _, c in ipairs(cases) do
+    for _, path in ipairs(SCRUB_PATHS) do
+      assert.are.equal(c[2], path[2](c[1]), path[1] .. " input " .. hex(c[1]))
+    end
+  end
+end)
+
+it("parse and list_blocks treat %-prefixed non-marker lines as content", function()
+  local bufnr = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
+    "%%[straps:user]%% inline text",
+    "%%not a marker",
+    "%",
+    "%%[[esc]]%%[straps:user]%%",
+    "",
+    "plain",
+    "%%[straps:assistant]%%",
+    "reply",
+    "%%[[esc]]%%[[esc]]double",
+    "",
+    "%%[straps:user]%%",
+    "last",
+  })
+  eq(state.parse(bufnr).messages, {
+    { role = "user", content = { { type = "text", text = "inline text\n%%not a marker\n%\n%%[straps:user]%%\n\nplain" } } },
+    { role = "assistant", content = { { type = "text", text = "reply\n%%[[esc]]double" } } },
+    { role = "user", content = { { type = "text", text = "last" } } },
+  }, "parse messages")
+  local ranges = {}
+  for i, b in ipairs(state.list_blocks(bufnr)) do
+    ranges[i] = { b.kind, b.marker_lnum, b.first_lnum, b.last_lnum }
+  end
+  eq(ranges, { { "user", 1, 2, 6 }, { "assistant", 7, 8, 10 }, { "user", 11, 12, 12 } }, "list_blocks ranges")
 end)
 
 it("append_text escapes streamed lines that would read as markers, even when split across deltas", function()

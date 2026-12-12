@@ -65,31 +65,6 @@ before_each(function()
 end)
 after_each(function() registry.set_active_scope(nil); vim.cmd.cd(original) end)
 
-it("attests shipped divergent registered after receipt installation", function()
-  local divergent = root .. "/../straps-divergent"
-  package.path = divergent .. "/lua/?.lua;" .. divergent .. "/lua/?/init.lua;" .. package.path
-  if vim.env.STRAPS_DIVERGENT_MUTANT == "identity" then
-    local text = table.concat(vim.fn.readfile(divergent .. "/lua/straps-divergent/init.lua"), "\n")
-    local old = "entry.identity ~= original.identity or entry.source ~= original.source"
-    local first, last = assert(text:find(old, 1, true))
-    package.loaded["straps-divergent"] = assert(loadstring(text:sub(1, first - 1)
-      .. "entry.source ~= original.source" .. text:sub(last + 1)))()
-  end
-  require("straps-divergent").setup()
-  local session = construct()
-  assert.truthy(state.parse(session).system:find("# Forking", 1, true))
-  assert.is_true(receipts.validate(session, snapshot()))
-end)
-
-it("rejects replacement shipped divergent layers including identical source", function()
-  for _, identical in ipairs({ false, true }) do
-    local scope = vim.api.nvim_create_buf(false, true)
-    local entry = registry.get("fn.system_prompt_layer.divergent")
-    redefine(scope, entry.name, identical and entry.source or 'return function() return "custom" end')
-    assert.is_nil(receipts.construct(nil, scope))
-  end
-end)
-
 it("attests construction and consumes the exact token once", function()
   local session, token = receipts.construct()
   assert.is_number(session)

@@ -69,6 +69,8 @@ function M.apply_highlights()
 end
 
 local render_ns = vim.api.nvim_create_namespace("straps_render")
+local decorations = require("straps.decorations")
+M.add_decorator = decorations.add_decorator
 local RULE_WIDTH = 52 -- fixed-ish width of the turn rules / card art
 local effective_provider -- defined near picker helpers; session_status uses it earlier
 -- The one winbar option value straps installs (the ui.winbar dispatcher). A
@@ -387,15 +389,7 @@ local function tool_fold_summary(name, target, result, width)
   end
   return chunks
 end
-function M._fold_summary(bufnr, start_lnum, width)
-  local blocks = require("straps.state").list_blocks(bufnr)
-  local idx, blk
-  for i, b in ipairs(blocks) do
-    if b.marker_lnum == start_lnum then
-      idx, blk = i, b
-      break
-    end
-  end
+local function fold_chunks(bufnr, blocks, idx, blk, width)
   if blk and blk.kind == "user" then
     local role = role_for(bufnr, blk)
     if role.hl == "StrapsRoleNotice" then
@@ -437,6 +431,16 @@ function M._fold_summary(bufnr, start_lnum, width)
     return tool_fold_summary("result", fold_label(attrs.id), attrs, width)
   end
   return { { "▸ ", "StrapsRule" }, { "⚙ tool", "StrapsTool" } }
+end
+
+function M._fold_summary(bufnr, start_lnum, width)
+  local blocks = require("straps.state").list_blocks(bufnr)
+  for i, blk in ipairs(blocks) do
+    if blk.marker_lnum == start_lnum then
+      return decorations.fold(bufnr, blk, width, fold_chunks(bufnr, blocks, i, blk, width))
+    end
+  end
+  return fold_chunks(bufnr, blocks, nil, nil, width)
 end
 
 --- foldtext function for session buffers (Neovim >= 0.10 renders the returned
@@ -532,7 +536,7 @@ local function render_block(bufnr, blocks, idx, key_counts)
   local role = role_for(bufnr, blk)
   if role then
     conceal_marker(bufnr, row, line, blk.attrs and blk.attrs.submitted_human)
-    vim.api.nvim_buf_set_extmark(bufnr, render_ns, row, 0, {
+    decorations.header(bufnr, render_ns, row, blk, role, {
       virt_text = role_chunks(role, blk.kind == "assistant" and turn_stats_suffix(bufnr, blocks, idx, key_counts) or nil),
       virt_text_pos = blk.kind == "assistant" and "overlay" or "inline",
       hl_mode = "combine",
@@ -591,6 +595,7 @@ function M._render(bufnr)
   if not (bufnr and vim.api.nvim_buf_is_valid(bufnr)) then
     return
   end
+  decorations.invalidate(bufnr)
   vim.api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1)
   local ok, straps = pcall(require, "straps")
   if ok and type(straps) == "table" and straps.config and straps.config.render == false then
@@ -620,7 +625,7 @@ function M._render(bufnr)
   end
   if draft then
     conceal_marker(bufnr, draft, vim.api.nvim_buf_get_lines(bufnr, draft, draft + 1, false)[1])
-    vim.api.nvim_buf_set_extmark(bufnr, render_ns, draft, 0, {
+    decorations.header(bufnr, render_ns, draft, nil, ROLE.user, {
       virt_text = role_chunks(ROLE.user, " · draft"),
       virt_text_pos = "overlay",
       hl_mode = "combine",
@@ -703,6 +708,7 @@ end
 
 function M.detach_render(bufnr)
   bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  decorations.invalidate(bufnr)
   cancel_render_timer(bufnr)
   render_attached[bufnr] = nil
   if vim.api.nvim_buf_is_valid(bufnr) then vim.api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1) end
@@ -712,6 +718,7 @@ local render_failed = false
 local rendered_this_turn = {}
 
 function render_now(bufnr)
+  decorations.invalidate(bufnr)
   if not rendered_this_turn[bufnr] then
     rendered_this_turn[bufnr] = true
     vim.schedule(function() rendered_this_turn[bufnr] = nil end)
@@ -2818,7 +2825,7 @@ M.COMMAND_GROUP = {
   StrapsContextUnpin = "Context",
   StrapsProvider = "Configuration", StrapsModel = "Configuration", StrapsEffort = "Configuration",
   StrapsLogin = "Configuration", StrapsLogout = "Configuration",
-  StrapsRegistry = "Registry", StrapsEdit = "Registry", StrapsEval = "Registry", StrapsHelp = "Registry",
+  StrapsRegistry = "Registry", StrapsEdit = "Registry", StrapsPromote = "Registry", StrapsEval = "Registry", StrapsHelp = "Registry",
 }
 local COMMAND_GROUP = M.COMMAND_GROUP
 local CONTEXTUAL_COMMANDS = { "StrapsAdopt", "StrapsAuthorization", "StrapsTaskReset" }

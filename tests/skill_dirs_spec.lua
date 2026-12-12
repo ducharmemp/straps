@@ -4,10 +4,18 @@
 -- No network. HOME and XDG dirs point into a tempdir, so the default user
 -- roots (~/.agents/skills, ~/.claude/skills, stdpath("config")/straps/skills)
 -- resolve to fixtures; cwd moves between temp project dirs below that HOME.
+-- The setup below drops runtimepath entries that hold straps/skills and empties
+-- 'packpath', so the "runtimepath roots" block is the only source of runtimepath
+-- fixtures.
 
 local here = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(here, ":p:h:h")
 vim.opt.rtp:prepend(root)
+local function without_straps_skills(dir)
+  return vim.fn.isdirectory(dir .. "/straps/skills") == 0
+end
+vim.o.rtp = table.concat(vim.tbl_filter(without_straps_skills, vim.opt.rtp:get()), ",")
+vim.o.packpath = ""
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
 
 local tmp = vim.fn.tempname()
@@ -81,7 +89,7 @@ write(user_agents .. "/blankgap/SKILL.md",
 write(user_agents .. "/blankend/SKILL.md", "---\nname: blankend\ndescription: only line\n\nlicense: MIT\n---\nx\n")
 write(user_agents .. "/longbody/SKILL.md", "# Heading, no frontmatter\n" .. ("text\n"):rep(500))
 write(user_agents .. "/ctldesc/SKILL.md", "---\nname: ctldesc\ndescription: Bell\7and escape\27here.\n---\nx\n")
-write(user_agents .. "/longfront/SKILL.md", "---\nname: longfront\ndescription: Long.\n" .. ("k: v\n"):rep(400) .. "---\nx\n")
+write(user_agents .. "/longfront/SKILL.md", "---\nname: longfront\ndescription: Long.\n" .. ("k: v\n"):rep(397) .. "---\nx\n")
 write(user_agents .. "/fitfront/SKILL.md", "---\nname: fitfront\ndescription: Fits.\n" .. ("k: v\n"):rep(396) .. "---\nx\n")
 write(user_agents .. "/ctl\nchar/SKILL.md", skill_md("ctlchar", "Control character in path."))
 write(user_agents .. "/selflink/real.md", "---\nname: selflink\ndescription: SKILL.md is a symlink.\n---\nSelf body.\n")
@@ -89,6 +97,9 @@ assert(vim.uv.fs_symlink(user_agents .. "/selflink/real.md", user_agents .. "/se
 write(user_agents .. "/frontonly/SKILL.md", "---\nname: frontonly\ndescription: Body is empty.\n---")
 write(user_agents .. "/notfile/SKILL.md/inner.txt", "SKILL.md is a directory here\n")
 assert(vim.uv.fs_symlink(user_agents .. "/plain", user_agents .. "/zz_plain_alias"))
+write(tmp .. "/ctltarget/SKILL.md", "---\ndescription: Reached through a link with a newline.\n---\nx\n")
+assert(vim.uv.fs_symlink(tmp .. "/ctltarget", user_agents .. "/link\nname"))
+write(user_agents .. "/escname/SKILL.md", skill_md("esc\27[31mred", "Escape in name."))
 write(user_agents .. "/README.md", "not a skill directory\n")
 write(user_agents .. "/nosk/notes.md", "directory without SKILL.md\n")
 
@@ -249,7 +260,7 @@ describe("skips and diagnostics", function()
   end)
   it("skips a frontmatter longer than 400 lines, saying so", function()
     assert.is_nil(found.skills.longfront)
-    assert.is_true(has_diag(found, "longfront/SKILL.md: frontmatter longer than 400 lines; skipped"))
+    assert.is_true(has_diag(found, "longfront/SKILL.md: frontmatter longer than 400 lines or 64 KiB; skipped"))
   end)
   it("reports a long file without frontmatter as having no frontmatter", function()
     assert.is_nil(found.skills.longbody)
@@ -263,8 +274,13 @@ describe("skips and diagnostics", function()
     assert.is_nil(found.skills.ctlchar)
     assert.is_true(has_diag(found, vim.inspect(user_agents .. "/ctl\nchar/SKILL.md")
       .. ": path contains a control character; skipped"))
+  end)
+  it("escapes control characters from directory names and frontmatter names in diagnostics", function()
+    assert.is_true(has_diag(found, "missing name; using directory name link\\nname"))
+    assert.is_true(has_diag(found, "name link\\nname has characters outside [A-Za-z0-9_-]; skipped"))
+    assert.is_true(has_diag(found, "name esc\\27[31mred has characters outside [A-Za-z0-9_-]; skipped"))
     for _, d in ipairs(found.diagnostics) do
-      assert.is_nil(d:find("\n", 1, true))
+      assert.is_nil(d:find("%c"), vim.inspect(d))
     end
   end)
   it("reports config lists of the wrong type and bad entries", function()
@@ -568,5 +584,188 @@ describe(":checkhealth straps", function()
     assert.is_not_nil(find("ok", "0 skills discovered"))
     assert.is_not_nil(find("warn", "fn.discover_skills returned 2 malformed entries"))
     assert.is_nil(find("info", "x: "))
+  end)
+end)
+
+describe("runtimepath roots", function()
+  local rtp_a, rtp_b = tmp .. "/rtp_a", tmp .. "/rtp_b"
+  write(rtp_a .. "/straps/skills/rtp_only/SKILL.md", skill_md("rtp_only", "Runtimepath A version."))
+  write(rtp_b .. "/straps/skills/rtp_only/SKILL.md", skill_md("rtp_only", "Runtimepath B version."))
+  write(rtp_a .. "/straps/skills/plain/SKILL.md", skill_md("plain", "Runtimepath plain."))
+  write(user_config .. "/cfg_only/SKILL.md", skill_md("cfg_only", "Config root version."))
+  assert(vim.uv.fs_symlink(rtp_a, tmp .. "/rtp_a_link"))
+  vim.fn.mkdir(tmp .. "/alias", "p")
+  assert(vim.uv.fs_symlink(rtp_b, tmp .. "/alias/after"))
+  assert(vim.uv.fs_symlink(tmp .. "/xdg_config", tmp .. "/xdg_config_link"))
+  local after_a, after_b = rtp_a .. "/after", rtp_b .. "/after"
+  write(after_a .. "/straps/skills/rtp_only/SKILL.md", skill_md("rtp_only", "After A version."))
+  write(after_b .. "/straps/skills/rtp_only/SKILL.md", skill_md("rtp_only", "After B version."))
+  local saved_rtp = vim.o.rtp
+  local function with_rtp(dirs, settings)
+    vim.o.rtp = table.concat(dirs, ",") .. "," .. saved_rtp
+    local ok, found = pcall(with, settings or {}, discover)
+    vim.o.rtp = saved_rtp
+    assert(ok, found)
+    return found
+  end
+  local function shadow_diags(found)
+    local n = 0
+    for _, d in ipairs(found.diagnostics) do
+      if d:find("^skill rtp_only: ") then n = n + 1 end
+    end
+    return n
+  end
+
+  it("discovers a skill under straps/skills in a runtimepath directory", function()
+    local found = with_rtp({ rtp_a })
+    assert.are.equal(rtp_a .. "/straps/skills/rtp_only/SKILL.md", found.skills.rtp_only.path)
+  end)
+  it("the earliest runtimepath entry wins, with one shadow diagnostic", function()
+    local found = with_rtp({ rtp_a, rtp_b })
+    assert.are.equal("Runtimepath A version.", found.skills.rtp_only.description)
+    assert.is_true(has_diag(found, "skill rtp_only: " .. rtp_a .. "/straps/skills/rtp_only/SKILL.md shadows "
+      .. rtp_b .. "/straps/skills/rtp_only/SKILL.md"))
+    assert.are.equal(1, shadow_diags(found))
+  end)
+  it("a symlinked duplicate runtimepath entry is scanned once", function()
+    local found = with_rtp({ rtp_a, rtp_b, tmp .. "/rtp_a_link" })
+    assert.are.equal("Runtimepath A version.", found.skills.rtp_only.description)
+    assert.are.equal(1, shadow_diags(found))
+    assert.is_false(has_diag(found, "skill rtp_only: " .. rtp_b .. "/straps/skills/rtp_only/SKILL.md shadows"))
+  end)
+  it("a user root skill of the same name beats a runtimepath skill", function()
+    local found = with_rtp({ rtp_a })
+    assert.are.equal("Plain description.", found.skills.plain.description)
+    assert.is_true(has_diag(found, "skill plain: " .. user_agents .. "/plain/SKILL.md shadows "
+      .. rtp_a .. "/straps/skills/plain/SKILL.md"))
+  end)
+  it("config.skill_roots keeps runtimepath roots and drops stdpath('config') even on the runtimepath", function()
+    local cfg = vim.fn.stdpath("config")
+    local found = with_rtp({ cfg, rtp_a }, { skill_roots = {} })
+    assert.is_not_nil(found.skills.rtp_only)
+    assert.is_nil(found.skills.cfg_only)
+    local default = with_rtp({ cfg, rtp_a })
+    assert.are.equal(user_config .. "/cfg_only/SKILL.md", default.skills.cfg_only.path)
+  end)
+  it("an after/ runtimepath entry beats every non-after runtimepath entry", function()
+    local found = with_rtp({ rtp_a, rtp_b, after_a })
+    assert.are.equal("After A version.", found.skills.rtp_only.description)
+  end)
+  it("the later of two after/ runtimepath entries wins", function()
+    local found = with_rtp({ rtp_a, after_a, after_b })
+    assert.are.equal("After B version.", found.skills.rtp_only.description)
+  end)
+  it("a user root skill of the same name beats an after/ runtimepath skill", function()
+    write(after_a .. "/straps/skills/plain/SKILL.md", skill_md("plain", "After plain."))
+    local found = with_rtp({ after_a })
+    assert.are.equal("Plain description.", found.skills.plain.description)
+  end)
+  it("a skill found through a symlinked runtimepath entry reports its resolved path", function()
+    local found = with_rtp({ tmp .. "/rtp_a_link" })
+    assert.are.equal(rtp_a .. "/straps/skills/rtp_only/SKILL.md", found.skills.rtp_only.path)
+  end)
+  it("a directory reached through both an after/ entry and an ordinary entry counts as after/", function()
+    local found = with_rtp({ rtp_a, rtp_b, tmp .. "/alias/after" })
+    assert.are.equal("Runtimepath B version.", found.skills.rtp_only.description)
+  end)
+  it("skips stdpath('config')/straps/skills when stdpath('config') is reached through a symlink", function()
+    local saved = vim.env.XDG_CONFIG_HOME
+    vim.env.XDG_CONFIG_HOME = tmp .. "/xdg_config_link"
+    local ok, found = pcall(with_rtp, { tmp .. "/xdg_config_link/nvim", rtp_a }, { skill_roots = {} })
+    vim.env.XDG_CONFIG_HOME = saved
+    assert(ok, found)
+    assert.is_not_nil(found.skills.rtp_only)
+    assert.is_nil(found.skills.cfg_only)
+  end)
+  it("an after/ alias in the middle of the runtimepath still makes its directory after/", function()
+    local found = with_rtp({ rtp_a, tmp .. "/alias/after", rtp_b })
+    assert.are.equal("Runtimepath B version.", found.skills.rtp_only.description)
+  end)
+  it("an entry below a directory named after is not an after/ entry", function()
+    write(tmp .. "/after/plug/straps/skills/rtp_only/SKILL.md", skill_md("rtp_only", "Plug under after."))
+    local found = with_rtp({ rtp_a, tmp .. "/after/plug" })
+    assert.are.equal("Runtimepath A version.", found.skills.rtp_only.description)
+  end)
+  it("a bare relative after entry is an after/ entry", function()
+    local base = tmp .. "/relbase"
+    write(base .. "/a/straps/skills/rtp_only/SKILL.md", skill_md("rtp_only", "Relative a."))
+    write(base .. "/after/straps/skills/rtp_only/SKILL.md", skill_md("rtp_only", "Relative after."))
+    local cwd = vim.fn.getcwd()
+    vim.cmd.cd(base)
+    local ok, found = pcall(with_rtp, { "a", "after" })
+    vim.cmd.cd(cwd)
+    assert(ok, found)
+    assert.are.equal("Relative after.", found.skills.rtp_only.description)
+  end)
+  it("keeps a 256-character name with a spec diagnostic and skips a 257-character name, saying so", function()
+    local long = tmp .. "/rtp_longname"
+    local kept, skipped = ("k"):rep(256), ("n"):rep(257)
+    write(long .. "/straps/skills/keptname/SKILL.md", skill_md(kept, "Kept name."))
+    write(long .. "/straps/skills/longname/SKILL.md", skill_md(skipped, "Long name."))
+    local found = with_rtp({ long })
+    assert.are.equal("Kept name.", found.skills[kept].description)
+    assert.is_true(has_diag(found, "name " .. kept .. " breaks the spec"))
+    assert.is_nil(found.skills[skipped])
+    assert.is_true(has_diag(found, ("n"):rep(64) .. "... is longer than 256 characters; skipped"))
+  end)
+  it("loads a 65536-byte file whose closing line has no final newline", function()
+    local edge = tmp .. "/rtp_exact"
+    local head = "---\nname: exactsize\ndescription: "
+    write(edge .. "/straps/skills/exactsize/SKILL.md", head .. ("x"):rep(65536 - #head - 4) .. "\n---")
+    local found = with_rtp({ edge })
+    assert.are.equal(65536, vim.fn.getfsize(edge .. "/straps/skills/exactsize/SKILL.md"))
+    assert.is_not_nil(found.skills.exactsize)
+  end)
+  it("reports no frontmatter for a file whose first line exceeds 64 KiB", function()
+    local edge = tmp .. "/rtp_wideline"
+    write(edge .. "/straps/skills/wideline/SKILL.md", ("w"):rep(70000) .. "\n")
+    local found = with_rtp({ edge })
+    assert.is_nil(found.skills.wideline)
+    assert.is_true(has_diag(found, "wideline/SKILL.md: no YAML frontmatter"))
+  end)
+  it("keeps a description of exactly 1024 characters and one of 600 two-byte characters", function()
+    local edge = tmp .. "/rtp_edge"
+    write(edge .. "/straps/skills/edge_exact/SKILL.md", skill_md("edge_exact", ("e"):rep(1024)))
+    write(edge .. "/straps/skills/accents/SKILL.md", skill_md("accents", ("é"):rep(600)))
+    local found = with_rtp({ edge })
+    assert.are.equal(("e"):rep(1024), found.skills.edge_exact.description)
+    assert.are.equal(("é"):rep(600), found.skills.accents.description)
+    assert.is_false(has_diag(found, "truncated"))
+  end)
+  it("truncates a multibyte description on a character boundary", function()
+    local multi = tmp .. "/rtp_multi"
+    write(multi .. "/straps/skills/multi/SKILL.md", skill_md("multi", ("a"):rep(1023) .. ("é"):rep(10)))
+    local found = with_rtp({ multi })
+    assert.are.equal(("a"):rep(1023) .. "é", found.skills.multi.description)
+  end)
+  it("loads a skill whose frontmatter closes early and whose body exceeds 64 KiB", function()
+    local big = tmp .. "/rtp_bigbody"
+    write(big .. "/straps/skills/bigbody/SKILL.md", skill_md("bigbody", "Big body.", ("b"):rep(70000) .. "\n"))
+    local found = with_rtp({ big })
+    assert.are.equal("Big body.", found.skills.bigbody.description)
+  end)
+  it("skips a frontmatter whose closing line crosses byte 65536", function()
+    local edge = tmp .. "/rtp_cross"
+    local head = "---\nname: cross\ndescription: "
+    local filler = ("x"):rep(65536 - #head - 4)
+    write(edge .. "/straps/skills/cross/SKILL.md", head .. filler .. "\n---xyz\n---\nBody.\n")
+    local found = with_rtp({ edge })
+    assert.is_nil(found.skills.cross)
+    assert.is_true(has_diag(found, "cross/SKILL.md: frontmatter longer than 400 lines or 64 KiB; skipped"))
+  end)
+  it("truncates a description past 1024 characters, saying so", function()
+    local long = tmp .. "/rtp_long"
+    write(long .. "/straps/skills/wordy/SKILL.md", skill_md("wordy", ("d"):rep(1100)))
+    local found = with_rtp({ long })
+    assert.are.equal(("d"):rep(1024), found.skills.wordy.description)
+    assert.is_true(has_diag(found, "wordy/SKILL.md: description is longer than the spec's 1024 characters; truncated"))
+  end)
+  it("skips a frontmatter that does not close within 64 KiB", function()
+    local huge = tmp .. "/rtp_huge"
+    local text = "---\nname: huge\ndescription: " .. ("x"):rep(70000) .. "\n---\nBody.\n"
+    write(huge .. "/straps/skills/huge/SKILL.md", text)
+    local found = with_rtp({ huge })
+    assert.is_nil(found.skills.huge)
+    assert.is_true(has_diag(found, "huge/SKILL.md: frontmatter longer than 400 lines or 64 KiB; skipped"))
   end)
 end)

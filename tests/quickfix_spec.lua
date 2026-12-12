@@ -680,3 +680,78 @@ it("grep does not open the findings list by default; open=true opens it without 
   assert.are.equal(swin, vim.api.nvim_get_current_win())
   vim.cmd("only")
 end)
+
+local function enclosing_dir()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  write_file(dir .. "/m.lua", table.concat({
+    "local M = {}",
+    "",
+    "local function alpha()",
+    "  local x = ENC_NEEDLE",
+    "  return x",
+    "end",
+    "",
+    "function M.beta()",
+    "  return ENC_NEEDLE",
+    "end",
+    "",
+    "local top = ENC_NEEDLE",
+    "local function ENC_NEEDLE_fn()",
+    "end",
+    "return M",
+  }, "\n") .. "\n")
+  write_file(dir .. "/plain.txt", "ENC_NEEDLE in text\n")
+  return dir
+end
+
+it("grep appends the enclosing function to match lines by default", function()
+  local dir = enclosing_dir()
+  local out = grep({ pattern = "ENC_NEEDLE", path = dir })
+  assert.truthy(out:find("m.lua:4:  local x = ENC_NEEDLE  [in function alpha L3-6]", 1, true), out)
+  assert.truthy(out:find("m.lua:9:  return ENC_NEEDLE  [in function M.beta L8-10]", 1, true), out)
+  assert.truthy(out:find("m.lua:12:local top = ENC_NEEDLE", 1, true), out)
+  assert.falsy(out:find("local top = ENC_NEEDLE  [", 1, true), out)
+  assert.truthy(out:find("m.lua:13:local function ENC_NEEDLE_fn()", 1, true), out)
+  assert.falsy(out:find("ENC_NEEDLE_fn()  [", 1, true), out)
+  assert.truthy(out:find("plain.txt:1:ENC_NEEDLE in text", 1, true), out)
+  assert.falsy(out:find("plain.txt:1:ENC_NEEDLE in text  [", 1, true), out)
+end)
+
+it("grep enclosing leaves context lines and findings text unannotated", function()
+  local dir = enclosing_dir()
+  vim.fn.setqflist({}, "r")
+  local out = grep({ pattern = "local x = ENC_NEEDLE", path = dir, context = 1 })
+  assert.truthy(out:find("m.lua-5-  return x", 1, true), out)
+  assert.falsy(out:find("return x  [in", 1, true), out)
+  local items = vim.fn.getqflist()
+  assert.are.equal(1, #items)
+  assert.are.equal("  local x = ENC_NEEDLE", items[1].text)
+end)
+
+it("grep on a single file names the file, annotates it, and fills the findings list", function()
+  local dir = enclosing_dir()
+  vim.fn.setqflist({}, "r")
+  local out = grep({ pattern = "local x = ENC_NEEDLE", path = dir .. "/m.lua" })
+  assert.truthy(out:find("m.lua:4:  local x = ENC_NEEDLE  [in function alpha L3-6]", 1, true), out)
+  assert.are.equal(1, #vim.fn.getqflist())
+end)
+
+it("grep enclosing=false returns the raw matches", function()
+  local dir = enclosing_dir()
+  local out = grep({ pattern = "ENC_NEEDLE", path = dir, enclosing = false })
+  assert.truthy(out:find("m.lua:4:  local x = ENC_NEEDLE", 1, true), out)
+  assert.falsy(out:find("[in ", 1, true), out)
+end)
+
+it("grep enclosing covers only the first 50 files with matches and says so", function()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  for i = 1, 51 do
+    write_file(("%s/f%02d.lua"):format(dir, i), "local function f()\n  return CAP_NEEDLE\nend\n")
+  end
+  local out = grep({ pattern = "CAP_NEEDLE", path = dir })
+  local _, annotated = out:gsub("%[in function f L1%-3%]", "")
+  assert.are.equal(50, annotated)
+  assert.truthy(out:find("[enclosing symbols shown for at most the first 50 files with matches, starting none after 500 ms]", 1, true), out)
+end)

@@ -102,6 +102,7 @@ end
 local function may_prompt(name, input, ctx)
   local reg = registry()
   if not reg.child_permission(name, input, ctx) then return false end
+  if reg.gated_confirm_unprompted(ctx) then return false end
   if reg.try_call("fn.readonly_policy", name, input) then return false end
   local cap = reg.try_call("fn.capability", name, input)
   local ok, allowed = pcall(reg.granted, ctx.bufnr)

@@ -761,8 +761,10 @@ function M.register_hooks()
   define({
     name = "hook.after_write",
     kind = "hook",
-    doc = "Called as (path, ctx) after write_file, edit_file, or patch_file"
-      .. " completes. If it"
+    doc = "Called as (path, ctx) after write_file, edit_file or patch_file completes, after format"
+      .. " changes a file, and for each buffer in the LSP WorkspaceEdit that fix_diagnostic, code_action,"
+      .. " rename_symbol or move_file(s)/delete_file(s) apply (not bulk_replace, undo_edit, or edits a"
+      .. " server makes through workspace/executeCommand). If it"
       .. " returns a string, that string is appended to the tool result the"
       .. " agent sees. The default requests ERROR/WARN diagnostics from attached"
       .. " language servers that support pull diagnostics. Push diagnostics do"

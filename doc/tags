@@ -23,6 +23,7 @@
 :StrapsModel	straps.txt	/*:StrapsModel*
 :StrapsOutline	straps.txt	/*:StrapsOutline*
 :StrapsPermission	straps.txt	/*:StrapsPermission*
+:StrapsPromote	straps.txt	/*:StrapsPromote*
 :StrapsProvider	straps.txt	/*:StrapsProvider*
 :StrapsRegistry	straps.txt	/*:StrapsRegistry*
 :StrapsRename	straps.txt	/*:StrapsRename*
@@ -34,9 +35,12 @@
 :StrapsSteer	straps.txt	/*:StrapsSteer*
 :StrapsStop	straps.txt	/*:StrapsStop*
 :StrapsTaskReset	straps.txt	/*:StrapsTaskReset*
+StrapsBlocked	straps.txt	/*StrapsBlocked*
 StrapsRunEnd	straps.txt	/*StrapsRunEnd*
 StrapsRunStart	straps.txt	/*StrapsRunStart*
+StrapsSessionClosed	straps.txt	/*StrapsSessionClosed*
 StrapsStatusChanged	straps.txt	/*StrapsStatusChanged*
+StrapsUnblocked	straps.txt	/*StrapsUnblocked*
 b:straps_run_reason	straps.txt	/*b:straps_run_reason*
 b:straps_status	straps.txt	/*b:straps_status*
 context_retrieve	straps.txt	/*context_retrieve*
@@ -93,6 +97,7 @@ hook.after_write	straps.txt	/*hook.after_write*
 hook.before_tool	straps.txt	/*hook.before_tool*
 hook.confirm	straps.txt	/*hook.confirm*
 hook.guard	straps.txt	/*hook.guard*
+hook.on_define	straps.txt	/*hook.on_define*
 hook.on_file_result	straps.txt	/*hook.on_file_result*
 hook.on_progress	straps.txt	/*hook.on_progress*
 hook.on_run_end	straps.txt	/*hook.on_run_end*
@@ -135,6 +140,7 @@ straps-skills	straps.txt	/*straps-skills*
 straps-steering	straps.txt	/*straps-steering*
 straps-subagents	straps.txt	/*straps-subagents*
 straps-subprocesses	straps.txt	/*straps-subprocesses*
+straps-tabular	straps.txt	/*straps-tabular*
 straps-tools	straps.txt	/*straps-tools*
 straps-watch-agent-tool	straps.txt	/*straps-watch-agent-tool*
 straps.nvim	straps.txt	/*straps.nvim*

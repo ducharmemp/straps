@@ -902,21 +902,26 @@ end
     name = "tool.watch_agent",
     kind = "tool",
     doc = "Subscribe to another straps agent session's lifecycle, so you hear"
-      .. " when it starts a run, ends a run, or its buffer closes. When a"
-      .. " watched event fires, a `[straps] watched agent <label> (buffer N):"
-      .. " <event>` notice arrives in this session: as steering if you are"
-      .. " running (a spawn_wait in progress returns early to let it through),"
-      .. " and, when you are idle and wake is true, it STARTS your run so you"
-      .. " can act on it. A watch fires once and is then removed; call"
-      .. " watch_agent again to keep watching. A stopped run (by the user, its"
-      .. " parent's stop, or a spawn_wait timeout) never notifies, and the watch"
+      .. " when it starts a run, ends a run, starts waiting on the user, or its"
+      .. " buffer closes. When a watched event fires, a `[straps] watched agent"
+      .. " <label> (buffer N): <event>` notice arrives in this session: as"
+      .. " steering if you are running (a spawn_wait in progress returns early"
+      .. " to let it through), and, when you are idle and wake is true, it"
+      .. " STARTS your run so you can act on it, except for blocked, which never"
+      .. " starts your run. blocked fires when the session starts waiting on the"
+      .. " user for a permission, consent or question answer (only for prompts"
+      .. " that go through straps.attention). A watch fires once, on its first"
+      .. " matching event, and is then removed with all its events, so a"
+      .. " blocked event also ends a run_end watch; call watch_agent again to"
+      .. " keep watching. A stopped run (by the user, its parent's stop, or a"
+      .. " spawn_wait timeout) never notifies, and the watch"
       .. " stays armed. Wakes are capped per session by"
       .. " config.watch_wake_limit until the user sends to it, and none happen"
       .. " after the user stops this session or while the user has unsent text"
       .. " in its prompt; the notice is then appended without starting a run."
       .. " Parameters: to (required) — the session's buffer number as digits,"
-      .. " or \"parent\"; events (optional) — any of run_start, run_end, closed"
-      .. " (default run_end and closed); wake (optional, default true). Readonly"
+      .. " or \"parent\"; events (optional) — any of run_start, run_end, blocked,"
+      .. " closed (default run_end and closed); wake (optional, default true). Readonly"
       .. " and allow-gated sessions may watch any agent without a grant.",
     input_schema = {
       type = "object",
@@ -924,10 +929,13 @@ end
         to = { type = "string", description = "Session to watch: a buffer number as digits, or \"parent\"." },
         events = {
           type = "array",
-          items = { type = "string", enum = { "run_start", "run_end", "closed" } },
+          items = { type = "string", enum = { "run_start", "run_end", "blocked", "closed" } },
           description = "Events to watch (default run_end and closed).",
         },
-        wake = { type = "boolean", description = "Start this session's run when idle (default true)." },
+        wake = {
+          type = "boolean",
+          description = "Start this session's run when idle (default true); a blocked event never starts it.",
+        },
       },
       required = { "to" },
     },
@@ -962,17 +970,17 @@ return function(input, ctx)
   end
   if target == me then error("watch_agent: that is this session", 0) end
 
-  local known = { run_start = true, run_end = true, closed = true }
+  local known = { run_start = true, run_end = true, blocked = true, closed = true }
   local events = input.events
   if events == nil then
     events = { "run_end", "closed" }
   elseif type(events) ~= "table" or #events == 0 then
-    error("watch_agent: events must be a non-empty array of run_start, run_end, closed", 0)
+    error("watch_agent: events must be a non-empty array of run_start, run_end, blocked, closed", 0)
   end
   local seen, list = {}, {}
   for _, e in ipairs(events) do
     if not known[e] then
-      error(("watch_agent: unknown event %q (run_start, run_end, closed)"):format(tostring(e)), 0)
+      error(("watch_agent: unknown event %q (run_start, run_end, blocked, closed)"):format(tostring(e)), 0)
     end
     if not seen[e] then seen[e] = true; list[#list + 1] = e end
   end
@@ -985,9 +993,15 @@ return function(input, ctx)
 
   local label = "buffer " .. tostring(target)
   pcall(function() label = require("straps.ui").session_label(target) end)
+  local how = "an event never starts this session's run"
+  if wake and not (seen.blocked and #list == 1) then
+    how = "an event starts this session's run if it is idle"
+    if seen.blocked then
+      how = "an event other than blocked starts this session's run if it is idle; a blocked event never starts it"
+    end
+  end
   return ("watching %s (buffer %d) for %s; fires once, then call watch_agent again to keep watching; %s")
-    :format(label, target, table.concat(list, ", "),
-      wake and "an event starts this session's run if it is idle" or "an event never starts this session's run")
+    :format(label, target, table.concat(list, ", "), how)
 end
 ]==],
   })
@@ -1036,16 +1050,14 @@ end
   })
 end
 
--- Lifecycle events reach fn.notify_watchers from autocmds. The autocmds fire
--- inside the TARGET's run (its registry scope active), so the dispatcher
--- resolves the global entry: a session must not decide delivery for its
--- watchers by shadowing the notifier.
-local function dispatch_watch(target, event, reason, cancelled)
+local function dispatch_watch(target, event, reason, cancelled, snapshot)
   local registry = require("straps.registry")
   local prev = registry.set_active_scope(nil)
-  pcall(registry.try_call, "fn.notify_watchers", target, event, reason, cancelled)
+  pcall(registry.try_call, "fn.notify_watchers", target, event, reason, cancelled, snapshot)
   registry.set_active_scope(prev)
 end
+
+local closing = {}
 
 local function install_watch_autocmds()
   local group = vim.api.nvim_create_augroup("straps_watch", { clear = true })
@@ -1065,17 +1077,35 @@ local function install_watch_autocmds()
       if type(d.bufnr) == "number" then dispatch_watch(d.bufnr, "run_end", d.reason, d.cancelled) end
     end,
   })
-  -- BufUnload covers :bdelete and :bwipeout alike and fires while b: variables
-  -- are still readable; :bdelete then clears them, so a later wipeout of the
-  -- unloaded buffer has no watchers left to notify.
+  vim.api.nvim_create_autocmd("User", {
+    group = group,
+    pattern = "StrapsBlocked",
+    callback = function(args)
+      local d = args.data or {}
+      if type(d.bufnr) == "number" then dispatch_watch(d.bufnr, "blocked", d.kind) end
+    end,
+  })
   vim.api.nvim_create_autocmd("BufUnload", {
     group = group,
     callback = function(args)
-      if vim.v.exiting ~= vim.NIL then return end
+      local ok, session = pcall(function() return vim.b[args.buf].straps_session end)
+      if not ok or session ~= true then return end
       local watchers
       pcall(function() watchers = vim.b[args.buf].straps_watchers end)
-      if type(watchers) ~= "table" or next(watchers) == nil then return end
-      dispatch_watch(args.buf, "closed")
+      local label = "buffer " .. tostring(args.buf)
+      pcall(function() label = require("straps.ui").session_label(args.buf) end)
+      closing[args.buf] = { watchers = type(watchers) == "table" and watchers or nil, label = label }
+    end,
+  })
+  vim.api.nvim_create_autocmd("User", {
+    group = group,
+    pattern = "StrapsSessionClosed",
+    callback = function(args)
+      local d = args.data or {}
+      if type(d.bufnr) ~= "number" then return end
+      local snapshot = closing[d.bufnr]
+      closing[d.bufnr] = nil
+      dispatch_watch(d.bufnr, "closed", nil, nil, snapshot)
     end,
   })
 end
@@ -1458,24 +1488,38 @@ end
     kind = "fn",
     doc = "Deliver a lifecycle event of session `target` to the sessions"
       .. " watching it (tool.watch_agent). Called as (target, event, reason,"
-      .. " cancelled) from the StrapsRunStart / StrapsRunEnd User autocmds and"
-      .. " BufUnload, always resolved globally. event is run_start, run_end or"
-      .. " closed. A run_end that was cancelled (reason 'cancelled' or a stopped"
-      .. " run) is not delivered and leaves the watches armed. Each matching"
+      .. " cancelled, snapshot) from the StrapsRunStart, StrapsRunEnd,"
+      .. " StrapsBlocked and StrapsSessionClosed User autocmds, always resolved"
+      .. " globally. event is run_start, run_end, blocked (reason is the wait"
+      .. " kind) or closed. closed is dispatched from a scheduled callback after"
+      .. " the buffer unloads, with snapshot = { watchers, label } taken at"
+      .. " BufUnload: when b:straps_session on the target no longer reads true"
+      .. " (wiped, or cleared by :bdelete) the snapshot's watchers are used and"
+      .. " nothing is written back; otherwise the live b:straps_watchers is"
+      .. " used. A redefinition that ignores snapshot delivers no closed after"
+      .. " :bdelete or :bwipeout. A run_end that was cancelled (reason"
+      .. " 'cancelled' or a stopped run) is not delivered and leaves the watches armed. Each matching"
       .. " watch is removed (one-shot) and gets a `[straps] watched agent"
       .. " <label> (buffer N): <event>` notice, under the watcher's registry"
       .. " scope: steering if the watcher is running; if it is idle and its"
-      .. " watch has wake = true, the notice is queued and its run is started,"
+      .. " watch has wake = true and the event is not blocked (a redefinition"
+      .. " must keep that exception), the notice is queued and its run is started,"
       .. " unless the user stopped that session, its trailing prompt holds"
       .. " unsent text, or it has used config.watch_wake_limit wakes since the"
       .. " user last sent to it, in which case the notice is appended without a"
       .. " start. Returns the number of watchers notified.",
     source = [==[
-return function(target, event, reason, cancelled)
+return function(target, event, reason, cancelled, snapshot)
   if type(target) ~= "number" then return 0 end
   if event == "run_end" and (reason == "cancelled" or cancelled) then return 0 end
+  local ok_session, session = pcall(function() return vim.b[target].straps_session end)
+  local live = ok_session and session == true
   local watchers
-  pcall(function() watchers = vim.b[target].straps_watchers end)
+  if live then
+    pcall(function() watchers = vim.b[target].straps_watchers end)
+  elseif type(snapshot) == "table" then
+    watchers = snapshot.watchers
+  end
   if type(watchers) ~= "table" then return 0 end
 
   local due, kept = {}, {}
@@ -1486,17 +1530,27 @@ return function(target, event, reason, cancelled)
         if e == event then match = true break end
       end
     end
-    if match then due[#due + 1] = { bufnr = tonumber(key), wake = w.wake ~= false } else kept[key] = w end
+    if match then
+      due[#due + 1] = { bufnr = tonumber(key), wake = w.wake ~= false and event ~= "blocked" }
+    else
+      kept[key] = w
+    end
   end
   if #due == 0 then return 0 end
-  if event ~= "closed" then
+  if live then
     pcall(function() vim.b[target].straps_watchers = next(kept) and kept or nil end)
   end
 
   local label = "buffer " .. tostring(target)
-  pcall(function() label = require("straps.ui").session_label(target) end)
+  if not pcall(function() label = require("straps.ui").session_label(target) end)
+    and type(snapshot) == "table" and type(snapshot.label) == "string" then
+    label = snapshot.label
+  end
   local what = event
   if event == "run_end" and reason ~= nil then what = ("run_end (%s)"):format(tostring(reason)) end
+  if event == "blocked" then
+    what = ("blocked (%s): it started waiting on the user"):format(tostring(reason or "unknown"))
+  end
   local notice = ("[straps] watched agent %s (buffer %d): %s. This watch has fired and is removed;"
     .. " call watch_agent again to keep watching."):format(label, target, what)
 

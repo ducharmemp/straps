@@ -365,9 +365,6 @@ end)
 -- ------------------------------------------------ spawn_wait claim and dedupe
 
 it("spawn_wait claims its children and drops their queued notices", function()
-  -- The parent is mid-run with three notices queued: two for children it is
-  -- about to collect, one for a child of another session. spawn_wait must drop
-  -- only the first two, and claim only its own children.
   local parent = state.new_session()
   local mine_a = child_of(parent, "A")
   local mine_b = child_of(parent, "B")
@@ -397,8 +394,7 @@ it("spawn_wait claims its children and drops their queued notices", function()
     bufnr = parent,
     await = function(start)
       if claimed_in_wait == nil then
-        claimed_in_wait = { vim.b[mine_a].straps_spawn_claimed, vim.b[mine_b].straps_spawn_claimed,
-          vim.b[stranger].straps_spawn_claimed }
+        claimed_in_wait = { vim.b[mine_a].straps_spawn_claimed, vim.b[mine_b].straps_spawn_claimed }
       end
       local resolved = false
       start(function(...)
@@ -415,8 +411,13 @@ it("spawn_wait claims its children and drops their queued notices", function()
       return coroutine.yield()
     end,
   }
+  local queued = vim.deepcopy(vim.b[parent].straps_steering)
+  local refused, refusal = pcall(registry.call, "tool.spawn_wait", { buffers = { mine_a, stranger } }, ctx)
+  assert(not refused and tostring(refusal):find("spawn_wait: invalid child handle", 1, true), tostring(refusal))
+  assert(vim.b[mine_a].straps_spawn_claimed == nil and vim.b[stranger].straps_spawn_claimed == nil, "a refused wait claims nothing")
+  assert(vim.deep_equal(queued, vim.b[parent].straps_steering), "a refused wait drops no notice")
   co = coroutine.create(function()
-    out = registry.call("tool.spawn_wait", { buffers = { mine_a, mine_b, stranger } }, ctx)
+    out = registry.call("tool.spawn_wait", { buffers = { mine_a, mine_b } }, ctx)
     finished = true
   end)
   local ok, err = coroutine.resume(co)
@@ -425,8 +426,6 @@ it("spawn_wait claims its children and drops their queued notices", function()
 
   assert(claimed_in_wait[1] == true, "own child A must be claimed during the wait")
   assert(claimed_in_wait[2] == true, "own child B must be claimed during the wait")
-  assert(claimed_in_wait[3] == nil,
-    "another session's child must NEVER be claimed — that would silence a sibling's notice")
   assert(vim.b[mine_a].straps_spawn_claimed == nil and vim.b[mine_b].straps_spawn_claimed == nil,
     "the result releases every claim, so a later run of the child notifies again")
 

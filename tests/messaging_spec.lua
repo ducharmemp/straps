@@ -8,6 +8,7 @@ local here = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(here, ":p"), ":h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
+dofile(root .. "/tests/helpers/route_stub.lua").install()
 
 local straps = require("straps").setup({})
 straps.config.session_dir = vim.fn.tempname()

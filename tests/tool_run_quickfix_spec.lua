@@ -3,7 +3,9 @@
 -- errorformat.
 --   busted tests/tool_run_quickfix_spec.lua
 -- No network. Runs real (trivial) shell commands and asserts on both the
--- resulting quickfix list and the compact summary the agent sees.
+-- resulting quickfix list and the compact summary the agent sees, including
+-- the signal and timeout annotations and relative paths resolved against the
+-- directory the command ran in.
 
 local here = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(here, ":p"), ":h:h")
@@ -129,4 +131,71 @@ it("caps the summary listing but keeps the full list", function()
   assert(#vim.fn.getqflist() == 120, "full list should have 120 entries")
   assert(out:find("120 more", 1, true) or out:find("more; see the quickfix", 1, true),
     "summary should note the cap: " .. out:sub(-200))
+end)
+
+it("reports the signal that killed the command, and only the timeout for a timed-out run", function()
+  vim.fn.setqflist({}, "f")
+  local signal = run({ command = "kill -USR1 $$", errorformat = EFM, open = false })
+  local timeout = run({ command = "sleep 5", errorformat = EFM, open = false, timeout_ms = 300 })
+  local clean = run({ command = "true", errorformat = EFM, open = false })
+  assert(signal:find("^exit code: 0 %(killed by signal 10%)\n"), signal)
+  assert(timeout:find("^exit code: 0 %(killed: exceeded timeout of 300 ms%)\n"), timeout)
+  assert.is_nil(timeout:find("signal", 1, true))
+  assert(clean:find("^exit code: 0\n"), clean)
+end)
+
+describe("relative paths", function()
+  local base = vim.uv.fs_realpath(tmp)
+  local sub = base .. "/sub"
+  vim.fn.mkdir(sub, "p")
+
+  local function in_tab_cwd(input)
+    local global = vim.fn.getcwd(-1, -1)
+    vim.cmd.cd(base)
+    vim.cmd("tabnew")
+    local tabbuf = vim.api.nvim_get_current_buf()
+    vim.cmd.tcd(sub)
+    vim.fn.setqflist({}, "f")
+    local ok, out = pcall(run, vim.tbl_extend("force", { open = false }, input))
+    local names = vim.tbl_map(function(it) return vim.api.nvim_buf_get_name(it.bufnr) end, vim.fn.getqflist())
+    vim.cmd("tabclose")
+    vim.api.nvim_buf_delete(tabbuf, { force = true })
+    vim.cmd.cd(global)
+    assert(ok, out)
+    return names, out
+  end
+
+  it("resolve against the directory the command ran in, not a tab-local directory", function()
+    local names, out = in_tab_cwd({ command = 'echo "a.c:1:1: pwd=$PWD"', errorformat = EFM })
+    assert.are.same({ base .. "/a.c" }, names, out)
+    assert(out:find("pwd=" .. vim.pesc(base) .. "%f[%s%z]"), out)
+    local listed = out:match("\n(%S+):1:1: pwd=")
+    assert.are.equal(base .. "/a.c", vim.fn.fnamemodify(listed or "", ":p"), out)
+  end)
+
+  it("resolve through a directory the errorformat's own %D reads", function()
+    local other = base .. "/other"
+    vim.fn.mkdir(other, "p")
+    vim.fn.writefile({ "x" }, other .. "/x.c")
+    local names, out = in_tab_cwd({
+      command = "echo \"make: Entering directory '" .. other .. "'\"; echo x.c:2:1: boom",
+      errorformat = "%Dmake: Entering directory '%f'," .. EFM,
+    })
+    vim.fn.delete(other, "rf")
+    assert.are.same({ other .. "/x.c" }, names, out)
+  end)
+
+  it("resolve against the run directory when the errorformat ends in a catch-all", function()
+    local names, out = in_tab_cwd({ command = "echo a.c:1:1: boom", errorformat = EFM .. ",%-G%.%#" })
+    assert.are.same({ base .. "/a.c" }, names, out)
+  end)
+
+  it("resolve against the run directory with the global errorformat", function()
+    local efm = vim.go.errorformat
+    vim.go.errorformat = EFM
+    local ok, names, out = pcall(in_tab_cwd, { command = "echo b.c:3:1: boom" })
+    vim.go.errorformat = efm
+    assert(ok, names)
+    assert.are.same({ base .. "/b.c" }, names, out)
+  end)
 end)

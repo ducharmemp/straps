@@ -56,12 +56,31 @@ local function publish(record)
   publish_root()
 end
 
+local function owns(run_ctx, ctx)
+  local c = ctx
+  for _ = 1, 8 do
+    if type(c) ~= "table" then return false end
+    if c == run_ctx then return true end
+    local parent = rawget(c, "parent_ctx")
+    if parent == nil then
+      local meta = getmetatable(c)
+      parent = type(meta) == "table" and rawget(meta, "__index") or nil
+    end
+    c = parent
+  end
+  return false
+end
+
 local function clear(key)
   local record = records[key]
   if not record then return end
+  local blocked = record.run ~= nil and record.waits ~= nil and next(record.waits) ~= nil
   if record.published then send(record, "clear") end
   records[key] = nil
   publish_root()
+  if blocked then
+    pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "StrapsUnblocked", data = { bufnr = key } })
+  end
 end
 
 function M.start(bufnr, run)
@@ -78,11 +97,15 @@ end
 function M.finish(bufnr, run, reason)
   local record = records[bufnr]
   if not record or record.run ~= run then return end
+  local blocked = next(record.waits) ~= nil
   record.run, record.waits = nil, {}
   serial = serial + 1
   record.finished = serial
   record.state = (run.cancelled or reason == "cancelled") and "idle" or reason == "ok" and "done" or "error"
   publish(record)
+  if blocked then
+    pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "StrapsUnblocked", data = { bufnr = bufnr } })
+  end
 end
 
 function M.permission_wait(bufnr)
@@ -162,7 +185,7 @@ function M.wait(ctx, kind)
   local total = open_total(key)
   local released = false
   local record = records[key]
-  if not record or not record.run or record.run.ctx ~= ctx or stopped then
+  if not record or not record.run or not owns(record.run.ctx, ctx) or stopped then
     if total then redraw_permission(kind) end
     return function()
       if released then return end
@@ -174,9 +197,13 @@ function M.wait(ctx, kind)
   local run = record.run
   serial = serial + 1
   local token = { kind = kind, seq = serial }
+  local first = next(record.waits) == nil
   record.waits[token] = true
   publish(record)
   redraw_permission(kind)
+  if first then
+    pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "StrapsBlocked", data = { bufnr = key, kind = kind } })
+  end
   return function()
     if released then return end
     released = true
@@ -184,6 +211,9 @@ function M.wait(ctx, kind)
     if records[key] == record and record.run == run and record.waits[token] then
       record.waits[token] = nil
       publish(record)
+      if next(record.waits) == nil then
+        pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "StrapsUnblocked", data = { bufnr = key } })
+      end
     end
     redraw_permission(kind)
   end

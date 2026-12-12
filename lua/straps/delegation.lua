@@ -127,8 +127,10 @@ local function route(buf, provider_override)
     definitions = definitions, transport = transport }, credential_hash
 end
 
+M.resolve_route = route
+
 local function resolved(buf, provider)
-  local co = coroutine.create(route)
+  local co = coroutine.create(function(...) return M.resolve_route(...) end)
   local ok, value, digest = coroutine.resume(co, buf, provider)
   if not ok or coroutine.status(co) ~= "dead" then return nil, "spawn: provider route unavailable" end
   return value, nil, digest

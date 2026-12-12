@@ -1,4 +1,4 @@
-local M = {}
+local M = { THRESHOLD = 0.8 }
 local state = require("straps.state")
 local registry = require("straps.registry")
 local provenance = require("straps.provenance")
@@ -101,7 +101,7 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes)
   end
   local ordinary = prepare(req)
   local tokens, limit = account(ordinary, cfg, replay_bytes and ordinary.replay_route and replay_bytes(ordinary))
-  if tokens < limit * 0.8 then return end
+  if tokens < limit * M.THRESHOLD then return end
   if (state.draft_text(bufnr) or "") ~= "" then
     assert(tokens <= limit, "rollover: submit or clear the draft before continuing")
     return
@@ -133,7 +133,7 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes)
   assert(parsed.system == state.parse(bufnr).system, "rollover: successor system changed")
   local candidate = vim.tbl_extend("force", {}, req, { messages = parsed.messages })
   local next_size, next_limit, body = checked(candidate)
-  assert(next_size < next_limit * 0.8, "rollover: successor remains under context pressure")
+  assert(next_size < next_limit * M.THRESHOLD, "rollover: successor remains under context pressure")
   assert(store.commit(bufnr, snap, lines, validate))
   if expected.route == "codex" then body.prompt_cache_key = vim.b[bufnr].straps_codex_session_id end
   return true, function(prepared)
@@ -142,7 +142,7 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes)
     if not prepared then return end
     assert(vim.deep_equal(route(prepared), expected) and vim.deep_equal(prepared.body, body), "rollover: successor request changed")
     local n, max = account(prepared, cfg)
-    assert(n < max * 0.8, "rollover: successor remains under context pressure")
+    assert(n < max * M.THRESHOLD, "rollover: successor remains under context pressure")
   end
 end
 

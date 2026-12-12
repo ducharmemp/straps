@@ -7,7 +7,10 @@
 -- other shell logic, and unrelated commands, must run. Also covers the cwd
 -- the command runs in, the repeat-command nudge, fetch_url failure paths,
 -- glob pattern errors, run_quickfix cwd and stream cap, exact-path buffer
--- lookup in read_file/path_info, and registry_list kind=skill.
+-- lookup in read_file/path_info, registry_list kind=skill, the global cwd
+-- under a tab-local one, the timeout, output-cap and signal annotations
+-- (and no cap note for a run that exited on its own), and loop.lua's
+-- exit_code values for a killed run.
 
 local here = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(here, ":p"), ":h:h")
@@ -138,6 +141,24 @@ it("runs in the editor's working directory", function()
   assert(ok, out)
   assert(out:find("stdout:\n" .. dir .. "\n", 1, true), "pwd was not " .. dir .. ": " .. out)
   assert(dir ~= vim.uv.cwd(), "test needs the process cwd to differ from the stubbed getcwd")
+end)
+
+it("runs in the global working directory, not a tab-local one", function()
+  local base = vim.fn.tempname()
+  vim.fn.mkdir(base .. "/sub", "p")
+  base = vim.uv.fs_realpath(base)
+  local saved = vim.fn.getcwd(-1, -1)
+  vim.cmd.cd(base)
+  vim.cmd("tabnew")
+  local tabbuf = vim.api.nvim_get_current_buf()
+  vim.cmd.tcd(base .. "/sub")
+  local ok, out = pcall(bash, "pwd -P")
+  vim.cmd("tabclose")
+  vim.api.nvim_buf_delete(tabbuf, { force = true })
+  vim.cmd.cd(saved)
+  vim.fn.delete(base, "rf")
+  assert(ok, out)
+  assert(out:find("stdout:\n" .. base .. "\n", 1, true), out)
 end)
 
 it("nudges on the second identical command in a session", function()
@@ -399,7 +420,11 @@ for _, stream in ipairs({ "stdout", "stderr" }) do
     end
     vim.defer_fn = function() end
     vim.fn.getqflist = function(opts)
-      if opts and opts.lines then parsed_raw = table.concat(opts.lines, "\n"); return { items = {} } end
+      if opts and opts.lines then
+        assert(opts.lines[1]:find("^straps%-run%-quickfix%-cwd: "), opts.lines[1])
+        parsed_raw = table.concat(opts.lines, "\n", 2)
+        return { items = {} }
+      end
       return saved_getqflist(opts)
     end
     local ok, out = pcall(call_tool, "run_quickfix", { command = "stubbed", errorformat = "%f:%l:%c: %m", open = false })
@@ -445,4 +470,51 @@ it("registry_list accepts kind=skill", function()
   local out = call_tool("registry_list", { kind = "skill" })
   assert.truthy(out:find("skill.bg_skill", 1, true), out)
   assert.falsy(out:find("tool.", 1, true), out)
+end)
+
+it("reports the signal that killed the command, and only the cause for a timeout or the output cap", function()
+  local out = bash("kill -USR1 $$")
+  local timeout = registry.call("tool.bash", { command = "sleep 5", timeout_ms = 300 }, ctx)
+  local capped = bash([[head -c 400000 /dev/zero | tr '\0' a; sleep 5]])
+  assert(out:find("^exit code: 0 %(killed by signal 10%)\n"), out)
+  assert(timeout:find("^exit code: %d+ %(killed: exceeded timeout of 300 ms%)\n"), timeout)
+  assert.is_nil(timeout:find("signal", 1, true))
+  assert(capped:find("^exit code: %d+ %(killed: output exceeded 262144 bytes%)\n"), capped:sub(1, 200))
+  assert(bash("true"):find("^exit code: 0\n"), "a clean exit gained an annotation")
+end)
+
+it("bash reports no cap kill for a run that passed the cap and exited before the kill", function()
+  local saved_system, saved_defer = vim.system, vim.defer_fn
+  vim.system = function(_, opts, done)
+    opts.stdout(nil, string.rep("x", 262150))
+    done({ code = 0, signal = 0 })
+    return {}
+  end
+  vim.defer_fn = function() end
+  local ok, out = pcall(bash, "stubbed")
+  vim.system, vim.defer_fn = saved_system, saved_defer
+  assert(ok, out)
+  assert(out:find("^exit code: 0\n"), out:sub(1, 200))
+end)
+
+it("loop.lua's exit_code maps a killed run to a failing exit value", function()
+  local seen, exit_code = {}, nil
+  local function search(fn)
+    if seen[fn] or exit_code then return end
+    seen[fn] = true
+    for i = 1, 200 do
+      local name, value = debug.getupvalue(fn, i)
+      if not name then break end
+      if name == "exit_code" and type(value) == "function" then exit_code = value; return end
+      if type(value) == "function" then search(value) end
+    end
+  end
+  search(require("straps.loop").start)
+  assert.is_function(exit_code)
+  assert.are.same({ 138 }, { exit_code("bash", "exit code: 0 (killed by signal 10)\nstdout:\n") })
+  assert.are.same({ -1 }, { exit_code("run_quickfix", "exit code: 0 (killed: exceeded timeout of 300 ms)\n") })
+  assert.are.same({ -1 }, { exit_code("bash", "exit code: 0 (killed: output exceeded 262144 bytes)\n") })
+  assert.are.same({ 143 }, { exit_code("bash", "exit code: 143 (killed: exceeded timeout of 300 ms)\n") })
+  assert.are.same({ 2 }, { exit_code("bash", "exit code: 2\n") })
+  assert.are.same({}, { exit_code("bash", "exit code: 0\nstdout:\n(killed by signal 10)\n") })
 end)

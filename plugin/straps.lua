@@ -316,6 +316,28 @@ end, {
   desc = "straps: edit a registry entry (:w to redefine)",
 })
 
+command("StrapsPromote", function(opts)
+  local bufnr = resolve_session()
+  if not bufnr then
+    return
+  end
+  local ok, msg = require("straps").promote(bufnr, opts.args, { global = opts.bang })
+  vim.notify("straps: " .. msg, ok and vim.log.levels.INFO or vim.log.levels.WARN)
+end, {
+  nargs = 1,
+  bang = true,
+  complete = function(arglead)
+    local bufnr = vim.api.nvim_get_current_buf()
+    if not vim.b[bufnr].straps_session then
+      return {}
+    end
+    return vim.tbl_filter(function(name)
+      return name:find(arglead, 1, true) == 1
+    end, require("straps").promotable(bufnr))
+  end,
+  desc = "straps: append a session tool or skill to .straps.lua (! = the global corpus)",
+})
+
 command("StrapsRegistry", function(opts)
   require("straps.ui").registry_list(split_cmd_of(opts.smods))
 end, { desc = "straps: list registry entries" })

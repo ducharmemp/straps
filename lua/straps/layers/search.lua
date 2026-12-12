@@ -186,7 +186,7 @@ end
     name = "tool.grep",
     kind = "tool",
     doc = "Search file contents for a regular-expression pattern. Uses ripgrep"
-      .. " (rg) when installed, otherwise falls back to `grep -rn`. Returns"
+      .. " (rg) when installed, otherwise falls back to `grep -rnH`. Returns"
       .. " matching lines as file:line:text, capped at 100000 bytes with a"
       .. " truncation note. As a side effect it also populates this session's"
       .. " findings list (the session window's location list when on-screen; a"
@@ -201,7 +201,12 @@ end
       .. " treat pattern as a literal string, not a regex; context (optional) —"
       .. " show this many lines around each match; timeout_ms (optional, default"
       .. " 30000) — the search is killed after this long and reports a timeout;"
-      .. " open (optional, default false) — open the findings list window.",
+      .. " open (optional, default false) — open the findings list window;"
+      .. " enclosing (optional, default true) — append the enclosing function, method or class"
+      .. " to each match line as '[in <kind> <name> L<first>-<last>]', except on the line"
+      .. " that opens it, for files up to 1 MiB with a tree-sitter parser, in at most the"
+      .. " first 50 files with matches; it starts no new file after 500 ms. read_findings, when the editor"
+      .. " tools are loaded, reads those units for every match in one call.",
     input_schema = {
       type = "object",
       properties = {
@@ -213,6 +218,7 @@ end
         context = { type = "integer", description = "Lines of context to show around each match." },
         timeout_ms = { type = "integer", description = "Kill the search after this many milliseconds (default 30000)." },
         open = { type = "boolean", description = "Open the findings list window when there are matches (default false)." },
+        enclosing = { type = "boolean", description = "Append each match's enclosing function, method or class (default true)." },
       },
       required = { "pattern" },
     },
@@ -228,7 +234,7 @@ return function(input, ctx)
   local cmd
   if vim.fn.executable("rg") == 1 then
     local ok_threads, threads = pcall(registry.try_call, "fn.subprocess_threads")
-    cmd = { "rg", "--line-number", "--no-heading", "--color=never" }
+    cmd = { "rg", "--line-number", "--with-filename", "--no-heading", "--color=never" }
     if ok_threads and type(threads) == "number" then
       cmd[#cmd + 1] = "--threads"
       cmd[#cmd + 1] = tostring(math.max(1, math.floor(threads)))
@@ -244,7 +250,7 @@ return function(input, ctx)
       cmd[#cmd + 1] = input.glob
     end
   else
-    cmd = { "grep", "-rn" }
+    cmd = { "grep", "-rnH" }
     if input.case_insensitive then cmd[#cmd + 1] = "-i" end
     if input.fixed_string then cmd[#cmd + 1] = "-F" end
     if context and context > 0 then
@@ -336,6 +342,46 @@ return function(input, ctx)
   local items = parse_items(out)
   if #items > 0 then
     set_qf(items)
+  end
+
+  if input.enclosing ~= false and #items > 0 then
+    local file_limit = 50
+    local order, by_file, files_seen, skipped_files = {}, {}, {}, false
+    for _, it in ipairs(items) do
+      if not files_seen[it.filename] then
+        files_seen[it.filename] = true
+        if #order < file_limit then
+          by_file[it.filename] = { lines = {} }
+          order[#order + 1] = it.filename
+        else
+          skipped_files = true
+        end
+      end
+      local f = by_file[it.filename]
+      if f then f.lines[#f.lines + 1] = it.lnum end
+    end
+    local syms = {}
+    local deadline = vim.uv.hrtime() + 500e6
+    for _, file in ipairs(order) do
+      if vim.uv.hrtime() > deadline then
+        skipped_files = true
+        break
+      end
+      local ok, map = pcall(registry.try_call, "fn.enclosing_symbols", file, by_file[file].lines)
+      if ok and type(map) == "table" then syms[file] = map end
+    end
+    local annotated = {}
+    for line in (out .. "\n"):gmatch("(.-)\n") do
+      local file, lnum = line:match("^(.-):(%d+):")
+      local s = file and syms[file] and syms[file][tonumber(lnum)]
+      if s and s.sr == tonumber(lnum) then s = nil end
+      annotated[#annotated + 1] = s and string.format("%s  [in %s %s L%d-%d]", line, s.kind, s.name, s.sr, s.er) or line
+    end
+    if annotated[#annotated] == "" then annotated[#annotated] = nil end
+    out = table.concat(annotated, "\n")
+    if skipped_files then
+      out = out .. "\n[enclosing symbols shown for at most the first " .. file_limit .. " files with matches, starting none after 500 ms]"
+    end
   end
 
   local cap = 100000

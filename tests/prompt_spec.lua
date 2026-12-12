@@ -6,7 +6,7 @@
 -- inclusion with no size cap, late-bound layer redefinition, new_session pickup, the env VCS
 -- line, third-party layer contribution via fn.system_prompt_layer.*, untrusted
 -- content, the subagent variant, the showing-user skill, and per-section rule text
--- (# Scope, # Permissions, # Tool use, # Self-extension, subagent product choices).
+-- (# Scope, # Permissions, # Tool use, # Self-extension, subagent product choices, # Subagents watch_agent blocked).
 -- Run: busted tests/prompt_spec.lua
 
 local here = debug.getinfo(1, "S").source:sub(2)
@@ -299,6 +299,17 @@ it("# Subagents commands the non-blocking path, not merely permits it", function
   assert(section:find("same turn as spawn only when", 1, true),
     "the prompt must name when blocking in the spawn turn IS right")
 end)
+it("# Subagents says a blocked watch does not start the watcher's run", function()
+  local core = registry.call("fn.system_prompt_core")
+  local section = core:match("\n# Subagents\n(.-)\n# ")
+  assert(section, "# Subagents section not found")
+  local bullet = section:match("\n%- watch_agent{.-\n%- ")
+  assert(bullet, "watch_agent bullet not found in # Subagents")
+  bullet = bullet:gsub("%s+", " ")
+  assert(bullet:find("blocked", 1, true), "the watch_agent bullet must name the blocked event")
+  assert(bullet:find("does not start your run", 1, true), "the watch_agent bullet must say a watch can skip the start")
+  assert(bullet:find("blocked means .- does not start your run"), "the no-start sentence must be about blocked")
+end)
 it("fn.system_prompt forwards opts to the core layer only", function()
   local full = registry.call("fn.system_prompt", { subagent = true })
   assert(full:find("\n# You are a subagent\n", 1, true), "composer dropped the opts")
@@ -350,31 +361,44 @@ end)
 
 it("the hook.after_write worked example runs through ctx.await and never blocks", function()
   local core = registry.call("fn.system_prompt_core")
-  local src = core:match("name: \"hook.after_write\".-source: '(.-)'\n")
+  local src = core:match("name: \"hook%.after_write%.[%w_]+\".-source: '(.-)'\n")
   assert(src, "worked example source not found")
   assert(not src:find("vim.fn.system", 1, true) and not src:find(":wait(", 1, true),
     "worked example uses a blocking call: " .. src)
   local fn = assert(load(src))()
-  local real_system, ran = vim.system, nil
+  local real_system, ran, result = vim.system, nil, nil
   vim.system = function(cmd, opts, on_exit)
     ran = cmd
     assert(type(on_exit) == "function", "vim.system called without a callback")
-    on_exit({ code = 0, stdout = "lint output" })
+    on_exit(result)
   end
   local awaited = false
-  local ok, out = pcall(fn, "x.lua", {
+  local ctx = {
     await = function(start)
       awaited = true
       local res
       start(function(r) res = r end)
       return res
     end,
-  })
+  }
+  result = { code = 1, stdout = "lint output" }
+  local ok, out = pcall(fn, "x.lua", ctx)
+  result = { code = 0, stdout = "clean" }
+  local ok_clean, out_clean = pcall(fn, "y.lua", ctx)
+  local ran_lua = ran
+  ran = nil
+  local ok_md, out_md = pcall(fn, "notes.md", {})
+  local ran_md = ran
   vim.system = real_system
   assert(ok, tostring(out))
+  assert(ok_clean, tostring(out_clean))
   assert(awaited, "worked example did not use ctx.await")
-  assert.are.same({ "luacheck", "x.lua" }, ran)
+  assert.are.same({ "luacheck", "--no-color", "y.lua" }, ran_lua)
   assert.are.equal("lint output", out)
+  assert.is_nil(out_clean)
+  assert(ok_md, tostring(out_md))
+  assert.is_nil(out_md)
+  assert.is_nil(ran_md)
 end)
 
 it("the subagent allow list names every grantable category", function()
@@ -576,4 +600,39 @@ it("# Self-extension states registry_define permissions the model can act on", f
       "Session scope is the sandbox" }) do
     assert(not selfext:find(gone, 1, true), "removed text still present: " .. gone)
   end
+end)
+
+it("# Tool use says when to capture and pipe, and what delivered=true means", function()
+  local tools = section(registry.call("fn.system_prompt_core"), "Tool use")
+  has_all(tools, "# Tool use", {
+    "run the command with capture to store the output under a handle, then pipe the handle to each tool that needs it",
+    "The output then stays out of the transcript",
+    "pass allow_failure=true to the capture tool",
+    "Never pipe output you have not read into a field that runs or installs code",
+    "delivered=true",
+    "means the tool raised no error; check its effect",
+  })
+end)
+
+it("# Self-extension routes block requests to skill.guards and names skill.self_extension", function()
+  local selfext = section(registry.call("fn.system_prompt_core"), "Self-extension")
+  has_all(selfext, "# Self-extension", {
+    "The user asks to block, forbid or always refuse a kind of tool call or command: load skill.guards",
+    "skill.self_extension is the long form",
+    "A hook.after_write.<suffix> entry runs after the default entry",
+  })
+  assert(not selfext:find("called by write_file and edit_file", 1, true), "stale after_write caller list")
+  local guard_at = selfext:find("The user asks to block, forbid", 1, true)
+  local always_at = selfext:find('The user says "always"', 1, true)
+  assert(guard_at and always_at and guard_at < always_at, "the guard trigger must come before the always trigger")
+end)
+
+it("every skill.* name in the core prompt resolves to a registered skill", function()
+  local core = registry.call("fn.system_prompt_core")
+  local seen = 0
+  for name in core:gmatch("skill%.([a-z_]+)%f[^%w_]") do
+    seen = seen + 1
+    assert(registry.get("skill." .. name), "core prompt names missing skill." .. name)
+  end
+  assert(seen > 0, "core prompt names no skill")
 end)

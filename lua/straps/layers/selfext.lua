@@ -83,9 +83,10 @@ end
   define({
     name = "tool.registry_define",
     kind = "tool",
-    doc = "Call this whenever something learned should persist beyond the"
-      .. " current exchange — define or redefine a registry entry, THE"
-      .. " self-extension tool. An extension (tool/hook/fn) is capability:"
+    doc = "Define or redefine a registry entry for this session — THE"
+      .. " self-extension tool. To keep something for later sessions, follow"
+      .. " the core prompt's \"What persists\" rule: a project skill goes in"
+      .. " .agents/skills/<name>/SKILL.md (load skill.writing_skills first). An extension (tool/hook/fn) is capability:"
       .. " define one when you need to become more capable at doing something."
       .. " A skill is knowledge, not capability: define one to store prose you"
       .. " will want loaded before doing something again. New tools become"
@@ -93,7 +94,7 @@ end
       .. " tools/hooks/fns (including the provider and hook.confirm) take effect"
       .. " on the very next call. Parameters: name (required) — full name like"
       .. " 'tool.run_tests', 'hook.after_write', 'fn.provider', or"
-      .. " 'skill.release_process'; for tools the"
+      .. " 'skill.release-process'; for tools the"
       .. " part after 'tool.' is the API name and must match ^[a-zA-Z0-9_-]+$;"
       .. " kind (required) — 'tool', 'hook', 'fn', or 'skill'; doc (optional) — for tools"
       .. " this is the LLM-facing description, for skills the one-line trigger"
@@ -109,10 +110,9 @@ end
       .. " scope (optional, default 'session') —"
       .. " 'session' entries exist only for THIS session (and its subagents),"
       .. " and shadow any global entry of the same name. A top-level file-backed session can"
-      .. " restore its own saved tools on resume. Other session extensions expire."
+      .. " restore its own saved tools on resume. Other session extensions, session skills included, expire."
       .. " 'global' affects every session in this Neovim — use it only when the user asked"
-      .. " for that. For reuse across sessions, append the registry_get rendering to"
-      .. " .straps.lua. Returns 'defined <name> v<version> (scope)'.",
+      .. " for that. Returns 'defined <name> v<version> (scope)'.",
     input_schema = {
       type = "object",
       properties = {
@@ -197,7 +197,7 @@ end
       properties = {
         name = {
           type = "string",
-          description = "Skill to load, e.g. 'release_process' or 'skill.release_process'. Omit to list all skills.",
+          description = "Skill to load, e.g. 'release-process' or 'skill.release-process'. Omit to list all skills.",
         },
       },
     },
@@ -329,7 +329,8 @@ end
   define({
     name = "fn.discover_skills",
     kind = "fn",
-    doc = "Find SKILL.md skills on disk (user, project, config.skill_paths roots); returns { skills, order, diagnostics }.",
+    doc = "Find SKILL.md skills on disk (runtimepath, user, project, config.skill_paths roots);"
+      .. " returns { skills, order, diagnostics }.",
     source = [==[
 return function()
   local uv = vim.uv or vim.loop
@@ -340,7 +341,10 @@ return function()
     return result
   end
   local function diag(msg)
-    result.diagnostics[#result.diagnostics + 1] = msg
+    local escaped = msg:gsub("%c", function(c)
+      return c == "\n" and "\\n" or c == "\t" and "\\t" or "\\" .. c:byte()
+    end)
+    result.diagnostics[#result.diagnostics + 1] = escaped
   end
 
   local function parse(text)
@@ -391,20 +395,39 @@ return function()
   local function read_head(path)
     local f = io.open(path, "r")
     if not f then return nil end
-    local chunks, n = {}, 0
-    for line in f:lines() do
-      if n >= 400 then
-        f:close()
-        return nil, true
-      end
-      n = n + 1
-      chunks[n] = line
-      local bare = line:gsub("\r$", "")
-      if n == 1 and not bare:gsub("^\239\187\191", ""):match("^%-%-%-%s*$") then break end
-      if n > 1 and bare:match("^%-%-%-%s*$") then break end
+    local lines, pending, total = {}, "", 0
+    local function finish(...)
+      f:close()
+      return ...
     end
-    f:close()
-    return table.concat(chunks, "\n")
+    while true do
+      local chunk = f:read(4096)
+      if chunk then
+        total = total + #chunk
+        pending = pending .. chunk
+      end
+      while true do
+        local nl = pending:find("\n", 1, true)
+        local line
+        if nl then
+          line, pending = pending:sub(1, nl - 1), pending:sub(nl + 1)
+        elseif not chunk and pending ~= "" then
+          line, pending = pending, ""
+        else
+          break
+        end
+        if #lines >= 400 then return finish(nil, true) end
+        lines[#lines + 1] = line
+        local closer = #lines == 1 and not line:gsub("^\239\187\191", ""):match("^%-%-%-%s*$")
+          or #lines > 1 and line:match("^%-%-%-%s*$")
+        if closer then return finish(table.concat(lines, "\n")) end
+      end
+      if not chunk then return finish(table.concat(lines, "\n")) end
+      if total >= 65536 then
+        if #lines == 0 then return finish(pending) end
+        if f:read(0) then return finish(nil, true) end
+      end
+    end
   end
 
   local function scan_root(root)
@@ -440,7 +463,7 @@ return function()
           local head, too_long = read_head(skill_md)
           local fields = parse(head or "")
           if too_long then
-            diag(skill_md .. ": frontmatter longer than 400 lines; skipped")
+            diag(skill_md .. ": frontmatter longer than 400 lines or 64 KiB; skipped")
           elseif not fields then
             diag(skill_md .. ": no YAML frontmatter; skipped")
           elseif not fields.description or fields.description == "" then
@@ -451,7 +474,9 @@ return function()
               name = entry
               diag(skill_md .. ": missing name; using directory name " .. entry)
             end
-            if not name:match("^[%w_][%w_%-]*$") then
+            if #name > 256 then
+              diag(skill_md .. ": name " .. name:sub(1, 64) .. "... is longer than 256 characters; skipped")
+            elseif not name:match("^[%w_][%w_%-]*$") then
               diag(skill_md .. ": name " .. name .. " has characters outside [A-Za-z0-9_-]; skipped")
             else
               if name ~= entry then
@@ -460,8 +485,10 @@ return function()
               if #name > 64 or name:find("[^a-z0-9%-]") then
                 diag(skill_md .. ": name " .. name .. " breaks the spec (lowercase a-z, 0-9, '-', at most 64 chars)")
               end
-              if #fields.description > 1024 then
-                diag(skill_md .. ": description is longer than the spec's 1024 characters")
+              local description = fields.description:gsub("%c", " "):gsub("%s+", " ")
+              if vim.fn.strchars(description) > 1024 then
+                diag(skill_md .. ": description is longer than the spec's 1024 characters; truncated")
+                description = vim.fn.strcharpart(description, 0, 1024)
               end
               local prev = result.skills[name]
               if prev and prev.path ~= skill_md then
@@ -469,7 +496,7 @@ return function()
               end
               result.skills[name] = {
                 name = name,
-                description = (fields.description:gsub("%c", " "):gsub("%s+", " ")),
+                description = description,
                 path = skill_md,
                 dir = dir,
               }
@@ -496,6 +523,22 @@ return function()
 
   local home = uv.os_homedir()
   local roots = {}
+  local config_root = uv.fs_realpath(vim.fn.stdpath("config") .. "/straps/skills")
+  local runtime_dirs, is_after = {}, {}
+  for _, d in ipairs(vim.api.nvim_get_runtime_file("straps/skills", true)) do
+    local real = uv.fs_realpath(d)
+    if real and real ~= config_root then
+      if is_after[real] == nil then runtime_dirs[#runtime_dirs + 1] = real end
+      is_after[real] = is_after[real] or ("/" .. d):match("/after/straps/skills/?$") ~= nil
+    end
+  end
+  local runtime_roots, after_roots = {}, {}
+  for _, real in ipairs(runtime_dirs) do
+    local list = is_after[real] and after_roots or runtime_roots
+    list[#list + 1] = real
+  end
+  for i = #runtime_roots, 1, -1 do roots[#roots + 1] = runtime_roots[i] end
+  vim.list_extend(roots, after_roots)
   if type(config.skill_roots) == "table" then
     for _, r in ipairs(config.skill_roots) do roots[#roots + 1] = configured("skill_roots", r) end
   elseif home and home ~= "" then

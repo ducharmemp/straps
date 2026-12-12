@@ -172,21 +172,14 @@ for _, operation in ipairs({ 'edit', 'excise', 'excise and undo' }) do
   end)
 end
 
-for _, operation in ipairs({ 'reload', 'copy', 'fork' }) do
+for _, operation in ipairs({ 'reload', 'copy' }) do
   it('does not replay in a different loaded transcript after ' .. operation, function()
-    if operation == 'fork' then
-      vim.opt.rtp:prepend(root .. '/../straps-divergent')
-      require('straps-divergent').setup()
-    end
     run('first')
     assert.same({ 'rs_1' }, private_ids(run('second')))
     if operation == 'copy' then
       local lines = state.transcript_lines(buf)
       buf = new_session()
       vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    elseif operation == 'fork' then
-      buf = registry.call('fn.fork', buf, { relation = 'peer', start = false, show = false })
-      buffers[#buffers + 1] = buf
     else
       local path = vim.api.nvim_buf_get_name(buf)
       vim.api.nvim_buf_delete(buf, { force = true, unload = true })

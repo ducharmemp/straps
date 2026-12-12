@@ -89,6 +89,31 @@ vim.api.nvim_create_autocmd({ "BufReadPost", "BufUnload" }, {
   end,
 })
 
+local close_pending = {}
+
+local function session_closed_check(bufnr)
+  close_pending[bufnr] = nil
+  if vim.v.exiting ~= vim.NIL then return end
+  local kept = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr)
+  if kept then
+    local ok, session = pcall(function() return vim.b[bufnr].straps_session end)
+    kept = ok and session == true
+  end
+  if kept then return end
+  pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "StrapsSessionClosed", data = { bufnr = bufnr } })
+end
+
+vim.api.nvim_create_autocmd("BufUnload", {
+  group = vim.api.nvim_create_augroup("straps_session_closed", { clear = true }),
+  callback = function(ev)
+    local ok, session = pcall(function() return vim.b[ev.buf].straps_session end)
+    if not ok or session ~= true or close_pending[ev.buf] then return end
+    close_pending[ev.buf] = true
+    local bufnr = ev.buf
+    vim.schedule(function() session_closed_check(bufnr) end)
+  end,
+})
+
 vim.api.nvim_create_autocmd("FileChangedShellPost", {
   group = vim.api.nvim_create_augroup("StrapsDraftReload", { clear = true }),
   callback = function(ev)
@@ -487,6 +512,19 @@ local function match_marker(line)
 end
 M.match_marker = match_marker
 
+local function block_content(kind, attrs, lines, is_last)
+  local first, last = 1, #lines
+  if kind == "user" and attrs and attrs.lines then
+    if not is_last and last > attrs.lines and lines[last] == "" then last = last - 1 end
+  elseif kind == "assistant" and attrs then
+    if not is_last and lines[last] == "" then last = last - 1 end
+  else
+    while first <= last and lines[first]:match("^%s*$") do first = first + 1 end
+    while last >= first and lines[last]:match("^%s*$") do last = last - 1 end
+  end
+  return table.concat(lines, "\n", first, last)
+end
+
 -- Buffer lines -> { {kind, attrs, content}, ... }. Total: garbage before the
 -- first marker is ignored; content is trimmed of leading/trailing blank lines.
 local function parse_blocks(bufnr)
@@ -504,17 +542,7 @@ local function parse_blocks(bufnr)
     end
   end
   for i, b in ipairs(blocks) do
-    local lines = b.lines
-    local first, last = 1, #lines
-    if b.kind == "user" and b.attrs and b.attrs.lines then
-      if i < #blocks and last > b.attrs.lines and lines[last] == "" then last = last - 1 end
-    elseif b.kind == "assistant" and b.attrs then
-      if i < #blocks and lines[last] == "" then last = last - 1 end
-    else
-      while first <= last and lines[first]:match("^%s*$") do first = first + 1 end
-      while last >= first and lines[last]:match("^%s*$") do last = last - 1 end
-    end
-    b.content = table.concat(lines, "\n", first, last)
+    b.content = block_content(b.kind, b.attrs, b.lines, i == #blocks)
     b.lines = nil
   end
   return blocks
@@ -630,48 +658,55 @@ end
 --- Public block index for compaction & friends (1-based):
 --- { {kind, attrs, marker_lnum, first_lnum, last_lnum}, ... }.
 --- The content range excludes the marker line itself; last_lnum is the last
---- line before the NEXT marker (or EOF), so the blank separator line the
+--- line before the NEXT marker (or the end of the transcript, which stops
+--- above the draft region), so the blank separator line the
 --- writer puts before the next marker — and any other trailing blank lines —
 --- ARE included in the range. Compact implementations replace the whole
 --- range, so that's fine. Empty content => first_lnum > last_lnum.
---- Reuses the marker matcher; parse behavior is unchanged.
+--- Reuses the marker matcher; parse behavior is unchanged. Buffer 0 means
+--- the current buffer.
 ---
---- Cached per buffer on changedtick: foldtext asks for the index once per
---- closed fold on every redraw, and each call scanned the whole transcript.
+--- Cached per buffer on changedtick and transcript_end: foldtext asks for the
+--- index once per closed fold on every redraw. A miss finds the rows that
+--- start with the marker prefix with matchbufline and reads only those rows.
 --- The outer array is fresh on every call (sort or truncate it freely); the
---- block tables inside are shared until the buffer next changes, so callers
---- must treat them as read-only. Every mutation path (nvim_buf_set_lines,
---- set_text, undo, reload) bumps the tick and invalidates the entry.
+--- block tables inside are shared until the next rescan, so callers must
+--- treat them as read-only. A line change bumps the tick and a draft-boundary
+--- move changes transcript_end; either makes the next call rescan.
 local blocks_cache = {}
+local MARKER_PATTERN = [[\%#=1\m\C^%%\[straps:]]
 
 function M.list_blocks(bufnr)
+  if bufnr == 0 then bufnr = vim.api.nvim_get_current_buf() end
   local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local last = M.transcript_end(bufnr)
   local hit = blocks_cache[bufnr]
-  if not (hit and hit.tick == tick) then
+  if not (hit and hit.tick == tick and hit.last == last) then
     for b in pairs(blocks_cache) do
       if not vim.api.nvim_buf_is_valid(b) then
         blocks_cache[b] = nil
       end
     end
-    local lines = M.transcript_lines(bufnr)
     local blocks = {}
-    for lnum, line in ipairs(lines) do
-      local kind, attrs
-      if line:byte(1) == PREFIX_BYTE then kind, attrs = match_marker(line) end
-      if kind then
-        if blocks[#blocks] then
-          blocks[#blocks].last_lnum = lnum - 1
+    if last > 0 then
+      for _, match in ipairs(vim.fn.matchbufline(bufnr, MARKER_PATTERN, 1, last)) do
+        local lnum = match.lnum
+        local kind, attrs = match_marker(vim.api.nvim_buf_get_lines(bufnr, lnum - 1, lnum, false)[1])
+        if kind then
+          if blocks[#blocks] then
+            blocks[#blocks].last_lnum = lnum - 1
+          end
+          blocks[#blocks + 1] = {
+            kind = kind,
+            attrs = attrs,
+            marker_lnum = lnum,
+            first_lnum = lnum + 1,
+            last_lnum = last,
+          }
         end
-        blocks[#blocks + 1] = {
-          kind = kind,
-          attrs = attrs,
-          marker_lnum = lnum,
-          first_lnum = lnum + 1,
-          last_lnum = #lines,
-        }
       end
     end
-    hit = { tick = tick, blocks = blocks }
+    hit = { tick = tick, last = last, blocks = blocks }
     blocks_cache[bufnr] = hit
   end
   local out = {}
@@ -1223,6 +1258,15 @@ function M.append(bufnr, kind, attrs, text)
   M.persist(bufnr)
 end
 
+local line_length_ns = vim.api.nvim_create_namespace("straps.line_length")
+
+local function line_length(bufnr, row)
+  local id = vim.api.nvim_buf_set_extmark(bufnr, line_length_ns, row, 2147483647, { strict = false })
+  local col = vim.api.nvim_buf_get_extmark_by_id(bufnr, line_length_ns, id, {})[2]
+  vim.api.nvim_buf_del_extmark(bufnr, line_length_ns, id)
+  return col
+end
+
 --- Append raw text at the buffer tail (streaming deltas into the current
 --- block); text may contain "\n".
 function M.append_text(bufnr, text, output)
@@ -1230,27 +1274,32 @@ function M.append_text(bufnr, text, output)
   with_pin(bufnr, function()
     local row = M.transcript_end(bufnr) - 1
     local pieces = vim.split(text, "\n", { plain = true })
-    local start, before
+    local start, before, head
     if row < 0 then
       vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, pieces)
       first_row, start, before = 0, 0, 0
     else
-      local tail = vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] or ""
-      local mk, _, minline = match_marker(tail)
+      local width = line_length(bufnr, row)
+      head = vim.api.nvim_buf_get_text(bufnr, row, 0, row, math.min(width, #MARKER_PREFIX), {})[1]
+      local mk, minline
+      if head == MARKER_PREFIX then
+        local kind, _, inline = match_marker(vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1])
+        mk, minline = kind, inline
+      end
       first_row = mk and not minline and row + 1 or row
-      if pieces[1] == "" and #pieces > 1 and first_row == row and tail ~= "" then first_row = row + 1 end
+      if pieces[1] == "" and #pieces > 1 and first_row == row and width > 0 then first_row = row + 1 end
       if mk and not minline then
         vim.api.nvim_buf_set_lines(bufnr, row + 1, row + 1, false, pieces)
         start, before = row + 1, 0
       else
-        vim.api.nvim_buf_set_text(bufnr, row, #tail, row, #tail, pieces)
-        start, before = row, #tail
+        vim.api.nvim_buf_set_text(bufnr, row, width, row, width, pieces)
+        start, before = row, width
       end
     end
     for index = 1, #pieces do
       local target = start + index - 1
       local had = index == 1 and before or 0
-      local line = vim.api.nvim_buf_get_lines(bufnr, target, target + 1, false)[1] or ""
+      local line = index == 1 and ((before > 0 and head or "") .. pieces[1]) or pieces[index]
       if (had < #MARKER_PREFIX and vim.startswith(line, MARKER_PREFIX)) or (had < #ESC_PREFIX and vim.startswith(line, ESC_PREFIX)) then
         vim.api.nvim_buf_set_lines(bufnr, target, target + 1, false, { ESC_PREFIX .. line })
       end
@@ -1385,12 +1434,16 @@ end
 
 --- Content of the trailing user block, or nil if the last block isn't user.
 function M.last_user_text(bufnr)
-  local blocks = parse_blocks(bufnr)
-  local last = blocks[#blocks]
-  if last and last.kind == "user" then
-    return last.content
+  local blocks = M.list_blocks(bufnr)
+  local block = blocks[#blocks]
+  if not (block and block.kind == "user") then return nil end
+  local marker = vim.api.nvim_buf_get_lines(bufnr, block.marker_lnum - 1, block.marker_lnum, false)[1]
+  local _, _, inline = match_marker(marker)
+  local lines = { inline }
+  for _, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, block.first_lnum - 1, block.last_lnum, false)) do
+    lines[#lines + 1] = unescape_line(line)
   end
-  return nil
+  return block_content("user", block.attrs, lines, true)
 end
 
 local session_n = 0

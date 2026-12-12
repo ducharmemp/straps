@@ -60,9 +60,9 @@ local function check_curl()
   -- Optional, but the whole editor-native tool set is thinner without them.
   local rg = vim.fn.exepath("rg")
   if rg ~= "" then
-    health.ok("ripgrep: " .. rg .. "  (tool.grep uses it; falls back to grep -rn)")
+    health.ok("ripgrep: " .. rg .. "  (tool.grep uses it; falls back to grep -rnH)")
   else
-    health.info("ripgrep not found — tool.grep falls back to `grep -rn`")
+    health.info("ripgrep not found — tool.grep falls back to `grep -rnH`")
   end
 end
 

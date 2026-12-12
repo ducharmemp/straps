@@ -1352,6 +1352,218 @@ end
 ]==]),
   })
 
+  define({
+    name = "fn.enclosing_symbols",
+    kind = "fn",
+    doc = "Called as (target, lines) -> map | nil, reason. target is a loaded buffer number (its text, unsaved"
+      .. " changes included) or a file path (read from disk). lines is a list of 1-based line numbers. Returns"
+      .. " { [line] = { name, kind, sr, er } } for each line inside an outline symbol (the innermost function,"
+      .. " method, class or similar node that tool.symbols lists; sr and er are its 1-based first and last lines)."
+      .. " Lines outside any symbol are absent. Returns nil and a reason when the buffer is not loaded, the path is"
+      .. " unreadable or larger than 1 MiB, or the file has no filetype, no tree-sitter parser, or fails to parse."
+      .. " grep annotates matches with it and read_findings reads the ranges it returns.",
+    source = src([==[
+return function(target, lines)
+  local text, name, ft
+  if type(target) == "number" then
+    if not vim.api.nvim_buf_is_loaded(target) then return nil, "buffer not loaded" end
+    text = table.concat(vim.api.nvim_buf_get_lines(target, 0, -1, false), "\n")
+    name = vim.api.nvim_buf_get_name(target)
+    ft = vim.bo[target].filetype
+  else
+    name = vim.fn.fnamemodify(tostring(target), ":p")
+    local st = vim.uv.fs_stat(name)
+    if not st then return nil, "unreadable: " .. tostring(target) end
+    if st.size > 1048576 then return nil, "larger than 1 MiB: " .. tostring(target) end
+  end
+  if ft == nil or ft == "" then ft = vim.filetype.match({ filename = name }) or "" end
+  if ft == "" then return nil, "no filetype for " .. name end
+  local lang = vim.treesitter.language.get_lang(ft) or ft
+  local okl, added = pcall(vim.treesitter.language.add, lang)
+  if not okl or not added then return nil, "no tree-sitter parser for " .. ft end
+  if not text then
+    local ok, file_lines = pcall(vim.fn.readfile, name)
+    if not ok then return nil, "unreadable: " .. tostring(target) end
+    text = table.concat(file_lines, "\n")
+  end
+  local okp, parser = pcall(vim.treesitter.get_string_parser, text, lang)
+  if not okp or not parser then return nil, "no tree-sitter parser for " .. ft end
+  local okt, trees = pcall(function() return parser:parse() end)
+  if not okt or not trees or not trees[1] then return nil, "parse failed" end
+  local root = trees[1]:root()
+  local source_lines = vim.split(text, "\n", { plain = true })
+  local out = {}
+  for _, line in ipairs(lines) do
+    local s = type(line) == "number" and source_lines[line]
+    if s then
+      local col0 = (s:find("%S") or 1) - 1
+      local node = root:named_descendant_for_range(line - 1, col0, line - 1, col0)
+      while node and not SYMBOL_KINDS[node:type()] do node = node:parent() end
+      if node then
+        local sr, _, er = node:range()
+        out[line] = { name = node_name(node, text), kind = SYMBOL_KINDS[node:type()], sr = sr + 1, er = er + 1 }
+      end
+    end
+  end
+  return out
+end
+]==]),
+  })
+
+  define({
+    name = "tool.read_findings",
+    kind = "tool",
+    doc = "Read the code around search hits in one call. For each location, returns the innermost enclosing"
+      .. " function, method or class (the units tool.symbols lists) with 1-based line numbers like read_file;"
+      .. " a hit outside any unit, in a unit longer than 200 lines, or in a file without a tree-sitter parser"
+      .. " gets a window of context lines on each side instead. Hit lines start with '>'. Overlapping ranges in a"
+      .. " file merge, so several hits in one function print it once. Reads through Neovim buffers, like"
+      .. " read_file; grep reads the files on disk, so a header that says the buffer has unsaved changes means"
+      .. " a grep line number can point at a different line. Use it after grep instead of a read_file per hit."
+      .. " Parameters: locations (optional) — list of 'path:line' strings; default: this session's findings list"
+      .. " (set by the last grep, run_quickfix, set_findings, tool called with quickfix=true, or reply_refs hook);"
+      .. " max_lines (optional, default 600, max 2000) — total lines returned; the tool cuts the range that"
+      .. " crosses the budget and lists what it left out: path:first-last for ranges in files it opened,"
+      .. " path:line,line for files it did not open; context (optional, default 10) — window half-size.",
+    input_schema = {
+      type = "object",
+      properties = {
+        locations = {
+          type = "array",
+          items = { type = "string" },
+          description = "Locations as 'path:line'; default: the session's findings list.",
+        },
+        max_lines = { type = "integer", description = "Total lines to return (default 600, max 2000)." },
+        context = { type = "integer", description = "Lines on each side of a hit that has no enclosing unit to read (default 10)." },
+      },
+    },
+    source = src([==[
+local UNIT_MAX = 200
+
+return function(input, ctx)
+  local registry = require("straps.registry")
+  local locs = {}
+  if input.locations ~= nil then
+    if type(input.locations) ~= "table" or not vim.islist(input.locations) or #input.locations == 0 then
+      error("read_findings: locations must be a non-empty list of 'path:line' strings", 0)
+    end
+    for _, s in ipairs(input.locations) do
+      local p, l = tostring(s):match("^(.-):(%d+)")
+      if not p or p == "" or tonumber(l) < 1 then error("read_findings: bad location " .. tostring(s) .. " (want path:line)", 0) end
+      locs[#locs + 1] = { path = p, lnum = tonumber(l) }
+    end
+  else
+    for _, it in ipairs(require("straps.findings").get_locations(ctx and ctx.bufnr) or {}) do
+      local p = it.filename
+      if (p == nil or p == "") and type(it.bufnr) == "number" and it.bufnr > 0 then p = vim.api.nvim_buf_get_name(it.bufnr) end
+      if type(p) == "string" and p ~= "" and (tonumber(it.lnum) or 0) > 0 then locs[#locs + 1] = { path = p, lnum = tonumber(it.lnum) } end
+    end
+  end
+  if #locs == 0 then return "no locations: run grep first, or pass locations" end
+  local budget = math.min(math.max(tonumber(input.max_lines) or 600, 1), 2000)
+  local context = math.max(tonumber(input.context) or 10, 0)
+
+  local order, files = {}, {}
+  for _, loc in ipairs(locs) do
+    local key = vim.fn.fnamemodify(loc.path, ":p")
+    if not files[key] then
+      files[key] = { path = loc.path, lnums = {}, seen = {} }
+      order[#order + 1] = key
+    end
+    local f = files[key]
+    if not f.seen[loc.lnum] then
+      f.seen[loc.lnum] = true
+      f.lnums[#f.lnums + 1] = loc.lnum
+    end
+  end
+
+  local out, omitted, skipped, notes = {}, {}, {}, {}
+  local used = 0
+  for _, key in ipairs(order) do
+    local f = files[key]
+    local okb, buf
+    if used >= budget then
+      local lines = {}
+      for _, l in ipairs(f.lnums) do lines[#lines + 1] = tostring(l) end
+      omitted[#omitted + 1] = string.format("%s:%s", f.path, table.concat(lines, ","))
+    else
+      okb, buf = pcall(load_buf, f.path, "read_findings")
+      if not okb then skipped[#skipped + 1] = tostring(buf) end
+    end
+    if okb then
+      local name = relname(vim.api.nvim_buf_get_name(buf), buf)
+      local st, rerr = registry.call("fn.reconcile_buf", buf)
+      if st == nil then
+        notes[#notes + 1] = "note: " .. name .. " " .. tostring(rerr)
+      elseif st == "reloaded" then
+        notes[#notes + 1] = "note: " .. name .. " changed on disk since it was last loaded; reloaded, this read returns the new content"
+      end
+      local wok, werr = registry.call("fn.check_writer", ctx and ctx.bufnr, buf)
+      if wok == nil then notes[#notes + 1] = "note: " .. name .. " " .. tostring(werr) end
+      registry.call("fn.mark_seen", ctx and ctx.bufnr, buf, false)
+      local total = vim.api.nvim_buf_line_count(buf)
+      local oks, syms = pcall(registry.try_call, "fn.enclosing_symbols", buf, f.lnums)
+      if not oks or type(syms) ~= "table" then syms = {} end
+      local ranges = {}
+      for _, l in ipairs(f.lnums) do
+        if l > total then
+          skipped[#skipped + 1] = string.format("line %d is past the end of %s (%d lines)", l, name, total)
+        else
+          local s = syms[l]
+          if s and s.er - s.sr + 1 <= UNIT_MAX then
+            ranges[#ranges + 1] = { a = s.sr, b = s.er, labels = { s.kind .. " " .. s.name }, hits = { l } }
+          else
+            local label = s and (s.kind .. " " .. s.name .. " L" .. s.sr .. "-" .. s.er .. ", window") or "window"
+            ranges[#ranges + 1] = { a = math.max(1, l - context), b = math.min(total, l + context), labels = { label }, hits = { l } }
+          end
+        end
+      end
+      table.sort(ranges, function(x, y) return x.a < y.a end)
+      local merged = {}
+      for _, r in ipairs(ranges) do
+        local last = merged[#merged]
+        if last and r.a <= last.b then
+          last.b = math.max(last.b, r.b)
+          for _, lab in ipairs(r.labels) do
+            if not vim.tbl_contains(last.labels, lab) then last.labels[#last.labels + 1] = lab end
+          end
+          vim.list_extend(last.hits, r.hits)
+        else
+          merged[#merged + 1] = r
+        end
+      end
+      local unsaved = vim.bo[buf].modified and "  (buffer has unsaved changes)" or ""
+      for _, r in ipairs(merged) do
+        local room = budget - used
+        if room <= 0 then
+          omitted[#omitted + 1] = string.format("%s:%d-%d", name, r.a, r.b)
+        else
+          local stop = math.min(r.b, r.a + room - 1)
+          if stop < r.b then omitted[#omitted + 1] = string.format("%s:%d-%d", name, stop + 1, r.b) end
+          used = used + stop - r.a + 1
+          local hit = {}
+          for _, l in ipairs(r.hits) do hit[l] = true end
+          out[#out + 1] = string.format("== %s L%d-%d  %s%s", name, r.a, r.b, table.concat(r.labels, "; "), unsaved)
+          for i, text in ipairs(vim.api.nvim_buf_get_lines(buf, r.a - 1, stop, false)) do
+            local l = r.a + i - 1
+            out[#out + 1] = string.format("%s%d\t%s", hit[l] and "> " or "  ", l, text)
+          end
+        end
+      end
+    end
+  end
+  for i, n in ipairs(notes) do table.insert(out, i, n) end
+  if #skipped > 0 then out[#out + 1] = "[skipped: " .. table.concat(skipped, "; ") .. "]" end
+  if #omitted > 0 then
+    local shown = vim.list_slice(omitted, 1, 50)
+    local more = #omitted > 50 and string.format(" and %d more", #omitted - 50) or ""
+    out[#out + 1] = string.format("[budget of %d lines reached; not shown: %s%s]", budget, table.concat(shown, ", "), more)
+  end
+  return table.concat(out, "\n")
+end
+]==]),
+  })
+
   -- ------------------------------------------------------------------ symbols
 
   define({
@@ -2428,7 +2640,7 @@ end
       .. " async), through the file's buffer — the result lands in"
       .. " native undo history (`u` reverts) and the file is saved. Fails when"
       .. " the file changed under this session (another agent or external"
-      .. " process). hook.after_write fires. This is a"
+      .. " process). hook.after_write fires when the file changed. This is a"
       .. " WRITE tool and prompts for confirmation. Parameters: path"
       .. " (required); start_line / end_line (optional, 1-based, both or"
       .. " neither; one without the other is an error) — format only this range.",

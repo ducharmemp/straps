@@ -732,6 +732,14 @@ local function preflight_tool_input(input)
 end
 M.preflight_tool_input = preflight_tool_input
 
+function M.gated_confirm_unprompted(ctx)
+  local session = ctx and ctx.bufnr
+  if not (session and grants[session] and grants[session]["spawn:gated"]) then return false end
+  local stock = default_identities["hook.confirm"]
+  local own, running = resolve_in(session, "hook.confirm"), resolve("hook.confirm")
+  return own ~= nil and own.identity == stock and running ~= nil and running.identity == stock
+end
+
 function M.child_permission(name, input, ctx)
   local session = ctx and ctx.bufnr
   local allowed = session and grants[session]
@@ -750,8 +758,12 @@ function M.child_permission(name, input, ctx)
   if cap == false then return false, why end
   if not vim.deep_equal(detached, input) then return false, "capability mutated tool input" end
   if cap == "read" or (cap and allowed["cap:" .. tostring(cap)]) or allowed[key] then return true end
-  if cap == "spawn" and (name == "watch_agent" or name == "unwatch_agent") then return true end
-  if name == "send_message" and type(input) == "table" and input.to == "parent" then return true end
+  local watch = (name == "watch_agent" or name == "unwatch_agent") and resolve_in(session, "tool." .. name)
+  if cap == "spawn" and watch and watch.identity == default_identities["tool." .. name] then return true end
+  local message = name == "send_message" and resolve_in(session, "tool.send_message")
+  if message and message.identity == default_identities["tool.send_message"] and type(input) == "table" and input.to == "parent" then
+    return true
+  end
   local names = {}
   for key in pairs(allowed) do if key ~= "spawn:gated" then names[#names + 1] = key end end
   if #names == 0 then return false, "readonly subagent: " .. tostring(name) .. " is not allowed" end
@@ -1051,6 +1063,7 @@ function M.call(name, ...)
     local tool, input, ctx = ...
     local allowed, why = M.child_permission(tool, input, ctx)
     if not allowed then return false, why end
+    if M.gated_confirm_unprompted(ctx) then return true end
   elseif name == "fn.provider" then
     local _, ctx = ...
     assert(require("straps.delegation").check_provider(ctx), "spawn: child provider route changed")

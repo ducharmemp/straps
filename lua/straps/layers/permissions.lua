@@ -55,7 +55,7 @@ return function(name, input)
     declaration = true, definition = true, type_definition = true,
     implementation = true, references = true,
     symbols = true, read_symbol = true, tree_sitter_status = true, node_at = true,
-    read_node = true, hover = true,
+    read_node = true, read_findings = true, hover = true,
     workspace_symbols = true, context = true, show_user = true,
     help_search = true,
     -- agents only lists other sessions' buffer-local state; it changes nothing.
@@ -168,7 +168,7 @@ end
       .. " the read-only tools, i.e. every call fn.capability classifies as read (read_file, glob,"
       .. " tree, path_info, grep, registry_list, registry_get, skill, diagnostics, diagnostic_at,"
       .. " diagnostic_next, lsp_status, declaration, definition, type_definition, implementation,"
-      .. " references, symbols, read_symbol, tree_sitter_status, node_at, read_node, hover,"
+      .. " references, symbols, read_symbol, tree_sitter_status, node_at, read_node, read_findings, hover,"
       .. " workspace_symbols, context, show_user, help_search, agents, models, show_diff,"
       .. " show_buffer, show_terminal, set_findings, ask_user, capture and pipe (each of their stages is gated as"
       .. " its own call), code_action/fix_diagnostic in list mode i.e. without"

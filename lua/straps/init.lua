@@ -119,14 +119,15 @@ M.config = {
   -- after the auto-discovered AGENTS.md/CLAUDE.md. Paths, absolute or
   -- relative to cwd; unreadable entries are skipped silently.
   instructions_files = {},
-  -- SKILL.md discovery (fn.discover_skills, layers/selfext.lua). false turns
-  -- it off. skill_roots = nil scans the default user roots ~/.agents/skills,
-  -- ~/.claude/skills and stdpath("config")/straps/skills; a list replaces
-  -- them ({} = no user roots). The cwd and its ancestors are scanned for
-  -- .agents/skills and .claude/skills, excluding $HOME and above (every
-  -- ancestor when the cwd is outside $HOME). skill_paths adds roots scanned
-  -- last, so they win a name collision. Entries of both lists expand ~ and
-  -- resolve relative to the cwd.
+  -- SKILL.md discovery (fn.discover_skills, layers/selfext.lua). false turns it off. straps/skills in each
+  -- runtimepath directory is scanned first, at the lowest precedence; :help straps-skill-files gives their order.
+  -- The runtimepath scan skips stdpath("config")/straps/skills. That directory is a default user root, so a
+  -- skill_roots list leaves it unscanned; skill_roots does not remove the runtimepath roots, including
+  -- stdpath("config")/after/straps/skills. skill_roots = nil scans the default user roots ~/.agents/skills,
+  -- ~/.claude/skills and stdpath("config")/straps/skills; a list replaces them ({} = no user roots). The cwd and
+  -- its ancestors are scanned for .agents/skills and .claude/skills, excluding $HOME and above (every ancestor when
+  -- the cwd is outside $HOME). skill_paths adds roots scanned last, so they win a name collision. Entries of both
+  -- lists expand ~ and resolve relative to the cwd.
   skill_discovery = true,
   skill_roots = nil,
   skill_paths = {},
@@ -413,6 +414,165 @@ function M.load_project_registry(opts)
   write_trust_store(store_path, store)
   project_loaded[key] = true
   return true, "loaded: " .. path
+end
+
+local function read_target(path)
+  local st, _, code = vim.uv.fs_lstat(path)
+  if not st then
+    if code == "ENOENT" then return nil end
+    error("cannot inspect " .. path .. ": " .. tostring(code), 0)
+  end
+  if st.type ~= "file" then error(path .. " is not a regular file (" .. st.type .. "); promote into its target by hand", 0) end
+  local f, err = io.open(path, "r")
+  if not f then error("cannot read " .. path .. ": " .. tostring(err), 0) end
+  local text = f:read("*a")
+  f:close()
+  return text, st.mode % 512
+end
+
+local function write_text(path, text, mode)
+  vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+  local fd, tmp = vim.uv.fs_mkstemp(path .. ".XXXXXX")
+  if not fd then error(tmp, 0) end
+  local ok, err = pcall(function()
+    assert(vim.uv.fs_write(fd, text, 0) == #text, "incomplete write")
+    assert(vim.uv.fs_fchmod(fd, mode or 420))
+    assert(vim.uv.fs_fsync(fd))
+    assert(vim.uv.fs_close(fd))
+    fd = nil
+    assert(vim.uv.fs_rename(tmp, path))
+  end)
+  if fd then vim.uv.fs_close(fd) end
+  if not ok then
+    vim.uv.fs_unlink(tmp)
+    error(err, 0)
+  end
+end
+
+local function review_promotion(target, rendered, global)
+  local lines = vim.split(rendered, "\n", { plain = true })
+  local height = math.max(1, math.min(#lines, vim.o.lines - 8))
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].filetype = "lua"
+  vim.bo[buf].modifiable = false
+  local prev = vim.api.nvim_get_current_win()
+  vim.cmd("botright " .. height .. "split")
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(win, buf)
+  vim.api.nvim_set_current_win(prev)
+  vim.cmd("redraw")
+  local choice = 0
+  pcall(function()
+    local msg = "straps: append this definition to " .. target .. "?"
+    if #lines > height then
+      local copy = vim.fn.tempname() .. ".lua"
+      vim.fn.writefile(lines, copy)
+      msg = msg .. string.format("\nThe split shows %d of %d lines. Answer No and read %s first.", height, #lines, copy)
+    end
+    if global then msg = msg .. "\nThe global corpus runs before guards freeze." end
+    choice = vim.fn.confirm(msg, "&Yes\n&No", 2)
+  end)
+  pcall(vim.api.nvim_win_close, win, true)
+  return choice == 1
+end
+
+local function defines_name(content, name)
+  local escaped = name:gsub("%p", "%%%0")
+  for _, q in ipairs({ '"', "'" }) do
+    if content:find("%f[%w_]name%s*=%s*" .. q .. escaped .. q) then return true end
+  end
+  return false
+end
+
+function M.promotable(bufnr)
+  local registry = require("straps.registry")
+  local saved = registry.set_active_scope(bufnr)
+  local out = {}
+  for _, name in ipairs(registry.names()) do
+    local e = registry.get(name)
+    if e and e.scope == bufnr and (e.kind == "tool" or e.kind == "skill") then out[#out + 1] = name end
+  end
+  registry.set_active_scope(saved)
+  return out
+end
+
+function M.promote(bufnr, name, opts)
+  opts = opts or {}
+  local registry = require("straps.registry")
+  if type(name) ~= "string" or not (name:match("^tool%.[%w_%-]+$") or name:match("^skill%.[%w_][%w_%.%-]*$")) then
+    return false, "give a tool.* or skill.* name defined in this session"
+  end
+  if require("straps.extension_policy").protected(name) then
+    return false, name .. " is protected; define it in your own configuration"
+  end
+  local saved = registry.set_active_scope(nil)
+  local global = registry.get(name)
+  registry.set_active_scope(bufnr)
+  local ok, entry, rendered = pcall(function()
+    local e = registry.get(name)
+    return e, e and e.scope == bufnr and registry.render(name) or nil
+  end)
+  registry.set_active_scope(saved)
+  if not ok then return false, tostring(entry) end
+  if not rendered then return false, name .. " is not defined in this session" end
+  if global then
+    return false, name .. " already has a global definition; the session copy shadows it, and promotion would replace it"
+  end
+
+  local target
+  if opts.global then
+    target = vim.fn.fnamemodify(global_registry_path(opts), ":p")
+  else
+    local found = vim.fs.find(".straps.lua", { upward = true, path = vim.fn.getcwd(), type = "file" })[1]
+    local root = vim.fs.root(vim.fn.getcwd(), { ".jj", ".git" }) or vim.fn.getcwd()
+    target = vim.fn.fnamemodify(found or (root .. "/.straps.lua"), ":p")
+  end
+  local okr, content, mode = pcall(read_target, target)
+  if not okr then return false, tostring(content) end
+  local store_path = trusted_store_path(opts)
+  local old_hash = content and vim.fn.sha256(content)
+  if not opts.global and content and read_trust_store(store_path)[target] ~= old_hash then
+    return false, target .. " is not trusted in its current content; review it and trust it first"
+  end
+  if content and defines_name(content, name) then
+    return false, target .. " already defines " .. name
+  end
+  if not (opts.confirm or review_promotion)(target, rendered, opts.global) then return false, "cancelled" end
+
+  local okc, current = pcall(read_target, target)
+  if not okc or current ~= content then
+    return false, target .. " changed during the review; run the command again"
+  end
+  local prefix = ""
+  if content and content ~= "" then prefix = content:sub(-1) == "\n" and content .. "\n" or content .. "\n\n" end
+  local new = prefix .. rendered .. "\n"
+  local compiled, cerr = load(new, "=" .. target)
+  if not compiled then
+    return false, target .. " would not compile with the definition appended (" .. tostring(cerr) .. "); add it by hand"
+  end
+  local chunk, lerr = load(rendered, "=" .. target)
+  if not chunk then return false, "rendered definition does not compile: " .. tostring(lerr) end
+  local outer = registry.set_active_scope(nil)
+  local defined, derr = pcall(chunk)
+  registry.set_active_scope(outer)
+  if not defined then return false, "defining " .. name .. " failed; nothing written: " .. tostring(derr) end
+  local wrote, werr = pcall(write_text, target, new, mode)
+  if not wrote then
+    registry.remove(name, { scope = "global" })
+    return false, "could not write " .. target .. ": " .. tostring(werr)
+  end
+  if opts.global then
+    if content == nil then global_loaded[target] = true end
+  else
+    local hash = vim.fn.sha256(new)
+    local store = read_trust_store(store_path)
+    store[target] = hash
+    write_trust_store(store_path, store)
+    if content == nil or project_loaded[target .. "\n" .. old_hash] then project_loaded[target .. "\n" .. hash] = true end
+  end
+  return true, "appended " .. name .. " to " .. target
 end
 
 require("straps.context_ui").capture()

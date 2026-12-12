@@ -529,6 +529,18 @@ describe("review of clipped arguments", function()
     assert.is_false(opened)
   end)
 
+  it("skips the view when a gated child's stock confirm would not prompt", function()
+    local _, ctx = session()
+    local opened = false
+    pipeline.open_view = function() opened = true return function() end end
+    local real_unprompted = registry.gated_confirm_unprompted
+    registry.gated_confirm_unprompted = function(c) return c ~= nil and c.bufnr == ctx.bufnr end
+    local ok, out = call("pipe", { command = "printf " .. string.rep("q", 400), to = "cp_write", field = "content" }, ctx)
+    registry.gated_confirm_unprompted = real_unprompted
+    assert(ok, out)
+    assert.is_false(opened)
+  end)
+
   it("the real view opens without moving focus and closes", function()
     local win = vim.api.nvim_get_current_win()
     local wins = #vim.api.nvim_list_wins()

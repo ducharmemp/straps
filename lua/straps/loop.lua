@@ -456,6 +456,12 @@ local command_tools = { bash = true, run_in_terminal = true, run_quickfix = true
 local function exit_code(name, result)
   if not command_tools[name] or not registry.is_default("tool." .. name) then return end
   local code = tonumber(result:match("^exit code: (%-?%d+)"))
+  if code == 0 then
+    local first = result:match("^[^\n]*")
+    local signal = tonumber(first:match("%(killed by signal (%d+)%)$"))
+    if signal then return 128 + signal end
+    if first:find("(killed: ", 1, true) then return -1 end
+  end
   return code ~= 0 and code or nil
 end
 
@@ -624,7 +630,7 @@ local PARALLEL_READONLY = {
   declaration = true, definition = true, type_definition = true,
   implementation = true, references = true,
   symbols = true, read_symbol = true, tree_sitter_status = true, node_at = true,
-  read_node = true, hover = true, workspace_symbols = true,
+  read_node = true, read_findings = true, hover = true, workspace_symbols = true,
   context = true, help_search = true, agents = true, models = true,
 }
 
@@ -650,6 +656,7 @@ local function child_ctx(parent_ctx, bufnr, finish, run)
     cancelled = parent_ctx.cancelled,
     activity = parent_ctx.activity,
     forget_call = parent_ctx.forget_call,
+    parent_ctx = parent_ctx,
   }
   ctx.await = function(start)
     local co = assert(coroutine.running(), "straps: child ctx.await outside coroutine")

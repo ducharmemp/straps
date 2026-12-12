@@ -26,7 +26,7 @@ local function classify_defaults(registry, controller)
   local groups = {
     read = { "read_file", "glob", "tree", "path_info", "grep", "registry_list", "registry_get", "skill",
       "diagnostics", "diagnostic_at", "diagnostic_next", "lsp_status", "declaration", "definition", "type_definition",
-      "implementation", "references", "symbols", "read_symbol", "tree_sitter_status", "node_at", "read_node", "hover",
+      "implementation", "references", "symbols", "read_symbol", "tree_sitter_status", "node_at", "read_node", "read_findings", "hover",
       "workspace_symbols", "context", "show_user", "help_search", "agents", "models", "show_diff", "show_buffer",
       "show_terminal", "set_findings", "ask_user" },
     edit = { "write_file", "edit_file", "patch_file", "bulk_replace", "format", "rename_symbol", "move_file", "move_files" },

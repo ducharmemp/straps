@@ -14,9 +14,11 @@ function M.register()
     name = "tool.bash",
     kind = "tool",
     doc = "Run a shell command via `bash -lc` and return its result with"
-      .. " clearly labeled sections: exit code, stdout, stderr. The command already"
-      .. " runs in the project's working directory, so a leading `cd <project> &&` is"
-      .. " unnecessary. Never use this tool to search, read, or inspect files: use"
+      .. " clearly labeled sections: exit code, stdout, stderr. The command"
+      .. " runs in Neovim's global working directory (getcwd(-1, -1)); prefix"
+      .. " `cd <dir> &&` only when the project is in another directory. A run killed"
+      .. " by its timeout, by the output cap or by a signal ends the exit-code line"
+      .. " with a \"(killed ...)\" note, and its exit code can be 0. Never use this tool to search, read, or inspect files: use"
       .. " grep instead of shell grep/rg (it caps results and populates this session's"
       .. " findings list), tree/path_info/glob instead of find/ls, and read_file"
       .. " (offset/limit) instead of cat/head/tail/sed -n/wc. For build/test/lint"
@@ -190,6 +192,10 @@ return function(input, ctx)
   local lines = { "exit code: " .. tostring(res.code) }
   if timed_out then
     lines[#lines] = lines[#lines] .. " (killed: exceeded timeout of " .. timeout_ms .. " ms)"
+  elseif capped and (res.signal or 0) ~= 0 then
+    lines[#lines] = lines[#lines] .. " (killed: output exceeded " .. cap .. " bytes)"
+  elseif (res.signal or 0) ~= 0 then
+    lines[#lines] = lines[#lines] .. " (killed by signal " .. res.signal .. ")"
   end
   if capped then
     lines[#lines + 1] = "output truncated at " .. cap .. " bytes per stream"
@@ -480,18 +486,22 @@ end
       .. " code and the parsed entries as `file:line:col: message` (capped),"
       .. " which is far smaller than raw output. Each output stream is capped at"
       .. " 262144 bytes before parsing (a note says when). The command runs in"
-      .. " Neovim's global working directory. Parameters: command (required)"
+      .. " Neovim's global working directory, and relative paths to existing files"
+      .. " in its output resolve against that directory. A run killed by its"
+      .. " timeout or by a signal ends the exit-code line with a \"(killed ...)\""
+      .. " note, and its exit code can be 0. Parameters: command (required)"
       .. " — the shell command, run via bash -lc; errorformat (optional) — a Vim"
       .. " 'errorformat' string describing the output (e.g."
       .. " \"%f:%l:%c: %m\" for `file:line:col: message`); when omitted, the"
-      .. " editor's current &errorformat is used. title (optional) — findings"
+      .. " global 'errorformat' is used. title (optional) — findings"
       .. " list title. timeout_ms (optional, default 300000). open (optional,"
       .. " default true) — open the findings list window when there are entries.",
     input_schema = {
       type = "object",
       properties = {
         command = { type = "string", description = "Shell command to run with bash -lc." },
-        errorformat = { type = "string", description = "Vim 'errorformat' describing the command output; omit to use the editor's current &errorformat." },
+        errorformat = { type = "string",
+          description = "Vim 'errorformat' describing the command output; omit to use the global 'errorformat'." },
         title = { type = "string", description = "Findings list title (default: the command)." },
         timeout_ms = { type = "integer", description = "Timeout in milliseconds (default 300000)." },
         open = { type = "boolean", description = "Open the findings list window when there are entries (default true)." },
@@ -510,6 +520,7 @@ return function(input, ctx)
 
   local proc
   local finished, timed_out = false, false
+  local run_cwd = vim.fn.getcwd(-1, -1)
   local stream_cap = 262144
   local streams, lens, capped = { out = {}, err = {} }, { out = 0, err = 0 }, false
   local function take(which, chunk)
@@ -537,7 +548,7 @@ return function(input, ctx)
       {
         text = true,
         detach = true,
-        cwd = vim.fn.getcwd(-1, -1),
+        cwd = run_cwd,
         stdout = function(_, chunk) take("out", chunk) end,
         stderr = function(_, chunk) take("err", chunk) end,
       },
@@ -580,12 +591,16 @@ return function(input, ctx)
   local title = (type(input.title) == "string" and input.title ~= "" and input.title)
     or ("straps: " .. cmd)
   -- Parse with the native errorformat machinery: the given efm, else the
-  -- editor's current &errorformat. getqflist({lines, efm}) never touches the
+  -- global 'errorformat', behind a %D entry and a first line naming run_cwd so
+  -- relative paths resolve there. getqflist({lines, efm}) never touches the
   -- real list, so we can filter to valid entries before setting it.
-  local parse_opts = { lines = lines, title = title }
+  local efm = vim.go.errorformat
   if type(input.errorformat) == "string" and input.errorformat ~= "" then
-    parse_opts.efm = input.errorformat
+    efm = input.errorformat
   end
+  local marker = "straps-run-quickfix-cwd: "
+  table.insert(lines, 1, marker .. run_cwd)
+  local parse_opts = { lines = lines, title = title, efm = "%D" .. marker .. "%f," .. efm }
   local parsed = vim.fn.getqflist(parse_opts)
   local all = parsed.items or {}
   local valid = {}
@@ -616,6 +631,8 @@ return function(input, ctx)
   local out = { "exit code: " .. tostring(res.code) }
   if timed_out then
     out[#out] = out[#out] .. " (killed: exceeded timeout of " .. timeout_ms .. " ms)"
+  elseif (res.signal or 0) ~= 0 then
+    out[#out] = out[#out] .. " (killed by signal " .. res.signal .. ")"
   end
   if capped then
     out[#out + 1] = "output truncated at " .. stream_cap .. " bytes per stream; entries past the cut were not parsed"

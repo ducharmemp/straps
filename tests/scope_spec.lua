@@ -15,6 +15,7 @@ local script = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(script, ":p"), ":h:h")
 vim.opt.runtimepath:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
+dofile(root .. "/tests/helpers/route_stub.lua").install()
 
 local straps = require("straps").setup({ provider = "anthropic" })
 straps.config.session_dir = vim.fn.tempname()
@@ -608,7 +609,7 @@ for _, provider in ipairs({ "anthropic", "openai", "llamacpp" }) do
   end)
 end
 
-it("readonly child: writes are denied by the child-scope confirm", function()
+it("readonly child: writes are denied by the child permission check", function()
   allow_all() -- parent-side confirm allows spawn; the CHILD scope must deny
   define("fn.provider", "fn", "test: readonly child tries to write", [==[
 return function(req, ctx)
@@ -661,7 +662,7 @@ end
   assert(child, "readonly child buffer not found")
   local ctext = buf_text(child)
   assert(ctext:find("readonly subagent: write_file is not allowed", 1, true),
-    "write should be denied by the child-scope confirm:\n" .. ctext:sub(-400))
+    "write should be denied by the child permission check:\n" .. ctext:sub(-400))
   -- The child's system block is composed for its shape: subagent section in,
   -- readonly note in, parent-only # Subagents guidance out.
   assert(ctext:find("# You are a subagent", 1, true),

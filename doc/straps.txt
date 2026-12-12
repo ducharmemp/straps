@@ -453,6 +453,37 @@ integration or live calibration.
 			buffer (|:w|) re-executes it, redefining the entry.
 			Completion lists every entry. See |straps-registry|.
 
+							*:StrapsPromote*
+:StrapsPromote[!] {name}
+			From a session buffer, append that session's own
+			definition of tool or skill {name} to the nearest
+			`.straps.lua` above the working directory, or to a new
+			one at the jj/git root (else the working directory).
+			With [!], append to the global corpus
+			(`stdpath("config")/straps/init.lua`) instead. A split
+			shows the rendered definition and a dialog asks before
+			writing. Refuses protected names, a target file that
+			is not a regular file, a `.straps.lua` whose current
+			content is not trusted, a file that already defines
+			{name}, a name that already has a global definition
+			(a builtin or a `.straps.lua` entry), and names the
+			session did not define itself.
+			Defines the entry globally first; a guard veto writes
+			nothing. Then writes the file, keeping its mode, and
+			records the project file's new hash as trusted.
+			Other sessions see a new global tool, which asks for
+			confirmation on each call like any project tool until
+			you allow it. The session you promoted from keeps its
+			own copy, including in <transcript>.tools.json.
+			The global corpus runs at startup before the guard
+			chain freezes, so a definition promoted with [!] runs
+			its top-level code with the chain still open. Read
+			the whole definition before you approve it.
+			Approved Lua (|eval_lua|) can call the underlying
+			`require("straps").promote()`, as it can write any
+			file. Completion lists the session's own tools and
+			skills.
+
 							*:StrapsRegistry*
 :StrapsRegistry		Open a scratch listing of every registry entry in a
 			split (|<mods>| as for |:Straps|); <CR> on a line
@@ -920,8 +951,11 @@ skill_discovery		(boolean) true. false turns off SKILL.md discovery
 			(|straps-skill-files|).
 skill_roots		(list|nil) nil -> ~/.agents/skills, ~/.claude/skills,
 			stdpath("config")/straps/skills. A list replaces those
-			user roots; {} scans none. Entries in this list and in
-			skill_paths expand ~ and resolve relative to the cwd.
+			user roots; {} scans none. Runtimepath roots
+			(|straps-skill-files|) are kept, including
+			stdpath("config")/after/straps/skills. Entries in
+			this list and in skill_paths expand ~ and resolve
+			relative to the cwd.
 skill_paths		(list) {}. Extra skill roots, scanned last, so they win
 			a name collision.
 session_dir		(string|nil) nil -> stdpath("data")/straps/sessions.
@@ -1078,7 +1112,8 @@ automatically at session start (direnv-style sha256 trust; you are prompted,
 defaulting to No, on new or changed content). It is plain Lua:
 `registry.define{...}` calls, which is exactly what `registry.render(name)`
 emits — so appending a |:StrapsEdit| buffer's content to `.straps.lua` keeps
-an entry across restarts. See |straps-health| for the trust state.
+an entry across restarts. |:StrapsPromote| does that for a session tool or
+skill and records the new trust hash. See |straps-health| for the trust state.
 
 Inspect and edit from Lua:
 >lua
@@ -1112,6 +1147,21 @@ session shadow or a redefinition of that tool no longer matches the grant:
 the default |hook.confirm| prompts again, a subagent's gate denies. A scope's
 parent is fixed when the scope is created.
 
+							*straps-tabular*
+Extensions that draw data from a file call
+`require("straps.tabular").read(source)`. source holds format ("csv" or
+"json"), exactly one of path and bufnr, and optional 1-based inclusive
+start_line and end_line on a loaded buffer. A loaded buffer for path wins
+over the file on disk. A leading UTF-8 byte-order mark is dropped. The call
+returns rows, origin, columns, or nil, reason. CSV values stay strings;
+JSON null arrives as |vim.NIL|. origin and reasons have control characters
+escaped; columns are not escaped, so check a name with column_name() before
+drawing it. Limits: MAX_BYTES (1 MiB) and MAX_ROWS (10,000). validate(source)
+checks the fields without reading. number(value, is_csv) returns a finite
+number or nil. Row numbers in refusals count data rows from 1, after the
+header. The README section "Reading CSV and JSON sources" lists the
+refusals.
+
 ==============================================================================
 7. TOOLS						*straps-tools*
 
@@ -1129,6 +1179,7 @@ with "<tool>: no LSP client ..." and the loop marks it an error):
 	lsp_status,
 	declaration, definition, type_definition, implementation,
 	references, hover, tree_sitter_status, node_at, read_node,
+	read_findings,
 	symbols,
 	read_symbol, workspace_symbols, code_action, rename_symbol,
 	format, bulk_replace
@@ -1162,8 +1213,9 @@ with a preview share one split beside the session window, swapped as the
 selection moves; `content` opens a bottom scratch split. Focus returns to
 the window the user was in before the question.
 
-`bash` runs `bash -lc` in Neovim's current directory (|getcwd()|), so a
-leading `cd <project> &&` is unnecessary. It refuses read/search/list
+`bash` runs `bash -lc` in Neovim's global working directory
+(`getcwd(-1, -1)`); prefix `cd <dir> &&` only when the project is in
+another directory. It refuses read/search/list
 commands (cat/head/tail/sed -n/wc, grep/rg, ls/find/fd, stat/file) run bare
 or piped only into head/tail/wc/sort/uniq/cut/tr, and bare curl/wget of a URL,
 also behind one leading `cd <dir> &&`, and names the native tool to use
@@ -1251,13 +1303,13 @@ name `hook.NAME.<suffix>`); no need to redefine the default.
 
 The fanned-out hooks: |hook.after_write| (all string results appended to the
 tool result; a raising subscriber becomes a `[hook <name> error: ...]` line),
-and the loop's |hook.on_run_start| / |hook.on_run_end| / |hook.on_turn_start|
-/ |hook.before_tool|. |hook.after_tool| is fanned out as a FOLD: each
-subscriber gets the CURRENT result and any non-nil return replaces it for the
-next one, in registration order. |hook.guard| is a fold with the opposite error
-policy: every guard runs and a raising guard BLOCKS. NOT fanned out (single
-entry, called directly): |hook.confirm|, |hook.on_progress|, and
-`hook.on_define`.
+the loop's |hook.on_run_start| / |hook.on_run_end| / |hook.on_turn_start|
+/ |hook.before_tool|, and |hook.on_file_result|. |hook.after_tool| is fanned
+out as a fold: each subscriber gets the current result and any non-nil
+return replaces it for the next one, in registration order. |hook.guard| is a
+fold with the opposite error policy: every guard runs and a raising guard
+blocks. Single entry, not fanned out: |hook.confirm|, |hook.on_progress|,
+and |hook.on_define|.
 						*hook.confirm*
 hook.confirm(name, input, ctx, call_id?) -> allowed, reason, source
 		A refusal with source `"hook"` is a policy veto and reads
@@ -1291,7 +1343,11 @@ hook.confirm(name, input, ctx, call_id?) -> allowed, reason, source
 		confirmed before the first one runs; for a second edit to the
 		same file, `ctx.batch_preview(path)` returns the file as the
 		earlier edits of the segment leave it, and the diff preview
-		is computed against that text.
+		is computed against that text. For a readonly/allow-gated
+		child, `registry.child_permission` runs first: a refusal
+		returns its reason, and an allowed call returns true with
+		no prompt while the stock hook is active. A custom
+		`hook.confirm` still runs for that call and can veto it.
 
 						*hook.guard* *straps-guards*
 hook.guard.<suffix>(op, ...) -> verdict, reason
@@ -1321,9 +1377,7 @@ hook.guard.<suffix>(op, ...) -> verdict, reason
 		`registry.call`; on the loop path a before/after guard may
 		`ctx.await` (a model-based classifier is a curl).
 
-		Scope guards by `op` and name. A guard blocking every
-		`define` during a run breaks `spawn`, which defines the
-		child's confirm shadow. Each guard call logs a
+		Scope guards by `op` and name. Each guard call logs a
 		`{ ev = "guard", op, name, guard, verdict, ms }` event to
 		|fn.log|. Example — refuse writes to the straps config dir: >lua
 		require("straps.registry").define{
@@ -1351,10 +1405,14 @@ hook.guard.<suffix>(op, ...) -> verdict, reason
 
 						*hook.after_write*
 hook.after_write(path, ctx) -> string|nil
-		Called after write_file / edit_file / patch_file. If it returns a
-		string, Straps appends it to the tool result. The default requests
-		pull diagnostics for the saved buffer and adds ERROR/WARN
-		replies to the tool result. Push updates still reach Neovim and
+		Called after write_file / edit_file / patch_file, after format
+		when it changes the file, and for each buffer in the LSP
+		WorkspaceEdit that fix_diagnostic, code_action, rename_symbol
+		or move_file(s)/delete_file(s) apply. Edits through
+		workspace/executeCommand, bulk_replace and undo_edit do not
+		call it. If it returns a string, Straps appends it to the
+		tool result. The default requests pull diagnostics for the
+		saved buffer and adds ERROR/WARN replies to the tool result. Push updates still reach Neovim and
 		do not delay the write. With no pull provider or no async context,
 		this default appends nothing. Turn off with
 		|straps-config| `after_write_diagnostics = false`, or redefine
@@ -1439,12 +1497,25 @@ fn.session_notify({bufnr}, {text}, {opts})
 		harness-to-agent channel at once.
 
 						*fn.notify_watchers*
-fn.notify_watchers({target}, {event}, {reason}, {cancelled})
+fn.notify_watchers({target}, {event}, {reason}, {cancelled}, {snapshot})
 		Deliver a lifecycle event of session {target} to the sessions
-		watching it (|watch_agent|). Called from the StrapsRunStart and
-		StrapsRunEnd User autocmds and from BufUnload, always resolved
-		in the global scope; each watcher is notified under its own
-		scope. See |straps-watch-agent-tool| for the delivery rules.
+		watching it (|watch_agent|). Called from the |StrapsRunStart|,
+		|StrapsRunEnd|, |StrapsBlocked| and |StrapsSessionClosed| User
+		autocmds, always resolved in the global scope; each watcher is
+		notified under its own scope. {event} is `run_start`,
+		`run_end`, `blocked` ({reason} is the wait kind) or `closed`.
+		A `blocked` event never starts a watcher's run; a
+		redefinition must keep that rule, and one written before
+		`blocked` existed wakes idle watchers on it. For `closed`,
+		{snapshot} is `{ watchers, label }` taken at |BufUnload|; it
+		is nil for every other event. `watchers` has the shape of
+		`b:straps_watchers`, `{ [tostring(watcher)] = { events,
+		wake } }`. When {target} is no longer a session buffer
+		(wiped, or its `b:` variables cleared by `:bdelete`) the
+		snapshot's watchers are used; otherwise the live
+		`b:straps_watchers`. A redefinition that ignores {snapshot}
+		delivers no `closed` after `:bdelete` or `:bwipeout`. See
+		|straps-watch-agent-tool| for the delivery rules.
 
 						*fn.spawn_notice*
 fn.spawn_notice({child}, {reason})
@@ -1485,7 +1556,10 @@ hook.on_progress(ev, ctx)
 		Progress display policy. Default draws the virt-text indicator
 		on the session buffer. `ev.type` is one of `start` `thinking`
 		(with `turn`, `max`) `tool` (with `name`) `tool_done` (with
-		`name`, `is_error`) `steer_queued` `done` (with `reason`).
+		`name`, `is_error`) `gate` (with `name`; emitted before a call
+		in a serial segment enters the permission gate, whether or not
+		it prompts, and not for parallel read batches) `steer_queued`
+		`done` (with `reason`).
 		Redefine to reroute to vim.notify, fidget.nvim, etc.
 
 						*hook.before_tool*
@@ -1507,6 +1581,13 @@ hook.on_file_result(name, files, ctx)
 		For glob, files is { cwd, paths } with complete original match
 		lines that survived truncation and guards. Failed calls do
 		not notify this hook. cwd is the execution working directory.
+
+						*hook.on_define*
+hook.on_define(entry)
+		Called with a copy of each entry's fields after
+		`registry.define` stores it, under `pcall`, so a raising hook
+		never breaks the definition. Not called for guard definitions.
+		Single entry (not fanned out). Not registered by default.
 
 ==============================================================================
 9. CORE FUNCTIONS (fn.*)				*straps-fn*
@@ -2120,12 +2201,46 @@ the agent lists them with the `skill` tool and loads one by name. Define one
 with `registry_define` (kind "skill", source = the prose). Contrast with
 tools/hooks/fns, which add capability.
 
-Two skills ship as builtins: `skill.showing_user` — the full presentation
-guidance behind the core prompt's `# Showing the user` stub, loaded before
-building a hand-off view — and `skill.multiplayer`, the protocol for working
-alongside another agent in the same Neovim (see |straps-multiplayer|). Both
-are registered with define_default, so redefining them survives re-running
-setup().
+Ten skills ship as builtins, all registered with define_default, so
+redefining one survives re-running setup():
+
+	`skill.showing_user`	the full presentation guidance behind the
+				core prompt's `# Showing the user` stub
+	`skill.multiplayer`	the protocol for working with another agent
+				in the same Neovim (|straps-multiplayer|)
+	`skill.self_extension`	every hook with its signature and fan-out,
+				editor events and harness channels,
+				how a formatter subscriber reloads the
+				buffer, and which session entries persist
+	`skill.managing_context`
+				`transcript_excise`, rollover, compaction
+				and reading the predecessor transcript
+	`skill.choosing_edit_tools`
+				which edit tool fits, including moves,
+				renames and deletes, and how to read one
+				syntax node
+	`skill.guards`		how the agent helps the user install a
+				|hook.guard| it cannot install itself
+	`skill.writing_skills`	how to write a trigger that loads the
+				skill, where a skill lives, and name
+				rules
+	`skill.inspecting_editor`
+				reading editor state with `eval_lua`:
+				registers, marks, the jumplist, the
+				quickfix list, messages, and where an
+				option or mapping was set
+	`skill.editing_neovim_config`
+				finding, changing, checking and
+				applying changes to the user's Neovim
+				configuration
+	`skill.running_checks`
+				errorformats and output flags from
+				compiler plugins, reading `run_quickfix`
+				results, and why diagnostics alone do
+				not show code is clean
+
+The prose lives in `lua/straps/skills.lua`, except the first two, which live
+in `lua/straps/provider.lua`.
 
 SKILL.md files						*straps-skill-files*
 
@@ -2135,6 +2250,16 @@ has `name` and `description`, followed by a markdown body.
 `fn.discover_skills` scans these roots in order, and a later root wins a name
 collision:
 
+	straps/skills in each runtimepath directory, as Neovim orders
+	    overrides: among entries that do not end in after/, the
+	    earliest wins; an after/ entry overrides all of those,
+	    and among after/ entries the later wins. Straps resolves
+	    each entry's realpath and scans a directory once, at its
+	    first position; a directory counts as after/ when any
+	    runtimepath entry that resolves to it ends in after/.
+	    stdpath("config")/straps/skills is skipped here (scanned
+	    below only as a default user root), and
+	    stdpath("config")/after/straps/skills is scanned here.
 	~/.agents/skills
 	~/.claude/skills
 	stdpath("config")/straps/skills
@@ -2145,25 +2270,33 @@ collision:
 
 Each immediate subdirectory of a root that contains a file named `SKILL.md`
 is one skill. The `# Skills` prompt section lists it as
-`- <name>: <description>` without file paths, and the `skill` tool loads its body
-plus a footer naming the skill directory and up to 50 bundled files, sorted,
-at most three directory levels deep (listed, not read; the list is marked
-truncated past 50 files or when entries remain past 2000 scanned).
+`- <name>: <description>` without file paths, and the `skill` tool loads its
+body plus a footer naming the skill directory and up to 50 bundled files,
+sorted, at most three directory levels deep (listed, not read; the list is
+marked truncated past 50 files or when entries remain past 2000 scanned).
 
-A name that starts with `-` or has characters outside [A-Za-z0-9_-], an empty
-description, a missing or unclosed frontmatter, or a frontmatter longer than
-400 lines skips the file; other spec violations only warn. Discovered skills
-are files, not registry entries: registry_list and registry_get do not show
-them. A `skill.<name>` registry entry of the same name shadows the file.
-Discovery reruns for each new session and each `skill` call, so an edited
-`SKILL.md` takes effect without a restart.
+A name longer than 256 characters, a name that starts with `-` or has
+characters outside [A-Za-z0-9_-], an empty description, a missing or
+unclosed frontmatter, or a frontmatter longer than 400 lines or 64 KiB skips
+the file. A description longer than 1024 characters is truncated to 1024
+characters with a warning; other spec violations only warn. Discovered
+skills are files, not registry entries: registry_list and registry_get do
+not show them. A `skill.<name>` registry entry hides a SKILL.md whose name
+equals <name> exactly, and discovery reports no diagnostic for it: a SKILL.md
+named `guards` is hidden, and one named `self-extension` is not hidden by
+`skill.self_extension`. Discovery reruns for each new session and each `skill`
+call, so an edited `SKILL.md` takes effect without a restart.
 
 Project-tier skills load without a trust prompt, like AGENTS.md: a cloned
-repository's skill descriptions enter the system prompt. Each SKILL.md and
-each listed bundled file must resolve inside its skill directory: a bundled
-symlink is listed only when it points to a regular file inside that
-directory, and symlinked directories are not followed. A skill whose path
-contains a control character is skipped. `:checkhealth straps` lists
+repository's skill descriptions enter the system prompt. Runtimepath skills
+also load without one. They come from directories that already hold code
+Neovim runs (plugin/, start packages under 'packpath'), including
+start packages that were not loaded and relative 'runtimepath' entries,
+which resolve against the cwd like the project tier. Each SKILL.md and
+each listed bundled file must resolve inside its skill directory: a
+bundled symlink is listed only when it points to a regular file inside
+that directory, and symlinked directories are not followed. A skill whose
+path contains a control character is skipped. `:checkhealth straps` lists
 discovered skills, shadowed ones, and parse diagnostics. Set
 `skill_discovery = false` to turn discovery off.
 
@@ -2223,8 +2356,8 @@ bare entry in the `define` category (`"define"` or `registry_define`).
 define session skills. Restricted children deny direct global or protected
 definitions. A tool-name grant covers exactly that tool even when its
 category is not granted.
-child gets a confirm shadow: read-only calls, granted categories/tools,
-builtin watch/unwatch calls on any agent, and messages to `"parent"` run
+A restricted child gets these rules: read-only calls, granted categories/tools,
+builtin watch/unwatch calls on any agent, and builtin messages to `"parent"` run
 unprompted. Every other call is denied without a dialog. `readonly = true`
 is the same as `allow = {}`, including those watch and messaging exceptions.
 `readonly` and `allow` together error.
@@ -2347,18 +2480,29 @@ send_message	Tool. Send a message to another session in this Neovim:
 					*straps-watch-agent-tool* *watch_agent*
 watch_agent	Tool. Subscribe to another session's lifecycle: `to` is its
 		buffer number as digits or `"parent"`; `events` is any of
-		`run_start`, `run_end`, `closed` (default `run_end` and
-		`closed`); `wake` defaults to true. When a watched event
-		fires, a `[straps] watched agent <label> (buffer N): <event>`
-		notice reaches the watcher: as steering if it is running (a
-		`spawn_wait` it is blocked in returns early), and if it is
-		idle with `wake` true, the notice is queued and its run is
-		STARTED. Each watch fires once and is then removed. A stopped
-		run (by you, its parent's stop, or a `spawn_wait` timeout)
-		notifies nobody and leaves the watch armed. `closed` fires
-		when the buffer is unloaded or
-		wiped, once, and never while Neovim exits. An idle watcher is
-		not started, and the notice is appended instead, when:
+		`run_start`, `run_end`, `blocked`, `closed` (default
+		`run_end` and `closed`); `wake` defaults to true. When a
+		watched event fires, a `[straps] watched agent <label>
+		(buffer N): <event>` notice reaches the watcher: as steering
+		if it is running (a `spawn_wait` it is blocked in returns
+		early), and if it is idle with `wake` true, the notice is
+		queued and its run is STARTED. Each watch fires once and is
+		then removed. A stopped run (by you, its parent's stop, or a
+		`spawn_wait` timeout) notifies nobody and leaves the watch
+		armed. `blocked` fires on |StrapsBlocked|, when the session
+		starts waiting on you for a permission, consent or question
+		answer; its notice reads `blocked (<kind>): it started
+		waiting on the user`, and it never starts the watcher's run.
+		Like any event, it removes the whole watch, so a watch on
+		`blocked` and `run_end` gets no later `run_end`. Prompts
+		from a replacement `hook.confirm` or question UI that skips
+		`attention.wait` fire no `blocked`. `closed` fires on
+		|StrapsSessionClosed|: after the buffer unloads, from a
+		scheduled callback, only when the unload is still in effect,
+		never on `:edit!`, and never while Neovim exits. An idle
+		watcher is not started, and the notice is appended instead,
+		when:
+		- the event is `blocked`;
 		- `wake` is false;
 		- its trailing prompt holds text you have not sent;
 		- you stopped it with |:StrapsStop| or the dashboard `x` key;
@@ -2506,22 +2650,70 @@ b:straps_run_reason	The last observed run-ending reason: "ok",
 			"error". Cleared when a new run starts. This value
 			belongs to the loaded buffer and is not persisted.
 
-The loop fires these |User| autocmds on every run, from the loop itself, so
-redefining `hook.on_run_start` or `hook.on_run_end` does not silence them.
-Each callback receives the fields below in `args.data`.
+Straps fires these |User| autocmds from its own modules, not through
+registry hooks, so redefining `hook.on_run_start`, `hook.on_run_end` or any
+other hook does not silence the run events or |StrapsSessionClosed|;
+|StrapsBlocked| and |StrapsUnblocked| depend on the prompt calling
+`attention.wait`, as described below. Each callback receives the fields below
+in `args.data`. The loop fires the run events for every run it admits, except
+that a run ended by a transaction fault fires no |StrapsStatusChanged| idle
+and no |StrapsRunEnd|.
 
 						*StrapsRunStart*
 StrapsRunStart		A run started. `data = { bufnr }`.
 						*StrapsRunEnd*
-StrapsRunEnd		A run ended. `data = { bufnr, reason, turns }`.
-			`reason` is "ok", "cancelled", "max_turns",
-			"stalled", "blank" or "error"; `turns` is the
-			number of turns the run took.
+StrapsRunEnd		A run ended. `data = { bufnr, reason, turns,
+			cancelled }`. `reason` is "ok", "cancelled",
+			"max_turns", "stalled", "blank" or "error";
+			`turns` is the number of turns the run took;
+			`cancelled` is true when the run was stopped.
 						*StrapsStatusChanged*
-StrapsStatusChanged	Fired right after each |b:straps_status| change.
+StrapsStatusChanged	Fired right after each |b:straps_status| change,
+			except the idle stamp of a transaction fault.
 			`data = { bufnr, status }`. At run end it fires
 			before |StrapsRunEnd|, so a StrapsRunEnd callback
 			that starts another run sees no stale idle event.
+						*StrapsBlocked*
+StrapsBlocked		The session's run started waiting on the user.
+			`data = { bufnr, kind }`; `kind` is "permission",
+			"consent" or "question". Fires when a wait opens
+			while none is open; a second wait, or another
+			kind while one is open, fires nothing.
+						*StrapsUnblocked*
+StrapsUnblocked		The session stopped waiting on the user.
+			`data = { bufnr }`. Fires when the last open wait
+			is released, when the run ends with a wait open
+			(before the idle |StrapsStatusChanged| and
+			|StrapsRunEnd|, and also on a transaction fault),
+			or when the buffer unloads with a wait open.
+						*StrapsSessionClosed*
+StrapsSessionClosed	The session buffer was unloaded or wiped, and
+			stayed so. `data = { bufnr }`. Fires from a
+			callback scheduled after |BufUnload|, so `bufnr`
+			may already be invalid and the buffer's `b:`
+			variables gone; check |nvim_buf_is_valid()|.
+			`:edit!` and a `:bunload` followed by a reload in
+			the same tick fire nothing. The session's last
+			|StrapsRunEnd| can come before or after it.
+
+|StrapsBlocked| and |StrapsUnblocked| come from the waits that the built-in
+permission, consent and question prompts record through `straps.attention`;
+a replacement `hook.confirm` or question UI that does not call
+`attention.wait` fires neither. Waits raised under a pipeline stage's or a
+parallel batch tool's context count for the owning run. When an unload
+leaves the run going (`:edit!`, `:bunload`, `:bdelete`), |StrapsUnblocked|
+fires at the unload even if a prompt is still open, and later prompts of that
+run fire no |StrapsBlocked|. Quitting Neovim fires no |StrapsSessionClosed|,
+including for a session unloaded on the same command line as the quit;
+|StrapsUnblocked| can still fire for each blocked session while Neovim
+exits, until |VimLeavePre|; after it, neither wait event fires.
+
+Callbacks of |StrapsBlocked|, |StrapsUnblocked| and |StrapsSessionClosed|
+must |vim.schedule()| any action. The prompt can be created after
+StrapsBlocked fires, and StrapsUnblocked at run end fires before the idle
+stamp. A synchronous prompt (`permission_review = "modal"`) can have ended
+by the time a scheduled callback runs. Create these autocmds in a named
+|augroup|: they outlive the session that created them.
 
 Example: notify when an agent finishes, and a bufferline component: >lua
 	vim.api.nvim_create_autocmd("User", {

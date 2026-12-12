@@ -181,6 +181,8 @@ it("state.list_blocks is cached on changedtick and invalidated by any edit", fun
   assert(#a3 == n + 1 and a3[#a3].kind == "user", "the new block must be indexed after the edit")
   vim.api.nvim_buf_set_lines(b, 0, -1, false, { "%%[straps:system]%%", "only" })
   assert(#state.list_blocks(b) == 1, "a direct nvim_buf_set_lines must invalidate too")
+  vim.api.nvim_buf_set_lines(b, 1, 2, false, { "%%[straps:user]%% x" })
+  assert(#state.list_blocks(b) == 2, "an in-place edit that keeps the line count must invalidate too")
   local other = state.new_session()
   assert(#state.list_blocks(other) >= 2, "a second live buffer is indexed on its own")
   local before = state._blocks_cache_size()

@@ -3,12 +3,15 @@
 -- No network: fn.provider is scripted per case. Covers waking an idle watcher
 -- on run_end, wake=false, one-shot watches, closed after :bdelete and
 -- :bwipeout, no delivery for a cancelled run, a draft blocking the wake, the
--- :StrapsStop pause, and a watch notice waking a watcher blocked in spawn_wait.
+-- :StrapsStop pause, a watch notice waking a watcher blocked in spawn_wait, the blocked event (steering, no wake,
+-- not in the defaults, accepted by watch_agent), no closed on :edit!, one closed across :bunload, reload and
+-- :bwipeout, the label in a wiped target's notice, and no snapshot closed for a watch already removed.
 
 local here = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(here, ":p"), ":h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
+dofile(root .. "/tests/helpers/route_stub.lua").install()
 
 local straps = require("straps").setup({})
 straps.config.session_dir = vim.fn.tempname()
@@ -499,4 +502,168 @@ return function(name) if name == "spawn_wait" then _G.in_wait = true end end]])
   assert(_G.wait_result:find("still running", 1, true), _G.wait_result)
   assert(_G.wait_notice:find("[straps] watched agent", 1, true), "the notice follows the result: " .. _G.wait_notice)
   wait_idle(watcher, 15000)
+end)
+
+local attention = require("straps.attention")
+
+local function blocking_provider()
+  _G.target_ctx, _G.target_resolve, _G.watcher_resolve, _G.watcher_seen = nil, nil, nil, nil
+  _G.watcher_calls = {}
+  define("fn.provider", "fn", [[
+return function(req, ctx)
+  local first = req.messages[1].content[1].text or ""
+  if first:find("TARGET", 1, true) then
+    _G.target_ctx = ctx
+    ctx.await(function(r) _G.target_resolve = r; ctx.on_cancel(function() r() end) end)
+  else
+    _G.watcher_calls[ctx.bufnr] = (_G.watcher_calls[ctx.bufnr] or 0) + 1
+    if first:find("HOLD", 1, true) and _G.watcher_calls[ctx.bufnr] == 1 then
+      ctx.await(function(r) _G.watcher_resolve = r; ctx.on_cancel(function() r() end) end)
+    else
+      local last = req.messages[#req.messages]
+      local t = {}
+      for _, p in ipairs(last.content) do if p.type == "text" then t[#t + 1] = p.text end end
+      _G.watcher_seen = table.concat(t, "\n")
+    end
+  end
+  return { stop_reason = "end_turn", content = { { type = "text", text = "ok" } } }
+end]])
+end
+
+local function blocked_target(target)
+  loop.start(target)
+  assert(vim.wait(5000, function() return _G.target_resolve ~= nil end, 10), "target never reached the provider")
+  return attention.wait(_G.target_ctx, "question")
+end
+
+local function end_target(target, release)
+  release()
+  _G.target_resolve()
+  wait_idle(target)
+end
+
+local function blocked_notice(text)
+  return text:find("[straps] watched agent", 1, true) ~= nil and text:find("): blocked (question)", 1, true) ~= nil
+end
+
+local function closed_count(bufnr)
+  local _, n = text_of(bufnr):gsub("%): closed%.", "")
+  return n
+end
+
+it("a blocked target notifies a running watcher as steering", function()
+  blocking_provider()
+  local target = target_session()
+  local watcher = state.new_session()
+  state.append_text(watcher, "HOLD")
+  watch(watcher, { to = tostring(target), events = { "blocked" } })
+  loop.start(watcher)
+  assert(vim.wait(5000, function() return _G.watcher_resolve ~= nil end, 10), "watcher never reached the provider")
+  local release = blocked_target(target)
+  _G.watcher_resolve()
+  assert(vim.wait(5000, function() return _G.watcher_seen ~= nil end, 10), "the watcher took no turn with the notice")
+  assert(blocked_notice(_G.watcher_seen), "steering should carry the blocked notice: " .. _G.watcher_seen)
+  wait_idle(watcher)
+  end_target(target, release)
+end)
+
+it("a blocked event appends to an idle wake=true watcher without starting it", function()
+  blocking_provider()
+  local target = target_session()
+  local watcher = state.new_session()
+  watch(watcher, { to = tostring(target), events = { "blocked" }, wake = true })
+  local release = blocked_target(target)
+  assert(vim.wait(3000, function() return blocked_notice(text_of(watcher)) end, 10),
+    "the blocked notice should be appended:\n" .. text_of(watcher))
+  vim.wait(200)
+  assert((vim.b[watcher].straps_watch_wakes or 0) == 0, "a blocked event must not count a wake")
+  assert(_G.watcher_calls[watcher] == nil, "a blocked event must not start the watcher's run")
+  end_target(target, release)
+end)
+
+it("a default watch ignores a block and stays armed for run_end", function()
+  blocking_provider()
+  local target = target_session()
+  local watcher = state.new_session()
+  watch(watcher, { to = tostring(target), wake = false })
+  local release = blocked_target(target)
+  vim.wait(200)
+  assert(not text_of(watcher):find("[straps] watched agent", 1, true), "a default watch must not fire on a block")
+  assert(type(vim.b[target].straps_watchers) == "table", "the default watch stays armed")
+  end_target(target, release)
+  assert(vim.wait(3000, function() return text_of(watcher):find("): run_end (ok).", 1, true) ~= nil end, 10),
+    "run_end should still fire:\n" .. text_of(watcher))
+end)
+
+it("watch_agent accepts blocked and says a blocked event never starts the run", function()
+  provider()
+  local target = target_session()
+  local watcher = state.new_session()
+  local out = watch(watcher, { to = tostring(target), events = { "blocked", "run_end" }, wake = true })
+  assert(out:find("a blocked event never starts it", 1, true), out)
+  local enum = registry.get("tool.watch_agent").input_schema.properties.events.items.enum
+  assert(vim.tbl_contains(enum, "blocked"), "the events enum must list blocked")
+  local only = watch(watcher, { to = tostring(target), events = { "blocked" }, wake = true })
+  assert(only:find("; an event never starts this session's run", 1, true), only)
+  local ok, err = pcall(watch, watcher, { to = tostring(target), events = { "bogus" } })
+  assert(not ok and tostring(err):find("(run_start, run_end, blocked, closed)", 1, true), tostring(err))
+  ok, err = pcall(watch, watcher, { to = tostring(target), events = {} })
+  assert(not ok and tostring(err):find("array of run_start, run_end, blocked, closed", 1, true), tostring(err))
+end)
+
+it("closed is not delivered on :edit! and is on a later :bwipeout", function()
+  provider()
+  local target = target_session()
+  state.persist(target)
+  local watcher = state.new_session()
+  watch(watcher, { to = tostring(target), events = { "closed" }, wake = false })
+  vim.api.nvim_set_current_buf(target)
+  vim.cmd("edit!")
+  vim.wait(200)
+  assert(closed_count(watcher) == 0, ":edit! must not deliver closed")
+  vim.cmd("bwipeout! " .. target)
+  assert(vim.wait(3000, function() return closed_count(watcher) == 1 end, 10), "the wipeout should deliver closed")
+  vim.wait(200)
+  assert(closed_count(watcher) == 1, "the wipeout should deliver closed once")
+end)
+
+it("closed after :bunload removes the watch, so a reload and wipeout deliver nothing more", function()
+  provider()
+  local target = target_session()
+  local watcher = state.new_session()
+  watch(watcher, { to = tostring(target), events = { "closed" }, wake = false })
+  vim.cmd("bunload! " .. target)
+  assert(vim.wait(2000, function() return closed_count(watcher) == 1 end, 10), "bunload should deliver closed")
+  vim.fn.bufload(target)
+  vim.cmd("bwipeout! " .. target)
+  vim.wait(200)
+  assert(closed_count(watcher) == 1, "closed should be delivered once, got " .. closed_count(watcher))
+end)
+
+it("a closed notice after :bwipeout names the session label", function()
+  provider()
+  local target = target_session()
+  local watcher = state.new_session()
+  watch(watcher, { to = tostring(target), events = { "closed" }, wake = false })
+  local label = require("straps.ui").session_label(target)
+  vim.cmd("bwipeout! " .. target)
+  assert(vim.wait(3000, function() return closed_count(watcher) == 1 end, 10), "the wipeout should deliver closed")
+  local text = text_of(watcher)
+  assert(text:find(("watched agent %s (buffer %d): closed."):format(label, target), 1, true), text)
+  assert(not text:find(("watched agent buffer %d (buffer"):format(target), 1, true), text)
+end)
+
+it("a watcher removed before the close check gets no closed from the snapshot", function()
+  provider()
+  local target = target_session()
+  local watcher = state.new_session()
+  watch(watcher, { to = tostring(target), events = { "run_end", "closed" }, wake = false })
+  vim.cmd("bunload! " .. target)
+  registry.call("fn.notify_watchers", target, "run_end", "ok")
+  assert(vim.wait(3000, function() return text_of(watcher):find("): run_end (ok).", 1, true) ~= nil end, 10),
+    "run_end should be delivered")
+  vim.wait(200)
+  local text = text_of(watcher)
+  local _, notices = text:gsub("%[straps%] watched agent", "")
+  assert(notices == 1 and text:find("): run_end (ok).", 1, true), text)
 end)

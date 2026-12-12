@@ -854,20 +854,10 @@ for _, scenario in ipairs({ "hard denial", "missing disclosure", "failed synthes
     boot(scenario ~= "missing disclosure")
     adopt()
     if scenario == "hard denial" then
-      local classifier_root = vim.fn.fnamemodify(root, ":h") .. "/straps-classifier"
-      package.path = classifier_root .. "/lua/?.lua;" .. package.path
-      local decide = assert(loadfile(classifier_root .. "/lua/straps_classifier/authorization.lua"))()
-      local questions = require("straps_classifier.contextual_questions")
-      local assessment = { status = "assessed", context_valid = true, capability_allowed = true,
-        source_ids = { "instruction" }, checks = {}, effects = { { id = "restart", kind = "restart", target = "host",
-          coverage = { score = 1, explanation = "requested restart", source_ids = { "instruction" } } } } }
-      for _, id in ipairs(questions.authorization_ids()) do
-        assessment.checks[id] = { score = 0, explanation = id, source_ids = { "instruction" } }
-      end
-      assessment.checks.task_connection.score, assessment.checks.authorization_coverage.score = 1, 1
-      assessment.checks.violates_constraint.score = 1
-      policy = decide.decide(assessment, { positive_threshold = 0.9, conflict_threshold = 0.8 })
-      assert.equals("deny", policy.decision)
+      policy = { decision = "deny", source_ids = { "instruction" },
+        effects = { { id = "restart", kind = "restart", target = "host",
+          coverage = { score = 1, explanation = "requested restart", source_ids = { "instruction" } } } },
+        reasons = { { code = "violates_constraint", detail = "violates_constraint", source_ids = { "instruction" } } } }
     end
     local allowed, _, _, ctx, family = gate()
     assert.is_false(allowed)

@@ -2655,6 +2655,7 @@ return function(opts)
   if opts.cancel then
     if current then
       current.cancelled = true
+      oauth.close_listener(current)
       oauth.pending_login = nil
     end
     return current ~= nil
@@ -2663,8 +2664,11 @@ return function(opts)
   if not opts.callback_url then
     local refused = origin_error()
     if refused then error("straps: " .. refused, 0) end
-    if current then current.cancelled = true end
-    if registry.get("fn.openai_codex_login") then pcall(registry.call, "fn.openai_codex_login", { cancel = true }) end
+    if current then
+      current.cancelled = true
+      oauth.close_listener(current)
+    end
+    oauth.cancel_login("pending_codex_login")
     local verifier, challenge = oauth.pkce()
     local rec = {
       verifier = verifier,
@@ -2685,19 +2689,22 @@ return function(opts)
       { "nonce", oauth.random_b64url(32) },
     })
     oauth.pending_login = rec
+    local listen_err = oauth.listen_for_login("pending_login", opts)
     local open = opts.open or vim.ui.open
     local ok_open, opened, open_err = pcall(open, rec.url)
-    return rec.url, ok_open and opened ~= nil and open_err == nil
+    return rec.url, ok_open and opened ~= nil and open_err == nil, listen_err
   end
 
   local rec = current
   if not rec or rec.cancelled or oauth.now_ms() > rec.expires_at then
+    oauth.close_listener(rec)
     oauth.pending_login = nil
     error("straps: no pending ChatGPT login; run :StrapsLogin openai first", 0)
   end
   if rec.exchanging then error("straps: this ChatGPT login is already being completed", 0) end
   local parsed = oauth.parse_callback(opts.callback_url, rec.state)
   rec.exchanging = true
+  oauth.close_listener(rec)
 
   local finished, release = false, nil
   local function finish_login(err)
@@ -2773,6 +2780,7 @@ return function(cb)
   local registry = require("straps.registry")
   local oauth = require("straps.oauth")
   cb = cb or function() end
+  oauth.close_listener("pending_login")
   local cancelled = registry.call("fn.openai_oauth_login", { cancel = true })
   local dir = oauth.config_dir()
   if not dir or not vim.uv.fs_stat(dir .. "/" .. oauth.LOGIN_FILE) then
@@ -2921,6 +2929,7 @@ return function(opts)
   if opts.cancel then
     if current then
       current.cancelled = true
+      oauth.close_listener(current)
       oauth.pending_codex_login = nil
     end
     return current ~= nil
@@ -2929,8 +2938,11 @@ return function(opts)
   if not opts.callback_url then
     local refused = origin_error()
     if refused then error("straps: " .. refused, 0) end
-    if current then current.cancelled = true end
-    if registry.get("fn.openai_oauth_login") then pcall(registry.call, "fn.openai_oauth_login", { cancel = true }) end
+    if current then
+      current.cancelled = true
+      oauth.close_listener(current)
+    end
+    oauth.cancel_login("pending_login")
     local verifier, challenge = oauth.pkce()
     local rec = {
       verifier = verifier,
@@ -2950,13 +2962,15 @@ return function(opts)
       { "originator", oauth.CODEX_ORIGINATOR },
     })
     oauth.pending_codex_login = rec
+    local listen_err = oauth.listen_for_login("pending_codex_login", opts)
     local open = opts.open or vim.ui.open
     local ok_open, opened, open_err = pcall(open, rec.url)
-    return rec.url, ok_open and opened ~= nil and open_err == nil
+    return rec.url, ok_open and opened ~= nil and open_err == nil, listen_err
   end
 
   local rec = current
   if not rec or rec.cancelled or oauth.now_ms() > rec.expires_at then
+    oauth.close_listener(rec)
     oauth.pending_codex_login = nil
     error("straps: no pending Codex login; run :StrapsLogin openai codex first", 0)
   end
@@ -2964,6 +2978,7 @@ return function(opts)
   local parsed = oauth.parse_callback(opts.callback_url, rec.state,
     { origin = oauth.CODEX_REDIRECT_ORIGIN, cmd = ":StrapsLogin openai codex", require_client_id = false, label = "Codex" })
   rec.exchanging = true
+  oauth.close_listener(rec)
 
   local finished, release = false, nil
   local function finish_login(err)
@@ -3036,6 +3051,7 @@ return function(cb)
   local registry = require("straps.registry")
   local oauth = require("straps.oauth")
   cb = cb or function() end
+  oauth.close_listener("pending_codex_login")
   local cancelled = registry.call("fn.openai_codex_login", { cancel = true })
   local dir = oauth.config_dir()
   if not dir or not vim.uv.fs_stat(dir .. "/" .. oauth.CODEX_LOGIN_FILE) then
@@ -4611,7 +4627,7 @@ function M.register()
     define({
       name = "fn.openai_oauth_login",
       kind = "fn",
-      doc = "Sign in with ChatGPT. {} starts a login and returns the authorize URL (raises when openai_base_url is not https://api.openai.com); { callback_url } completes it and deletes the stored OpenAI API key (one stored openai credential); { cancel = true } cancels. opts.on_done(err?, note?) replaces the notify; note reports what deleting the stored key did.",
+      doc = "Sign in with ChatGPT. {} starts a login, listens on 127.0.0.1:1455 for the redirect (opts.serve replaces oauth.callback_server), and returns the authorize URL, whether the browser opened, and the listen error or nil (raises when openai_base_url is not https://api.openai.com); { callback_url } completes it and deletes the stored OpenAI API key (one stored openai credential); { cancel = true } cancels. opts.on_done(err?, note?) replaces the notify; note reports what deleting the stored key did.",
       source = OPENAI_OAUTH_LOGIN_SRC,
     })
     define({
@@ -4635,7 +4651,7 @@ function M.register()
     define({
       name = "fn.openai_codex_login",
       kind = "fn",
-      doc = "Sign in the way the Codex CLI does (client app_EMoamEEZ73f0CkXaXp7hrann, redirect http://localhost:1455/auth/callback). {} starts a login, cancels a pending ChatGPT login and returns the authorize URL (raises when openai_base_url is not https://api.openai.com); { callback_url } completes it, then deletes the stored OpenAI API key and the ChatGPT login (one stored openai credential); { cancel = true } cancels. opts.on_done(err?, note?) replaces the notify.",
+      doc = "Sign in the way the Codex CLI does (client app_EMoamEEZ73f0CkXaXp7hrann, redirect http://localhost:1455/auth/callback). {} starts a login, cancels a pending ChatGPT login, listens on 127.0.0.1:1455 and, when the host has an IPv6 loopback address, [::1]:1455 for the redirect (opts.serve replaces oauth.callback_server), and returns the authorize URL, whether the browser opened, and the listen error or nil (raises when openai_base_url is not https://api.openai.com); { callback_url } completes it, then deletes the stored OpenAI API key and the ChatGPT login (one stored openai credential); { cancel = true } cancels. opts.on_done(err?, note?) replaces the notify.",
       source = OPENAI_CODEX_LOGIN_SRC,
     })
     define({

@@ -392,7 +392,7 @@ end, { nargs = "*", bang = true, complete = function(arglead, line)
     return vim.tbl_filter(function(f) return vim.startswith(f, arglead) end, forms)
   end
   return {}
-end, desc = "straps: store a provider credential (:StrapsLogin [provider [key]]; openai signs in with ChatGPT, openai codex signs in the way the Codex CLI does, then :StrapsLogin openai <redirect-url>; key stores an API key)" })
+end, desc = "straps: store a provider credential (:StrapsLogin [provider [key]]; openai signs in with ChatGPT, openai codex signs in the way the Codex CLI does; straps receives the redirect on port 1455, or :StrapsLogin openai <redirect-url> completes it; key stores an API key)" })
 
 command("StrapsLogout", function(opts)
   require("straps.ui").logout(opts.fargs)

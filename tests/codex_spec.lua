@@ -1,8 +1,7 @@
--- Codex login tests: the Codex-CLI-style ChatGPT login as the openai
--- provider's third credential (:StrapsLogin openai codex), its refresh, the
--- one-credential rule, the Codex request shape, errors, the model list and the
--- session id. A fake `curl` first on PATH serves the token endpoint, the Codex
--- responses and models endpoints and /v1/responses, logging argv and stdin.
+-- Codex login tests: the Codex-CLI-style ChatGPT login as the openai provider's third credential (:StrapsLogin openai
+-- codex), its loopback callback server, its refresh, the one-credential rule, the Codex request shape, errors, the model
+-- list and the session id. A fake `curl` first on PATH serves the token endpoint, the Codex responses and models
+-- endpoints and /v1/responses, logging argv and stdin.
 -- Run: busted tests/codex_spec.lua
 
 local here = debug.getinfo(1, "S").source:sub(2)
@@ -16,6 +15,9 @@ straps.config.provider = "openai"
 local registry = require("straps.registry")
 local oauth = require("straps.oauth")
 local state = require("straps.state")
+local http = dofile(root .. "/tests/helpers/callback_server.lua")
+local real_server = oauth.callback_server
+local stub = http.stub(oauth)
 
 local tmp = vim.fn.tempname()
 vim.fn.mkdir(tmp .. "/bin", "p")
@@ -455,10 +457,14 @@ it(":StrapsLogin openai <url> routes by origin, and :StrapsLogin openai codex st
   local msgs = {}
   local orig = vim.notify
   vim.notify = function(m, lvl) msgs[#msgs + 1] = { msg = tostring(m), level = lvl } end
+  stub.err = "EADDRINUSE: address already in use"
+  finally(function() stub.err = nil end)
   ui.login({ "openai", "codex" })
+  stub.err = nil
   local rec = oauth.pending_codex_login
   assert(rec and msgs[1] and msgs[1].msg:find(oauth.CODEX_AUTHORIZE_URL, 1, true)
-    and msgs[1].msg:find("http://localhost:1455", 1, true) and msgs[1].msg:find("Codex CLI", 1, true), vim.inspect(msgs))
+    and msgs[1].msg:find("http://localhost:1455", 1, true) and msgs[1].msg:find("Codex CLI", 1, true)
+    and msgs[1].msg:find("could not listen on port 1455", 1, true), vim.inspect(msgs))
   ui.login({ "openai", oauth.CODEX_REDIRECT_URI .. "?code=c&state=" .. rec.state })
   assert(vim.wait(20000, function() return registry.call("fn.openai_codex_credential") ~= nil end, 10), vim.inspect(msgs))
   assert(msgs[2].msg:find("exchanging the Codex authorization code", 1, true), vim.inspect(msgs))
@@ -793,3 +799,31 @@ it(":StrapsLogout openai deletes the Codex login and cancels a pending one", fun
   assert(msgs[1] == "straps: signed out of the Codex login", vim.inspect(msgs))
   assert(msgs[2] == "straps: pending Codex login cancelled" and oauth.pending_codex_login == nil, vim.inspect(msgs))
 end)
+
+dofile(root .. "/tests/helpers/login_cases.lua").define({
+  label = "Codex", fn = "fn.openai_codex_login", other_fn = "fn.openai_oauth_login", logout_fn = "fn.openai_codex_logout",
+  field = "pending_codex_login", hosts = { "127.0.0.1", "::1" }, origin = "http://localhost:1455",
+  redirect_uri = oauth.CODEX_REDIRECT_URI, code_query = "code=the-code&scope=x", signed_in = "straps: signed in with ChatGPT (Codex)",
+  ui_args = { "openai", "codex" }, require_client_id = false, authorize_url = oauth.CODEX_AUTHORIZE_URL,
+  env = getfenv(1), registry = registry, oauth = oauth, http = http, stub = stub, real_server = real_server,
+  reset = clear_all,
+  arrange_ok = function() unset("token_mode") end,
+  token_count = function() return count("oauth/token") end,
+  credential = function() return registry.call("fn.openai_codex_credential") end,
+})
+
+it("the Codex callback server listens on ::1 when the host has it and answers a localhost Host on 127.0.0.1", function()
+  clear_all()
+  local srv = http.start_real_login(real_server, registry, oauth, "fn.openai_codex_login")
+  finally(function() srv.close() end)
+  local probe6 = vim.uv.new_tcp()
+  local has6 = probe6:bind("::1", 0) == 0
+  probe6:close()
+  assert(srv.hosts[1] == "127.0.0.1", vim.inspect(srv.hosts))
+  assert(not has6 or srv.hosts[2] == "::1", "::1 binds on this host, so the server must listen on it: " .. vim.inspect(srv.hosts))
+  local miss = http.get("127.0.0.1", srv.port, "/favicon.ico", "localhost:" .. srv.port)
+  assert(miss.status == 404, miss.data)
+  clear_all()
+  if not has6 then pending("::1 cannot be bound on this host; only 127.0.0.1 was exercised") end
+end)
+

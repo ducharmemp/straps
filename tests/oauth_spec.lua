@@ -1,7 +1,6 @@
--- OAuth ("Sign in with ChatGPT") tests: PKCE, credential storage, device id,
--- the paste-based login, the lock, refresh, fn.openai_api_key precedence, and
--- the provider's 401 refresh-and-retry. A fake `curl` first on PATH serves
--- both the token endpoint and /v1/responses, logging argv and stdin.
+-- OAuth ("Sign in with ChatGPT") tests: PKCE, credential storage, device id, the login's loopback callback server and
+-- the paste fallback, the lock, refresh, fn.openai_api_key precedence, and the provider's 401 refresh-and-retry. A fake
+-- `curl` first on PATH serves both the token endpoint and /v1/responses, logging argv and stdin.
 -- Run: busted tests/oauth_spec.lua
 
 local here = debug.getinfo(1, "S").source:sub(2)
@@ -14,6 +13,9 @@ straps.config.session_dir = vim.fn.tempname()
 straps.config.provider = "openai"
 local registry = require("straps.registry")
 local oauth = require("straps.oauth")
+local http = dofile(root .. "/tests/helpers/callback_server.lua")
+local real_server = oauth.callback_server
+local stub = http.stub(oauth)
 
 local tmp = vim.fn.tempname()
 vim.fn.mkdir(tmp .. "/bin", "p")
@@ -863,10 +865,15 @@ it(":StrapsLogin openai starts a login and prints the URL; a bad paste is report
   local ui = require("straps.ui")
   local orig_open = vim.ui.open
   vim.ui.open = function() return nil, "no browser" end
+  stub.err = "EADDRINUSE: address already in use"
+  finally(function() stub.err = nil end)
   local msgs = capture_notify(function() ui.login({ "openai" }) end)
+  stub.err = nil
   vim.ui.open = orig_open
   local m = has(msgs, oauth.AUTHORIZE_URL)
-  assert(m and m.msg:find("open this URL", 1, true) and m.msg:find(oauth.REDIRECT_ORIGIN, 1, true), vim.inspect(msgs))
+  assert(m and m.msg:find("open this URL", 1, true) and m.msg:find(oauth.REDIRECT_ORIGIN, 1, true)
+    and m.msg:find("could not listen on port 1455 (EADDRINUSE: address already in use)", 1, true)
+    and m.msg:find("Codex CLI", 1, true), vim.inspect(msgs))
   msgs = capture_notify(function() ui.login({ "openai", "http://127.0.0.1:1455/auth/callback?code=c&client_id=x&state=bad" }) end)
   local e = has(msgs, "state mismatch")
   assert(e and not e.msg:find("straps: straps:", 1, true) and e.level == vim.log.levels.ERROR, vim.inspect(msgs))
@@ -937,4 +944,390 @@ it("list_models applies the base URL guard", function()
   local models, err = registry.call("fn.list_models", "openai")
   straps.config.openai_base_url = saved
   assert(models == nil and tostring(err):find("openai_base_url", 1, true), tostring(err))
+end)
+
+local function serve(over)
+  local calls = {}
+  local spec = vim.tbl_extend("force", {
+    hosts = { "127.0.0.1" }, port = 0, path = oauth.REDIRECT_PATH, origin = oauth.REDIRECT_ORIGIN, state = "S1",
+    ttl_ms = 60000, require_client_id = false, on_callback = function(url) calls[#calls + 1] = url return true end,
+  }, over or {})
+  local srv, err = real_server(spec)
+  assert(srv, tostring(err))
+  return srv, calls
+end
+local function refused(port)
+  return http.refused("127.0.0.1", port)
+end
+
+it("callback server: a matching redirect reaches on_callback, gets 200, and closes the server", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1")
+  assert(r.status == 200 and r.data:find("Sign-in received; return to Neovim.", 1, true), r.data)
+  local head, body = r.data:match("^(.-)\r\n\r\n(.*)$")
+  assert(tonumber(head:match("Content%-Length: (%d+)")) == #body, r.data)
+  assert(head:find("\r\nCache-Control: no-store\r\n", 1, true) and head:find("\r\nConnection: close", 1, true), head)
+  assert(#calls == 1 and calls[1] == oauth.REDIRECT_ORIGIN .. "/auth/callback?code=c&state=S1", vim.inspect(calls))
+  assert(refused(srv.port), "the server should close after a matching redirect")
+end)
+
+it("callback server: another path gets 404 and another method 405, without a callback", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local a = http.get("127.0.0.1", srv.port, "/favicon.ico")
+  local sub = http.get("127.0.0.1", srv.port, "/auth/callback/x?code=c&state=S1")
+  local longer = http.get("127.0.0.1", srv.port, "/auth/callbackX?code=c&state=S1")
+  assert(sub.status == 404 and longer.status == 404, sub.data .. longer.data)
+  local b = http.request("127.0.0.1", srv.port,
+    ("POST /auth/callback?state=S1 HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Length: 0\r\n\r\n"):format(srv.port))
+  assert(a.status == 404, a.data)
+  assert(b.status == 405, b.data)
+  assert(#calls == 0, vim.inspect(calls))
+end)
+
+it("callback server: a wrong or missing state gets 400 with the paste hint and leaves the server listening", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local a = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=other")
+  local b = http.get("127.0.0.1", srv.port, "/auth/callback?error=x%0Arun%20this")
+  assert(a.status == 400 and a.data:find("not for the sign-in this Neovim is waiting for", 1, true)
+    and a.data:find("finish signing in from the page the most recent one opened", 1, true)
+    and a.data:find(":StrapsLogin openai &lt;this page's URL&gt;", 1, true), a.data)
+  assert(b.status == 400, b.data)
+  assert(#calls == 0, vim.inspect(calls))
+  local c = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1")
+  assert(c.status == 200 and #calls == 1, c.data)
+end)
+
+it("callback server: a foreign or missing Host gets 421 without a callback", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local a = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1", "evil.example:" .. srv.port)
+  local b = http.request("127.0.0.1", srv.port, "GET /auth/callback?code=c&state=S1 HTTP/1.1\r\n\r\n")
+  local c = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1", "127.0.0.1:1")
+  assert(a.status == 421 and b.status == 421 and c.status == 421, a.data .. b.data .. c.data)
+  assert(#calls == 0, vim.inspect(calls))
+  local d = http.request("127.0.0.1", srv.port,
+    ("GET /auth/callback?code=c&state=S1 HTTP/1.1\r\nhost: LOCALHOST:%d\r\n\r\n"):format(srv.port))
+  assert(d.status == 200, d.data)
+  local srv2, calls2 = serve()
+  finally(srv2.close)
+  local e = http.get("127.0.0.1", srv2.port, "/auth/callback?code=c&state=S1", "[::1]:" .. srv2.port)
+  assert(e.status == 200 and #calls2 == 1, e.data)
+end)
+
+it("callback server: an error= redirect gets 400 with the label and the escaped error, closes, and reaches on_callback", function()
+  local srv, calls = serve({ label = "ChatGPT" })
+  finally(srv.close)
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?state=S1&error=%3Cb%20a%3D%221%22%20c%3D%272%27%3E%26%3C%2Fb%3E")
+  assert(r.status == 400 and r.data:find("ChatGPT authorization failed: &lt;b a=&quot;1&quot; c=&#39;2&#39;&gt;&amp;&lt;/b&gt;", 1, true)
+    and not r.data:find("<b", 1, true), r.data)
+  assert(vim.wait(1000, function() return #calls == 1 end, 5), vim.inspect(calls))
+  assert(refused(srv.port), "an error= redirect should close the server")
+end)
+
+it("callback server: EADDRINUSE on any host fails the whole server", function()
+  local held = vim.uv.new_tcp()
+  assert(held:bind("127.0.0.1", 0))
+  assert(held:listen(1, function() end))
+  local port = held:getsockname().port
+  local srv, err = real_server({ hosts = { "127.0.0.1" }, port = port, path = "/p", origin = "o", state = "s",
+    on_callback = function() end })
+  held:close()
+  assert(srv == nil and tostring(err):find("^127%.0%.0%.1: EADDRINUSE"), tostring(err))
+
+  local held6 = vim.uv.new_tcp()
+  if not held6:bind("::1", 0) or not held6:listen(1, function() end) then
+    held6:close()
+    pending("::1 cannot be bound on this host; the later-host EADDRINUSE case did not run")
+    return
+  end
+  local port6 = held6:getsockname().port
+  local srv6, err6 = real_server({ hosts = { "127.0.0.1", "::1" }, port = port6, path = "/p", origin = "o", state = "s",
+    on_callback = function() end })
+  held6:close()
+  assert(srv6 == nil and tostring(err6):find("^::1: EADDRINUSE"), tostring(err6))
+  local probe = vim.uv.new_tcp()
+  local ok_bind = probe:bind("127.0.0.1", port6)
+  local ok_listen = ok_bind and probe:listen(1, function() end)
+  probe:close()
+  assert(ok_listen, "the failed server must release 127.0.0.1:" .. port6)
+end)
+
+it("callback server: a closed server's port can be bound again at once", function()
+  local srv = serve()
+  local port = srv.port
+  srv.close()
+  srv.close()
+  local again = serve({ port = port })
+  again.close()
+  assert(again.port == port)
+end)
+
+it("callback server: the server closes itself once the wall clock passes spec.expires_at", function()
+  local real_now, every = oauth.now_ms, oauth.CALLBACK_EXPIRY_CHECK_MS
+  oauth.CALLBACK_EXPIRY_CHECK_MS = 20
+  finally(function() oauth.now_ms, oauth.CALLBACK_EXPIRY_CHECK_MS = real_now, every end)
+  local function timers()
+    local n = 0
+    vim.uv.walk(function(h) if h:get_type() == "timer" and not h:is_closing() then n = n + 1 end end)
+    return n
+  end
+  local base = timers()
+  local srv = serve({ expires_at = real_now() + 60000 })
+  finally(srv.close)
+  assert(timers() == base + 2, "the server should start a TTL timer and an expiry timer")
+  vim.wait(100, function() return false end, 10)
+  assert(not refused(srv.port), "the server must listen before expires_at")
+  oauth.now_ms = function() return real_now() + 120000 end
+  assert(vim.wait(1000, function() return refused(srv.port) end, 20), "the server should close after expires_at")
+  assert(timers() == base, "closing on expiry must stop both timers")
+  local srv2 = serve({ expires_at = real_now() + 600000 })
+  assert(timers() == base + 2)
+  srv2.close()
+  assert(timers() == base, "close() must stop both timers")
+end)
+
+it("callback server: a later host whose address family is unsupported is skipped", function()
+  local real_uv = vim.uv
+  finally(function() vim.uv = real_uv end)
+  local real_of = setmetatable({}, { __mode = "k" })
+  local function unwrap(x) return real_of[x] or x end
+  local function wrap(h)
+    local p = setmetatable({}, { __index = function(_, k)
+      local f = h[k]
+      return function(_, ...)
+        local args = { ... }
+        for i = 1, select("#", ...) do args[i] = unwrap(args[i]) end
+        return f(h, unpack(args, 1, select("#", ...)))
+      end
+    end })
+    p.bind = function(_, host, port)
+      if host == "::1" then return nil, "EAFNOSUPPORT: address family not supported" end
+      return h:bind(host, port)
+    end
+    real_of[p] = h
+    return p
+  end
+  vim.uv = setmetatable({ new_tcp = function() return wrap(real_uv.new_tcp()) end }, { __index = real_uv })
+  local srv, err = real_server({ hosts = { "127.0.0.1", "::1" }, port = 0, path = oauth.REDIRECT_PATH,
+    origin = oauth.CODEX_REDIRECT_ORIGIN, state = "S1", require_client_id = false, on_callback = function() end })
+  vim.uv = real_uv
+  assert(srv, tostring(err))
+  finally(srv.close)
+  assert(vim.deep_equal(srv.hosts, { "127.0.0.1" }), vim.inspect(srv.hosts))
+end)
+
+it("callback server: the TTL closes the server and the idle timer closes a silent client", function()
+  local srv = serve({ ttl_ms = 50 })
+  finally(srv.close)
+  vim.wait(300, function() return false end, 10)
+  assert(refused(srv.port), "the TTL should close the server")
+
+  local srv2 = serve({ idle_ms = 50 })
+  finally(srv2.close)
+  local c = http.connect("127.0.0.1", srv2.port)
+  c.wait(1000)
+  assert(c.data == "", c.data)
+end)
+
+it("callback server: a request header over 64 KiB gets 431 without a callback", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local r = http.request("127.0.0.1", srv.port, "GET /auth/callback?state=S1 HTTP/1.1\r\nX-Big: " .. ("a"):rep(70000))
+  assert(r.status == 431 and r.data:find(":StrapsLogin openai", 1, true)
+    and r.data:find("paste command that Neovim showed when this sign-in started", 1, true), r.data)
+  assert(#calls == 0)
+  local head = "GET /auth/callback?code=c&state=S1 HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Big: %s\r\n\r\n"
+  local whole = http.request("127.0.0.1", srv.port, head:format(srv.port, ("a"):rep(65500)))
+  assert(whole.status == 431 and #calls == 0, whole.data:sub(1, 200))
+end)
+
+it("callback server: of two matching requests only one gets a reply and reaches on_callback", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local a = http.connect("127.0.0.1", srv.port)
+  local b = http.connect("127.0.0.1", srv.port)
+  assert(vim.wait(2000, function() return srv.accepted() == 2 end, 5), "both connections should be accepted")
+  local req = ("GET /auth/callback?code=c&state=S1 HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n"):format(srv.port)
+  a.send(req)
+  b.send(req)
+  a.wait()
+  b.wait()
+  local replies = (a.status and 1 or 0) + (b.status and 1 or 0)
+  assert(replies == 1 and (a.status or b.status) == 200, a.data .. " | " .. b.data)
+  vim.wait(200, function() return false end, 5)
+  assert(#calls == 1, vim.inspect(calls))
+end)
+
+it("callback server: the reply to a matching request does not wait for vim.schedule", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local queued = {}
+  local orig = vim.schedule
+  finally(function() vim.schedule = orig end)
+  vim.schedule = function(f) queued[#queued + 1] = f end
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1")
+  vim.schedule = orig
+  assert(r.status == 200 and #calls == 0 and #queued == 1, r.data)
+  queued[1]()
+  assert(#calls == 1 and calls[1] == oauth.REDIRECT_ORIGIN .. "/auth/callback?code=c&state=S1", vim.inspect(calls))
+end)
+
+it("callback server: a close or a raise inside on_callback leaves the reply and the server closed", function()
+  local srv
+  local ran = false
+  srv = serve({ on_callback = function() ran = true srv.close() error("boom") end })
+  finally(srv.close)
+  local queued = {}
+  local orig = vim.schedule
+  finally(function() vim.schedule = orig end)
+  vim.schedule = function(f) queued[#queued + 1] = f end
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1")
+  vim.schedule = orig
+  assert(r.status == 200 and #queued == 1, r.data)
+  local ok, err = pcall(queued[1])
+  assert(ok, "a raising on_callback must not escape the scheduled callback: " .. tostring(err))
+  assert(ran and refused(srv.port))
+end)
+
+it("callback server: a matching request past spec.expires_at gets the expired page and still reaches on_callback", function()
+  local srv, calls = serve({ expires_at = oauth.now_ms() - 1 })
+  finally(srv.close)
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1")
+  local expired = "This sign-in expired; run the <code>:StrapsLogin</code> command you used again in Neovim."
+  assert(r.status == 400 and r.data:find(expired, 1, true), r.data)
+  assert(vim.wait(1000, function() return #calls == 1 end, 5), vim.inspect(calls))
+  local srv2 = serve({ expires_at = oauth.now_ms() + 60000 })
+  finally(srv2.close)
+  assert(http.get("127.0.0.1", srv2.port, "/auth/callback?code=c&state=S1").status == 200)
+end)
+
+it("callback server: a spec without require_client_id requires client_id, as parse_callback does", function()
+  local calls = {}
+  local srv = assert(real_server({ hosts = { "127.0.0.1" }, port = 0, path = oauth.REDIRECT_PATH, origin = oauth.REDIRECT_ORIGIN,
+    state = "S1", ttl_ms = 60000, on_callback = function(url) calls[#calls + 1] = url end }))
+  finally(srv.close)
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1")
+  assert(r.status == 400 and r.data:find("no issued client_id", 1, true), r.data)
+end)
+
+it("callback server: a wrong state page formats every command as code", function()
+  local srv = serve()
+  finally(srv.close)
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=other")
+  assert(r.status == 400 and r.data:find("If you ran <code>:StrapsLogin</code> more than once", 1, true), r.data)
+end)
+
+it("callback server: a matching state without code, or without a required client_id, gets 400 and still reaches on_callback", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?state=S1")
+  assert(r.status == 400 and r.data:find("the callback URL has no authorization code", 1, true), r.data)
+  assert(vim.wait(1000, function() return #calls == 1 end, 5), vim.inspect(calls))
+  assert(refused(srv.port))
+  local srv2, calls2 = serve({ require_client_id = true })
+  finally(srv2.close)
+  local r2 = http.get("127.0.0.1", srv2.port, "/auth/callback?code=c&state=S1")
+  assert(r2.status == 400 and r2.data:find("the callback URL has no issued client_id", 1, true), r2.data)
+  assert(vim.wait(1000, function() return #calls2 == 1 end, 5), vim.inspect(calls2))
+  local srv3 = serve({ require_client_id = true })
+  finally(srv3.close)
+  local r3 = http.get("127.0.0.1", srv3.port, "/auth/callback?code=c&client_id=cid&state=S1")
+  assert(r3.status == 200, r3.data)
+end)
+
+it("callback server: closed connections free their slots, so 17 sequential requests all get a reply", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  for i = 1, 17 do
+    local r = http.get("127.0.0.1", srv.port, "/favicon.ico")
+    assert(r.status == 404, "request " .. i .. ": " .. r.data)
+  end
+  assert(#calls == 0)
+end)
+
+it("callback server: a connection past the 16-client cap closes at once", function()
+  local srv = serve()
+  finally(srv.close)
+  local conns = {}
+  for i = 1, 16 do conns[i] = http.connect("127.0.0.1", srv.port) end
+  assert(vim.wait(2000, function() return srv.accepted() == 16 end, 5), "16 connections should be accepted")
+  local extra = http.connect("127.0.0.1", srv.port)
+  assert(vim.wait(500, function() return extra.done end, 5), "the 17th connection should close at once")
+  assert(extra.data == "" and not conns[1].done, "the first 16 stay open until their idle timer")
+  srv.close()
+  assert(vim.wait(3000, function()
+    for _, c in ipairs(conns) do if not c.done then return false end end
+    return true
+  end, 10), "closing the server should close the 16")
+end)
+
+dofile(root .. "/tests/helpers/login_cases.lua").define({
+  label = "ChatGPT", fn = "fn.openai_oauth_login", other_fn = "fn.openai_codex_login", logout_fn = "fn.openai_oauth_logout",
+  field = "pending_login", hosts = { "127.0.0.1" }, origin = "http://127.0.0.1:1455", redirect_uri = oauth.REDIRECT_URI,
+  code_query = "code=c&client_id=cid", signed_in = "straps: signed in with ChatGPT", ui_args = { "openai" }, require_client_id = true,
+  authorize_url = oauth.AUTHORIZE_URL,
+  env = getfenv(1), registry = registry, oauth = oauth, http = http, stub = stub, real_server = real_server,
+  reset = function()
+    registry.call("fn.openai_oauth_credential", false)
+    registry.call("fn.openai_codex_credential", false)
+    oauth.pending_login, oauth.pending_codex_login = nil, nil
+  end,
+  arrange_ok = function() set_mode("ok") set_sleep(0) end,
+  token_count = post_count,
+  credential = function() return registry.call("fn.openai_oauth_credential") end,
+})
+
+it("callback server: a request header split across writes is assembled", function()
+  local srv, calls = serve()
+  finally(srv.close)
+  local c = http.connect("127.0.0.1", srv.port)
+  c.send("GET /auth/callback?code=c&state=S1 HT")
+  vim.wait(50, function() return false end, 5)
+  c.send(("TP/1.1\r\nHost: 127.0.0.1:%d\r"):format(srv.port))
+  vim.wait(50, function() return false end, 5)
+  c.send("\n\r\n")
+  c.wait()
+  assert(c.status == 200 and #calls == 1, c.data)
+
+  local srv2, calls2 = serve()
+  finally(srv2.close)
+  local c3 = http.connect("127.0.0.1", srv2.port)
+  c3.send(("GET /auth/callback?code=c&state=S1 HTTP/1.1\r\nHost: 127.0.0.1:%d"):format(srv2.port))
+  for _, b in ipairs({ "\r", "\n", "\r", "\n" }) do
+    vim.wait(30, function() return false end, 5)
+    c3.send(b)
+  end
+  c3.wait()
+  assert(c3.status == 200 and #calls2 == 1, c3.data)
+end)
+
+it("callback server: a header that ends exactly at the size limit is accepted when it arrives in pieces", function()
+  local max = oauth.CALLBACK_MAX_HEADER
+  finally(function() oauth.CALLBACK_MAX_HEADER = max end)
+  oauth.CALLBACK_MAX_HEADER = 300
+  local srv, calls = serve()
+  finally(srv.close)
+  local head = ("GET /auth/callback?code=c&state=S1 HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nX-Pad: "):format(srv.port)
+  local req = head .. ("a"):rep(300 - #head - 1) .. "\r\n\r\n"
+  assert(req:find("\r\n\r\n", 1, true) == 300)
+  local c = http.connect("127.0.0.1", srv.port)
+  c.send(req:sub(1, 290))
+  vim.wait(30, function() return false end, 5)
+  c.send(req:sub(291))
+  c.wait()
+  assert(c.status == 200 and #calls == 1, c.data)
+end)
+
+it("callback server: a later host without the address skips that host", function()
+  local none, err = real_server({ hosts = { "192.0.2.1", "127.0.0.1" }, port = 0, path = "/p", origin = "o", state = "s",
+    on_callback = function() end })
+  assert(none == nil and tostring(err):find("EADDRNOTAVAIL", 1, true), "a first host without the address fails: " .. tostring(err))
+  local srv, calls = serve({ hosts = { "127.0.0.1", "192.0.2.1" } })
+  finally(srv.close)
+  assert(vim.deep_equal(srv.hosts, { "127.0.0.1" }), vim.inspect(srv.hosts))
+  local r = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1")
+  assert(r.status == 200 and #calls == 1, r.data)
 end)

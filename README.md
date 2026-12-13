@@ -40,18 +40,19 @@ A key file you write by hand (`~/.config/straps/anthropic_api_key`, `openai_api_
 
 To use the OpenAI provider with a ChatGPT subscription instead of an API key, sign in with ChatGPT:
 
-1. Run `:StrapsLogin openai`. Straps opens the ChatGPT sign-in page and prints its URL.
-2. Sign in. The browser then fails to load a `http://127.0.0.1:1455/auth/callback?...` page; that is expected.
-3. Copy the full URL from the address bar and run `:StrapsLogin openai <url>`.
+1. Run `:StrapsLogin openai`. Straps opens the ChatGPT sign-in page, prints its URL, and listens on `127.0.0.1:1455` for the redirect.
+2. Sign in. The browser lands on a straps page that says to return to Neovim, and straps finishes the login.
+3. If the page after sign-in fails to load or belongs to another program, copy its full URL from the address bar and run `:StrapsLogin openai <url>`. That happens when straps could not listen on port 1455 (the start message says so), or when the browser runs on another machine than Neovim, for example with Neovim over SSH.
+
+A pending login holds port 1455 for up to 15 minutes of wall-clock time, suspends included, so a `codex login` started in that window finds the port taken. `:StrapsLogout openai` cancels the pending login and frees the port, and it also deletes the stored OpenAI API key and both stored logins. To cancel only the pending login and close its listener, run `:lua require("straps.oauth").cancel_login("pending_login")` (or `"pending_codex_login"` for the Codex login).
 
 Straps stores the login in `$XDG_CONFIG_HOME/straps/openai_oauth.json` (mode 600) and refreshes it automatically. OpenAI keeps one stored credential: a ChatGPT login deletes a stored OpenAI API key (a symlinked key file is left in place, and the login takes precedence over it), and `:StrapsLogin openai key` signs out of ChatGPT. A stored login takes precedence over `$OPENAI_API_KEY`; `:StrapsLogout openai` removes it. `:checkhealth straps` reports which source is in use. The login token is only sent to `https://api.openai.com`, so it does not work with a custom `openai_base_url`.
 
 For accounts or models that login does not serve, sign in the way the Codex CLI does:
 
 1. Run `:StrapsLogin openai codex`. Stop any running `codex login` first; it listens on port 1455 and takes the code.
-2. Sign in. The browser then fails to load a `http://localhost:1455/auth/callback?...` page.
-3. Copy the full URL and run `:StrapsLogin openai <url>`.
-4. Pick a Codex model with `:StrapsModel`.
+2. Sign in. Straps listens on `localhost:1455` and finishes the login, as above. If the page after sign-in fails to load or belongs to another program, copy its URL and run `:StrapsLogin openai <url>`.
+3. Pick a Codex model with `:StrapsModel`.
 
 Straps stores this login in `$XDG_CONFIG_HOME/straps/openai_codex.json` (mode 600) and sends requests to `https://chatgpt.com/backend-api/codex/responses`. It replaces the ChatGPT login and the stored key, and each of those replaces it. Like the ChatGPT login, it does not work with a custom `openai_base_url`.
 
@@ -257,7 +258,7 @@ A personal entries file saved with `registry.dump()` pins the entry sources it h
 | `:StrapsProvider` | Choose Anthropic, OpenAI or llama.cpp. In a session buffer or from another buffer with exactly one visible session in the tab, the choice affects that session. Elsewhere, it persists globally and applies to new sessions; a session keeps the provider and model of its first successful request, including after a restart. |
 | `:StrapsModel` | Choose a model for the active provider. In a session buffer or from another buffer with exactly one visible session in the tab, the choice affects that session and is kept after a restart. Elsewhere, it persists per provider and applies to new sessions; a model set in `setup()` wins over it. |
 | `:StrapsEffort` | Choose the extended-thinking effort for the resolved session, or globally when no session resolves. |
-| `:StrapsLogin [provider [key]]` | Store a key for a provider (default: the current one); straps prompts for it. For OpenAI, `:StrapsLogin openai` signs in with ChatGPT, `:StrapsLogin openai codex` signs in the way the Codex CLI does (run `:StrapsLogin openai <url>` with the browser's redirect URL to finish either), and `:StrapsLogin openai key` stores an API key. |
+| `:StrapsLogin [provider [key]]` | Store a key for a provider (default: the current one); straps prompts for it. For OpenAI, `:StrapsLogin openai` signs in with ChatGPT, `:StrapsLogin openai codex` signs in the way the Codex CLI does (straps receives the browser's redirect on port 1455 to finish either; when the page after sign-in fails to load or belongs to another program, run `:StrapsLogin openai <url>` with that page's URL), and `:StrapsLogin openai key` stores an API key. |
 | `:StrapsLogout [provider]` | Delete a provider's stored key; for OpenAI also the ChatGPT and Codex logins and a pending login. Without a provider it asks first. |
 | `:StrapsRegistry` | List registry entries. |
 | `:StrapsEdit {name}` | Edit and redefine a registry entry. |

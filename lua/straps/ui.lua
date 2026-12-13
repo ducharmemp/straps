@@ -2373,6 +2373,9 @@ end
 
 local function openai_logins_logout(done)
   local registry = require("straps.registry")
+  local oauth = require("straps.oauth")
+  oauth.close_listener("pending_login")
+  oauth.close_listener("pending_codex_login")
   local steps = { { "fn.openai_oauth_logout", "ChatGPT" } }
   if registry.get("fn.openai_codex_logout") then steps[#steps + 1] = { "fn.openai_codex_logout", "Codex" } end
   local errs, said = {}, {}
@@ -2407,7 +2410,8 @@ end
 --- (default: the current buffer's). anthropic and llamacpp store an API key,
 --- with or without `key`. openai signs in with ChatGPT (:StrapsLogin openai),
 --- signs in the way the Codex CLI does (:StrapsLogin openai codex), and either
---- login completes with :StrapsLogin openai <redirect-url>, routed by the URL's
+--- login completes when the browser's redirect reaches the loopback listener on
+--- port 1455, or with :StrapsLogin openai <redirect-url>, routed by the URL's
 --- origin; with `key` it stores an API key. A key is read with inputsecret and
 --- never taken as an argument. OpenAI keeps one stored credential: each of the
 --- API key, the ChatGPT login and the Codex login replaces the other two.
@@ -2430,19 +2434,30 @@ function M.login(fargs)
     local codex = codex_form or (url ~= nil and oauth.callback_origin(url) == oauth.CODEX_REDIRECT_ORIGIN)
     local login_fn = codex and "fn.openai_codex_login" or "fn.openai_oauth_login"
     if not require_entries({ login_fn }, "openai") then return end
-    local ok, res, opened = pcall(registry.call, login_fn, url and { callback_url = url } or {})
+    local ok, res, opened, listen_err = pcall(registry.call, login_fn, url and { callback_url = url } or {})
     if not ok then
       return notify_err(strip_prefix(res))
     end
+    if not url and not listen_err and not oauth.listening(codex and "pending_codex_login" or "pending_login") then
+      listen_err = login_fn .. " started no listener"
+    end
     if url then
-      vim.notify("straps: exchanging the " .. (codex and "Codex" or "ChatGPT") .. " authorization code...", vim.log.levels.INFO)
+      vim.notify(oauth.exchanging_notice(codex and "Codex" or "ChatGPT"), vim.log.levels.INFO)
     else
+      local paste = "copy that page's full URL from the address bar and run :StrapsLogin openai <url>"
+      local how
+      if listen_err then
+        how = ". Straps could not listen on port " .. oauth.REDIRECT_PORT .. " (" .. listen_err .. "), so after sign-in"
+          .. " the browser either fails to load " .. (codex and oauth.CODEX_REDIRECT_ORIGIN or oauth.REDIRECT_ORIGIN)
+          .. " or shows another program's page; " .. paste
+          .. ". If a Codex CLI login is running, it holds port " .. oauth.REDIRECT_PORT .. " and takes the code first;"
+          .. " stop it and sign in again"
+      else
+        how = ". Straps listens on port " .. oauth.REDIRECT_PORT .. " for the redirect and finishes the login;"
+          .. " if the page after sign-in fails to load or belongs to another program, " .. paste
+      end
       vim.notify("straps: " .. (opened and "sign in at the page that opened (URL below)" or "open this URL and sign in")
-        .. ". The browser then fails to load " .. (codex and oauth.CODEX_REDIRECT_ORIGIN or oauth.REDIRECT_ORIGIN)
-        .. "; copy that page's full URL from the address bar and run :StrapsLogin openai <url>"
-        .. (codex and (". If a Codex CLI login is running, it holds port 1455 and takes the code first;"
-          .. " stop it and sign in again") or "")
-        .. "\n" .. tostring(res), vim.log.levels.INFO)
+        .. how .. "\n" .. tostring(res), vim.log.levels.INFO)
     end
     return
   end

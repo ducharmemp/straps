@@ -50,7 +50,7 @@ lua/straps/registry.lua    -- the late-bound registry (heart of the plugin)
 lua/straps/state.lua       -- transcript buffer format: create/append/parse
 lua/straps/provider.lua    -- registers fn.provider plus Anthropic/OpenAI/llama.cpp curl backends
 lua/straps/skills.lua      -- builtin skill prose and its register(), which provider.register() calls
-lua/straps/oauth.lua       -- Sign in with ChatGPT and the Codex login: constants, PKCE/URL/JWT helpers, pending-login state
+lua/straps/oauth.lua       -- Sign in with ChatGPT and the Codex login: constants, PKCE/URL/JWT helpers, loopback callback server, pending-login state
 lua/straps/loop.lua        -- coroutine agent loop
 lua/straps/tools.lua       -- registration dispatcher; composes builtin-tool layer manifests
 lua/straps/layers/*.lua    -- layer manifests: builtin tools/hooks/fns grouped by layer (files, agents, exec, session, search, selfext, net, permissions)
@@ -1440,7 +1440,7 @@ A port of Pi's "Sign in with ChatGPT" flow (earendil-works/pi,
 Bearer token for `https://api.openai.com/v1`, so `fn.provider_openai` needs no
 second backend.
 
-- **Login, paste only.** `:StrapsLogin openai` calls `fn.openai_oauth_login{}`:
+- **Login.** `:StrapsLogin openai` calls `fn.openai_oauth_login{}`:
   a PKCE verifier/challenge (S256), a random `state` and `nonce`, and the
   authorize URL `https://auth.openai.com/api/accounts/authorize` with
   `client_id=dynamic_agent_client`, `agent_name_hint=straps`,
@@ -1448,17 +1448,85 @@ second backend.
   `redirect_uri=http://127.0.0.1:1455/auth/callback`,
   `resource=https://api.openai.com/v1`, and scope
   `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`.
-  No local server listens: the browser fails to load the redirect, and the
-  user pastes its URL into `:StrapsLogin openai <url>`. The pasted URL must
+  `oauth.callback_server` listens on `127.0.0.1:1455` for the redirect (see
+  "Callback server" below); a redirect that reaches it completes the login.
+  When the port is taken, or the browser runs on another machine than Neovim
+  (Neovim over SSH), the user pastes the redirect URL into
+  `:StrapsLogin openai <url>`. The callback URL must
   match the redirect origin and path, carry no `error`, match `state`, and
   carry `code` and the issued `client_id`. The code exchange POSTs to
   `https://auth.openai.com/api/accounts/oauth/token` and requires
   `access_token`, `refresh_token`, `id_token`, `expires_in > 0` and the
   `chatgpt.tokens.use.direct` scope. A login expires after 15 minutes.
-- **State.** The pending login (verifier, state, cancel flag) is the only
-  mutable state, kept in `require("straps.oauth").pending_login` so that
-  redefining an entry does not lose it. A login finishing after it was
-  replaced clears the field only when it still holds its own record.
+- **Callback server.** `oauth.callback_server(spec)` binds each of
+  `spec.hosts` on one port (the first host's bound port, so port 0 works in
+  tests); `EADDRINUSE` on any host fails the server, and only a host without
+  the address family (`EADDRNOTAVAIL`, `EAFNOSUPPORT`) after the first is
+  skipped. It answers 421 to a foreign `Host`, 405 to a non-GET, 404 to
+  another path and 400 to a `state` other than the pending login's, all
+  without touching Neovim, so a web page that requests the port cannot put
+  text into a notify. A matching request closes the listeners and is answered
+  from the libuv callback: it runs `parse_callback` with `spec.origin`,
+  `spec.label` and `spec.require_client_id`, and replies 200 "return to
+  Neovim" when that passes or 400 with the escaped error when it raises (an
+  `error=` redirect, a missing `code`, or a missing `client_id` where the flow
+  needs one). Past `spec.expires_at` (wall clock, the login's own expiry) it
+  replies 400 "This sign-in expired" instead. Only then does it schedule
+  `spec.on_callback(url)`, so the browser gets its page while Neovim shows a hit-enter prompt or is otherwise
+  not running scheduled callbacks; a failure later inside Neovim (expired
+  login, token exchange) shows only in Neovim. A login whose redirect carries
+  `error=` frees the port too. Limits: 64 KiB of request header (431), 16 open
+  connections, 5 s from accept to a complete request header (no read extends
+  it), and the 15-minute login TTL. The TTL is a libuv timer, whose clock may
+  not count time the machine spends suspended, so a second timer compares
+  `oauth.now_ms()` with `spec.expires_at` every
+  `oauth.CALLBACK_EXPIRY_CHECK_MS` (1 s) and closes the server once it has
+  passed. The returned handle is `{ close, port,
+  hosts, accepted }`; `hosts` (the hosts that bound) and `accepted()`
+  (connections accepted so far) exist for tests. A client whose header is
+  complete is never closed by a server close; it closes after its reply is
+  written.
+- **Login listener helpers.** Both login fns start the server through
+  `oauth.listen_for_login(field, opts)`, which reads the hosts, origin, label
+  and login fn name for `pending_login` or `pending_codex_login` from
+  `oauth.LOGIN_LISTENERS` at call time, closes the listener the module holds,
+  and records the new server as `oauth.listener = { field, rec, server }`,
+  the only reference to it; it returns the listen error. A serve result that
+  is not a table with a `close` function counts as a listen error. When the
+  record is no longer pending or already exchanging once serve returns (an
+  override that called `on_callback` before returning), it closes the new
+  server instead of recording it.
+  `oauth.close_listener(owner)` closes and clears that listener when `owner`
+  is its login field or its pending record, and does nothing otherwise, so
+  closing one login never closes the other's. `oauth.listening(field)` is true
+  when the listener belongs to that field and to the record now pending
+  there. Its `on_callback` first clears the listener for its record (the
+  server has closed itself), then calls the login fn by registry name with
+  `{ callback_url, on_done }` and notifies "exchanging the ... authorization
+  code..." (`oauth.exchanging_notice`), or the error, or hands the error to
+  `opts.on_done`; it does nothing more when the record is no longer pending
+  or is already exchanging, so a redirect answered just before a cancel or a
+  paste stays silent. The login fn calls `close_listener(rec)` on cancel, on
+  the expiry check, when a new start of the same login marks the old record
+  cancelled (so a start that raises before it listens leaves no listener for
+  a cancelled record), and when a code exchange starts from a pasted URL or a
+  redirect; a paste that `parse_callback` rejects leaves it listening. A new
+  start of either login replaces the listener through `listen_for_login`.
+  `oauth.cancel_login(field)` calls `close_listener(field)` after a protected
+  cancel, and both logouts call it before the cancel, so a user redefinition
+  whose cancel does not close the server, raises, or replaces the record
+  without closing it, still frees the port. `:StrapsLogout openai` also closes
+  both logins' listeners itself before calling the logout fns, so a
+  redefined logout that raises still frees the port. A redefined start that never calls `listen_for_login` leaves an
+  earlier server bound until logout, `cancel_login` or the login's expiry. A
+  failed or raising `opts.serve` leaves the login on the paste path, and the
+  start returns the error as its third value. `ui.login` reports that straps
+  could not listen when the start returns no error and
+  `oauth.listening(field)` is false (a redefinition that returns two values).
+- **State.** The pending login (verifier, state, cancel flag) and
+  `oauth.listener` are the only mutable state, kept in `require("straps.oauth")`
+  so that redefining an entry does not lose them. A login finishing after it
+  was replaced clears the field only when it still holds its own record.
 - **Storage.** `fn.openai_oauth_credential` writes
   `$XDG_CONFIG_HOME/straps/openai_oauth.json` `{ access, refresh, expires,
   client_id, scopes }` through a `"wx"` mode-600 temp file and a rename, in a
@@ -1531,11 +1599,13 @@ provider slot is added.
   `client_id=app_EMoamEEZ73f0CkXaXp7hrann`,
   `redirect_uri=http://localhost:1455/auth/callback`, scope
   `openid profile email offline_access`, `id_token_add_organizations=true`,
-  `codex_cli_simplified_flow=true` and `originator=straps`. The user pastes the
-  redirect URL into `:StrapsLogin openai <url>`; `ui.login` routes a
-  `http://localhost:1455` URL to the Codex login and `http://127.0.0.1:1455` to
-  the ChatGPT login. Port 1455 is the Codex CLI's login port, so a running
-  Codex CLI login takes the code first; the start notice says so. Pi also
+  `codex_cli_simplified_flow=true` and `originator=straps`. The callback server
+  listens on `127.0.0.1` and, when the host has it, `::1` (the browser may
+  resolve `localhost` to either). A pasted redirect URL goes to `:StrapsLogin openai <url>`;
+  `ui.login` routes a `http://localhost:1455` URL to the Codex login and
+  `http://127.0.0.1:1455` to the ChatGPT login. Port 1455 is the Codex CLI's
+  login port, so a running Codex CLI login holds it and takes the code; straps
+  then cannot listen and the start notice says so. Pi also
   accepts a bare code or `code#state`; straps requires the full URL with a
   matching `state`. The exchange (`https://auth.openai.com/oauth/token`, no
   `resource`) requires `access_token`, `refresh_token`, `expires_in > 0` and

@@ -4,7 +4,10 @@ M.AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
 M.TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
 M.RESOURCE = "https://api.openai.com/v1"
 M.API_ORIGIN = "https://api.openai.com"
-M.REDIRECT_ORIGIN = "http://127.0.0.1:1455"
+M.REDIRECT_PORT = 1455
+M.REDIRECT_HOSTS = { "127.0.0.1" }
+M.CODEX_REDIRECT_HOSTS = { "127.0.0.1", "::1" }
+M.REDIRECT_ORIGIN = "http://127.0.0.1:" .. M.REDIRECT_PORT
 M.LOGIN_FILE = "openai_oauth.json"
 M.REDIRECT_PATH = "/auth/callback"
 M.REDIRECT_URI = M.REDIRECT_ORIGIN .. M.REDIRECT_PATH
@@ -17,11 +20,15 @@ M.REFRESH_WINDOW_MS = 5 * 60 * 1000
 M.LOGIN_TTL_MS = 15 * 60 * 1000
 M.LOCK_STALE_MS = 20 * 1000
 M.LOCK_DEADLINE_MS = 30 * 1000
+M.CALLBACK_MAX_HEADER = 64 * 1024
+M.CALLBACK_MAX_CLIENTS = 16
+M.CALLBACK_IDLE_MS = 5000
+M.CALLBACK_EXPIRY_CHECK_MS = 1000
 
 M.CODEX_AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
 M.CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 M.CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
-M.CODEX_REDIRECT_ORIGIN = "http://localhost:1455"
+M.CODEX_REDIRECT_ORIGIN = "http://localhost:" .. M.REDIRECT_PORT
 M.CODEX_REDIRECT_URI = M.CODEX_REDIRECT_ORIGIN .. M.REDIRECT_PATH
 M.CODEX_SCOPE = "openid profile email offline_access"
 M.CODEX_LOGIN_FILE = "openai_codex.json"
@@ -176,15 +183,237 @@ function M.parse_callback(url, expected_state, opts)
   if params.error and params.error ~= "" then
     error("straps: " .. (opts.label or "ChatGPT") .. " authorization failed: " .. params.error, 0)
   end
-  if not params.code or params.code == "" then error("straps: the pasted URL has no authorization code", 0) end
+  if not params.code or params.code == "" then error("straps: the callback URL has no authorization code", 0) end
   if not params.state or params.state == "" then error("straps: the pasted URL has no OAuth state", 0) end
   if params.state ~= expected_state then
     error("straps: OAuth state mismatch; paste the URL from the most recent " .. cmd, 0)
   end
   if opts.require_client_id == false then return { code = params.code } end
   local client_id = vim.trim(params.client_id or "")
-  if client_id == "" then error("straps: the pasted URL has no issued client_id", 0) end
+  if client_id == "" then error("straps: the callback URL has no issued client_id", 0) end
   return { code = params.code, client_id = client_id }
+end
+
+local STATUS_TEXT = {
+  [200] = "OK", [400] = "Bad Request", [404] = "Not Found", [405] = "Method Not Allowed",
+  [421] = "Misdirected Request", [431] = "Request Header Fields Too Large",
+}
+local PASTE_HINT = "If another Neovim started this sign-in, run <code>:StrapsLogin openai &lt;this page's URL&gt;</code> there."
+local LARGE_HINT = "Copy this page's full URL from the address bar and run the <code>:StrapsLogin</code> paste command that"
+  .. " Neovim showed when this sign-in started."
+local STALE_HINT = "If you ran <code>:StrapsLogin</code> more than once, finish signing in from the page the most recent one opened."
+
+local function html_escape(s)
+  return (tostring(s):gsub("[&<>\"']", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;", ["'"] = "&#39;" }))
+end
+
+local function skippable_bind_error(err)
+  return err:find("EADDRNOTAVAIL", 1, true) ~= nil or err:find("EAFNOSUPPORT", 1, true) ~= nil
+end
+
+function M.callback_server(spec)
+  local uv = vim.uv
+  local max_header = M.CALLBACK_MAX_HEADER
+  local max_clients = M.CALLBACK_MAX_CLIENTS
+  local idle_ms = spec.idle_ms or M.CALLBACK_IDLE_MS
+  local listeners, bound, clients = {}, {}, {}
+  local open, accepted, open_clients, port, ttl_timer, expiry_timer = true, 0, 0, spec.port, nil, nil
+
+  local function close_handle(h)
+    if h and not h:is_closing() then h:close() end
+  end
+
+  local function close_client(c)
+    close_handle(c.idle)
+    close_handle(c.tcp)
+    if clients[c] then
+      clients[c] = nil
+      open_clients = open_clients - 1
+    end
+  end
+
+  local function close()
+    if not open then return end
+    open = false
+    for _, l in ipairs(listeners) do close_handle(l) end
+    close_handle(ttl_timer)
+    close_handle(expiry_timer)
+    for c in pairs(clients) do
+      if not c.parsed then close_client(c) end
+    end
+  end
+
+  local function reply(c, code, body)
+    c.parsed = true
+    close_handle(c.idle)
+    if c.tcp:is_closing() then return close_client(c) end
+    local page = "<!doctype html><meta charset=\"utf-8\"><title>straps</title><p>" .. body .. "</p>\n"
+    local msg = ("HTTP/1.1 %d %s\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\n"
+      .. "Cache-Control: no-store\r\nConnection: close\r\n\r\n%s"):format(code, STATUS_TEXT[code], #page, page)
+    local ok = c.tcp:write(msg, function() close_client(c) end)
+    if not ok then close_client(c) end
+  end
+
+  local function handle(c, head)
+    local method, target = (head .. "\r\n"):match("^(%u+) (%S+) HTTP/1%.[01]\r\n")
+    if not method then return reply(c, 400, "Bad request.") end
+    local host = ("\r\n" .. head .. "\r\n"):match("\r\n[Hh][Oo][Ss][Tt][ \t]*:[ \t]*([^\r\n]-)[ \t]*\r\n")
+    host = host and host:lower()
+    if host ~= "127.0.0.1:" .. port and host ~= "localhost:" .. port and host ~= "[::1]:" .. port then
+      return reply(c, 421, "This server only answers requests addressed to the loopback address.")
+    end
+    if method ~= "GET" then return reply(c, 405, "Method not allowed.") end
+    local path, query = target:match("^([^?#]*)%??([^#]*)")
+    if path ~= spec.path then return reply(c, 404, "Not found.") end
+    local params = M.parse_query(query)
+    if params.state ~= spec.state then
+      return reply(c, 400, "This page is not for the sign-in this Neovim is waiting for. " .. STALE_HINT .. " " .. PASTE_HINT)
+    end
+    close()
+    local url = spec.origin .. target
+    local parsed, perr = pcall(M.parse_callback, url, spec.state,
+      { origin = spec.origin, label = spec.label, require_client_id = spec.require_client_id })
+    if spec.expires_at and M.now_ms() > spec.expires_at then
+      reply(c, 400, "This sign-in expired; run the <code>:StrapsLogin</code> command you used again in Neovim.")
+    elseif parsed then
+      reply(c, 200, "Sign-in received; return to Neovim.")
+    else
+      reply(c, 400, html_escape((tostring(perr):gsub("^straps: ", ""))) .. ". Return to Neovim.")
+    end
+    vim.schedule(function() pcall(spec.on_callback, url) end)
+  end
+
+  local function on_connection(listener)
+    return function(lerr)
+      if lerr then return end
+      local tcp = uv.new_tcp()
+      if not listener:accept(tcp) then return close_handle(tcp) end
+      accepted = accepted + 1
+      if not open or open_clients >= max_clients then return close_handle(tcp) end
+      local c = { tcp = tcp, parts = {}, len = 0, tail = "" }
+      clients[c] = true
+      open_clients = open_clients + 1
+      c.idle = uv.new_timer()
+      c.idle:start(idle_ms, 0, function()
+        if not c.parsed then close_client(c) end
+      end)
+      tcp:read_start(function(rerr, chunk)
+        if c.parsed then return end
+        if rerr or not chunk then return close_client(c) end
+        local window = c.tail .. chunk
+        local found = window:find("\r\n\r\n", 1, true)
+        local head_end = found and c.len - #c.tail + found or nil
+        c.parts[#c.parts + 1] = chunk
+        c.len = c.len + #chunk
+        c.tail = window:sub(-3)
+        if (not head_end and c.len > max_header) or (head_end and head_end > max_header) then
+          tcp:read_stop()
+          return reply(c, 431, "The request was too large. " .. LARGE_HINT .. " " .. PASTE_HINT)
+        end
+        if not head_end then return end
+        tcp:read_stop()
+        c.parsed = true
+        close_handle(c.idle)
+        handle(c, table.concat(c.parts):sub(1, head_end - 1))
+      end)
+    end
+  end
+
+  for i, host in ipairs(spec.hosts) do
+    local tcp = uv.new_tcp()
+    local ok, err = tcp:bind(host, port)
+    if ok then ok, err = tcp:listen(max_clients, on_connection(tcp)) end
+    if ok then
+      listeners[#listeners + 1] = tcp
+      bound[#bound + 1] = host
+      if i == 1 then port = tcp:getsockname().port end
+    else
+      close_handle(tcp)
+      err = tostring(err)
+      if i == 1 or not skippable_bind_error(err) then
+        close()
+        return nil, host .. ": " .. err
+      end
+    end
+  end
+  ttl_timer = uv.new_timer()
+  ttl_timer:start(spec.ttl_ms or M.LOGIN_TTL_MS, 0, close)
+  if spec.expires_at then
+    local every = M.CALLBACK_EXPIRY_CHECK_MS
+    expiry_timer = uv.new_timer()
+    expiry_timer:start(every, every, function()
+      if M.now_ms() > spec.expires_at then close() end
+    end)
+  end
+  return { close = close, port = port, hosts = bound, accepted = function() return accepted end }
+end
+
+M.LOGIN_LISTENERS = {
+  pending_login = { fn = "fn.openai_oauth_login", label = "ChatGPT", hosts = "REDIRECT_HOSTS", origin = "REDIRECT_ORIGIN",
+    require_client_id = true },
+  pending_codex_login = { fn = "fn.openai_codex_login", label = "Codex", hosts = "CODEX_REDIRECT_HOSTS",
+    origin = "CODEX_REDIRECT_ORIGIN", require_client_id = false },
+}
+
+M.listener = nil
+
+function M.close_listener(owner)
+  local l = M.listener
+  if l and (owner == l.field or owner == l.rec) then
+    M.listener = nil
+    pcall(function() l.server.close() end)
+  end
+end
+
+function M.listening(field)
+  local l = M.listener
+  return l ~= nil and l.field == field and l.rec == M[field]
+end
+
+function M.cancel_login(field)
+  local registry = require("straps.registry")
+  local fn = M.LOGIN_LISTENERS[field].fn
+  if registry.get(fn) then pcall(registry.call, fn, { cancel = true }) end
+  M.close_listener(field)
+end
+
+function M.exchanging_notice(label)
+  return "straps: exchanging the " .. label .. " authorization code..."
+end
+
+function M.listen_for_login(field, opts)
+  opts = opts or {}
+  local login = M.LOGIN_LISTENERS[field]
+  local rec = M[field]
+  local function on_callback(url)
+    M.close_listener(rec)
+    if M[field] ~= rec or rec.exchanging then return end
+    local ok, err = pcall(require("straps.registry").call, login.fn, { callback_url = url, on_done = opts.on_done })
+    local message = not ok and (tostring(err):gsub("^straps: ", "")) or nil
+    if opts.on_done then
+      if not ok then pcall(opts.on_done, message) end
+    elseif ok then
+      vim.notify(M.exchanging_notice(login.label), vim.log.levels.INFO)
+    else
+      vim.notify("straps: " .. message, vim.log.levels.ERROR)
+    end
+  end
+  if M.listener then M.close_listener(M.listener.field) end
+  local ok, server, err = pcall(opts.serve or M.callback_server, {
+    hosts = M[login.hosts], port = M.REDIRECT_PORT, path = M.REDIRECT_PATH, origin = M[login.origin], label = login.label,
+    require_client_id = login.require_client_id, state = rec.state, expires_at = rec.expires_at, ttl_ms = M.LOGIN_TTL_MS,
+    on_callback = on_callback,
+  })
+  if ok and type(server) == "table" and type(server.close) == "function" then
+    if M[field] ~= rec or rec.exchanging then
+      pcall(server.close)
+      return nil
+    end
+    M.listener = { field = field, rec = rec, server = server }
+    return nil
+  end
+  if ok and server then return "opts.serve returned a server without a close function" end
+  return tostring(ok and (err or "opts.serve returned no server and no error") or server)
 end
 
 function M.jwt_payload(token)

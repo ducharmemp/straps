@@ -385,11 +385,23 @@ integration or live calibration.
 			stored key overrides.
 :StrapsLogin openai [{url}]
 			Sign in with ChatGPT for the OpenAI provider. Without
-			{url} it opens the ChatGPT sign-in page and prints its
-			URL. After sign-in the browser fails to load a
-			http://127.0.0.1:1455/auth/callback?... page; copy that
-			full URL from the address bar and run
-			`:StrapsLogin openai {url}`. The login is stored in
+			{url} it opens the ChatGPT sign-in page, prints its
+			URL, and listens on 127.0.0.1:1455 for the redirect;
+			after sign-in the browser shows a straps page and the
+			login completes. When straps cannot listen on port
+			1455 (the start message says so), or the browser runs
+			on another machine than Neovim (Neovim over SSH), the
+			browser fails to load
+			http://127.0.0.1:1455/auth/callback?... or shows
+			another program's page; copy that page's full URL from
+			the address bar and run `:StrapsLogin openai {url}`.
+			A pending login holds port 1455 for up to 15 minutes
+			of wall-clock time, suspends included.
+			|:StrapsLogout| openai frees it and also deletes the
+			stored key and both logins;
+			`require("straps.oauth").cancel_login("pending_login")`
+			cancels only the pending login and closes its
+			listener. The login is stored in
 			$XDG_CONFIG_HOME/straps/openai_oauth.json (mode 600),
 			refreshed automatically, and wins over the stored key
 			and $OPENAI_API_KEY. Completing the login deletes a
@@ -401,9 +413,13 @@ integration or live calibration.
 :StrapsLogin openai codex
 			Sign in the way the Codex CLI does, for accounts or
 			models the ChatGPT sign-in does not serve. It opens
-			the sign-in page; after sign-in the browser fails to
-			load http://localhost:1455/auth/callback?...; run
-			`:StrapsLogin openai {url}` with that URL. A running
+			the sign-in page and listens on localhost:1455
+			(127.0.0.1, and ::1 when the host has an IPv6
+			loopback address) for the redirect, as above; when
+			the page after sign-in fails to load or belongs to
+			another program, run `:StrapsLogin openai {url}` with
+			the URL of that page
+			(http://localhost:1455/auth/callback?...). A running
 			Codex CLI login listens on port 1455 and takes the
 			code; stop it first. The login is stored in
 			$XDG_CONFIG_HOME/straps/openai_codex.json (mode 600)
@@ -1703,13 +1719,28 @@ fn.openai_api_key(opts?) -> key, source, account_id?
 		back to the stored key or the env key.
 						*fn.openai_oauth_login*
 fn.openai_oauth_login(opts)	Sign in with ChatGPT. `{}` starts a login
-		(PKCE, state) and opens/returns the authorize URL; `{ callback_url
-		= url }` completes it from the pasted redirect URL and deletes
-		a stored OpenAI API key; `{ cancel = true }` cancels. Starting
-		raises when `openai_base_url` is not https://api.openai.com.
+		(PKCE, state), starts the loopback callback server
+		(`opts.serve(spec)`, default `oauth.callback_server`) on
+		127.0.0.1:1455, opens the authorize URL, and returns the URL,
+		whether the browser opened, and the listen error (nil when
+		listening). A redirect that reaches the server completes the
+		login. `{ callback_url = url }` completes it from a redirect
+		URL and deletes a stored OpenAI API key; `{ cancel = true }`
+		cancels and stops the server. Starting raises when
+		`openai_base_url` is not https://api.openai.com.
 		`opts.on_done(err?, note?)` replaces the notify; `note` reports
 		what deleting the stored key did. The pending login lives
 		in `straps.oauth`.
+		`opts.serve(spec)` receives `{ hosts, port, path, origin,
+		label, require_client_id, state, expires_at, ttl_ms,
+		on_callback }` and returns a table with a `close` function,
+		or `nil, err`; a raise, or any other result, counts as a
+		listen error. The built-in server closes itself once
+		`oauth.now_ms()` passes `expires_at`. It answers the
+		browser itself,
+		then calls `spec.on_callback(url)` from |vim.schedule()|
+		with the redirect URL (origin plus the request target); the
+		login reports its outcome in Neovim.
 						*fn.openai_oauth_refresh*
 fn.openai_oauth_refresh(opts, done)	Refresh the stored login under
 		|fn.openai_oauth_lock|; `opts.rejected_access` forces a refresh
@@ -1735,11 +1766,16 @@ fn.openai_device_id()		This installation's UUIDv4, sent as
 		`ext_agent_host_id`.
 						*fn.openai_codex_login*
 fn.openai_codex_login(opts)	Sign in the way the Codex CLI does.
-		`{}` starts a login, cancels a pending ChatGPT login and
-		opens/returns the authorize URL; `{ callback_url = url }`
-		completes it, then deletes the stored key and the ChatGPT
-		login; `{ cancel = true }` cancels. Raises at start, and
-		refuses to save at completion, when `openai_base_url` is not
+		`{}` starts a login, cancels a pending ChatGPT login, starts
+		the loopback callback server (`opts.serve`, as above) on
+		127.0.0.1:1455 and, when the host has an IPv6 loopback
+		address, [::1]:1455, opens the authorize URL, and
+		returns the URL, whether the browser opened, and the listen
+		error; `{ callback_url = url }` completes it, then deletes
+		the stored key and the ChatGPT login; `{ cancel = true }`
+		cancels and stops the server. `opts.on_done(err?, note?)`
+		replaces the notify. Raises at start, and refuses to save at
+		completion, when `openai_base_url` is not
 		https://api.openai.com.
 						*fn.openai_codex_refresh*
 fn.openai_codex_refresh(opts, done)	Refresh the Codex login under

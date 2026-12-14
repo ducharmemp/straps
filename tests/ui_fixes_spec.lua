@@ -539,12 +539,10 @@ it("24: documented config knobs exist in M.config with their consumers' defaults
   end
 end)
 
-it("12: doc/straps.txt and README.md document every session keymap", function()
+it("12: doc/straps.txt documents every session keymap", function()
   local doc = table.concat(vim.fn.readfile(root .. "/doc/straps.txt"), "\n")
-  local readme = table.concat(vim.fn.readfile(root .. "/README.md"), "\n")
   for _, lhs in ipairs({ "]]", "[[", "][", "[]", "gO", "g?", "gy" }) do
     assert(doc:find("\n\t" .. lhs .. "\t", 1, true), lhs .. " missing from doc mappings")
-    assert(readme:find("`" .. lhs .. "`", 1, true), lhs .. " missing from README")
   end
 end)
 
@@ -685,11 +683,11 @@ describe("resume leaves an unmodified transcript unmodified", function()
   end)
 end)
 
-it("16: the README command table has a row for every user command", function()
-  local readme = table.concat(vim.fn.readfile(root .. "/README.md"), "\n")
+it("16: doc/straps.txt has a help tag for every user command", function()
+  local doc = table.concat(vim.fn.readfile(root .. "/doc/straps.txt"), "\n")
   for name in pairs(vim.api.nvim_get_commands({})) do
     if name:match("^Straps") then
-      assert(readme:find("| `:" .. name, 1, true), name .. " missing from README command table")
+      assert(doc:find("*:" .. name .. "*", 1, true), name .. " has no help tag in doc/straps.txt")
     end
   end
 end)

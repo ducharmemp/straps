@@ -19,6 +19,7 @@ function M.register()
       .. " Uses Neovim glob() semantics: * matches within a path component, **"
       .. " matches recursively, ? matches one character, [abc] matches a set,"
       .. " {a,b} matches either alternative (an unbalanced { is an error)."
+      .. " During a run, runs in a separate Neovim process and stops after 30 s."
       .. " Parameters: pattern (required) — e.g. 'lua/**/*.lua'.",
     input_schema = {
       type = "object",
@@ -33,7 +34,60 @@ return function(input, ctx)
     error("glob: pattern must be a non-empty string", 0)
   end
   local cwd = vim.fn.getcwd()
-  local ok, matches = pcall(vim.fn.glob, input.pattern, false, true)
+  local ok, matches
+  local child = [[
+local ran, failure = pcall(function()
+  for _, name in ipairs({ "wildignore", "suffixes", "shell", "shellcmdflag", "shellquote", "shellxquote" }) do
+    vim.o[name] = vim.env["STRAPS_GLOB_" .. name]:sub(2)
+  end
+  vim.o.fileignorecase = vim.env.STRAPS_GLOB_fileignorecase == "1"
+  vim.o.wildignorecase = vim.env.STRAPS_GLOB_wildignorecase == "1"
+  local ok, matches = pcall(vim.fn.glob, io.stdin:read("*a"), false, true)
+  io.stdout:write(vim.json.encode({ ok = ok, matches = ok and matches or tostring(matches) }))
+  io.stdout:flush()
+end)
+if not ran then io.stderr:write(tostring(failure)) end
+os.exit(ran and 0 or 1)
+]]
+  local env = {}
+  for _, name in ipairs({ "wildignore", "suffixes", "shell", "shellcmdflag", "shellquote", "shellxquote" }) do
+    env["STRAPS_GLOB_" .. name] = "=" .. vim.o[name]
+  end
+  env.STRAPS_GLOB_fileignorecase = vim.o.fileignorecase and "1" or "0"
+  env.STRAPS_GLOB_wildignorecase = vim.o.wildignorecase and "1" or "0"
+  local res
+  if ctx and ctx.await then
+    local registry = require("straps.registry")
+    local release = registry.try_call("fn.subprocess_acquire", ctx,
+      { tool = "glob", bufnr = ctx.bufnr, cmd = input.pattern }) or function() end
+    local timed_out = false
+    res = ctx.await(function(resolve)
+      local spawned, proc = pcall(vim.system,
+        { vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "--noplugin", "-n", "--cmd", "lua " .. child },
+        { cwd = cwd, env = env, text = true, stdin = input.pattern },
+        function(out) release(); resolve(out) end)
+      if not spawned then release(); resolve(nil); return end
+      if ctx.on_cancel then ctx.on_cancel(function() pcall(function() proc:kill(9) end) end) end
+      vim.defer_fn(function()
+        if not proc:is_closing() then
+          timed_out = true
+          pcall(function() proc:kill(9) end)
+        end
+      end, 30000)
+    end)
+    if timed_out then
+      error("glob: timed out after 30 s expanding " .. input.pattern .. "; narrow the pattern", 0)
+    end
+  end
+  if res then
+    local decoded, out = pcall(vim.json.decode, res.stdout or "")
+    if not decoded or type(out) ~= "table" then
+      error("glob: the glob process failed (exit " .. tostring(res.code) .. "): " .. vim.trim(res.stderr or ""), 0)
+    end
+    ok, matches = out.ok, out.matches
+  else
+    ok, matches = pcall(vim.fn.glob, input.pattern, false, true)
+  end
   if not ok then
     error("glob: invalid pattern " .. input.pattern .. ": " .. tostring(matches):gsub("^Vim:", ""), 0)
   end
@@ -309,7 +363,7 @@ return function(input, ctx)
   local findings = require("straps.findings")
   local set_kind = "quickfix"
   local function set_qf(items)
-    local ok, kind = pcall(findings.set_locations, ctx and ctx.bufnr, { title = title, items = items }, input.open == true)
+    local ok, kind = pcall(findings.set_locations, ctx and ctx.bufnr, { title = title, items = items }, input.open == true, ctx)
     if ok and kind then set_kind = kind end
   end
   local function parse_items(text)
@@ -418,6 +472,8 @@ end
       .. " that buffer). Populate the list with the grep tool first; an"
       .. " empty list returns a message. (Each session has its OWN findings list:"
       .. " a private store mirrored to its window's location list when visible.)"
+      .. " The files load a few at a time between editor updates; a stop during loading, a file closed"
+      .. " meanwhile, or a change to the files or entry texts of the findings list meanwhile refuses the call with nothing changed."
       .. " This is a WRITE tool and prompts for"
       .. " confirmation. Parameters: pattern (required) — a Vim :s search pattern"
       .. " (Vim regex, NOT rg/PCRE); replacement (required) — the replacement"
@@ -507,12 +563,14 @@ return function(input, ctx)
   end
 
   -- Distinct files behind the findings-list entries (by resolved buffer number).
-  local bufs, seen = {}, {}
+  local bufs, seen, paths = {}, {}, {}
   for _, e in ipairs(qf) do
     local b = e.bufnr
     if type(b) == "number" and b ~= 0 and not seen[b] then
       seen[b] = true
       bufs[#bufs + 1] = b
+      local name = vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) or ""
+      paths[b] = type(e.filename) == "string" and e.filename ~= "" and e.filename or (name ~= "" and name) or ("buffer " .. b)
     end
   end
 
@@ -522,13 +580,38 @@ return function(input, ctx)
       #qf, list_kind, #qf == 1 and "y" or "ies", #bufs, #bufs == 1 and "" or "s")
   end
 
+  for _, b in ipairs(bufs) do
+    if b > 0 and not vim.api.nvim_buf_is_valid(b) then
+      error(("bulk_replace: %s is no longer open; run grep again to refresh the findings list"):format(paths[b]), 0)
+    end
+  end
+
+  local function identity(list)
+    local parts = {}
+    for _, e in ipairs(list) do parts[#parts + 1] = tostring(e.bufnr) .. ":" .. tostring(e.text) end
+    return table.concat(parts, "\n")
+  end
+  local before = identity(qf)
+  local pace = findings.pacer(ctx)
+  for _, b in ipairs(bufs) do
+    if not pace() then error("bulk_replace: cancelled before any change", 0) end
+    pcall(vim.fn.bufload, b)
+    if findings.closed(b) then error(("bulk_replace: could not load %s; nothing changed"):format(paths[b]), 0) end
+  end
+  if ctx and ctx.cancelled and ctx.cancelled() then error("bulk_replace: cancelled before any change", 0) end
+  if identity(findings.get_locations(ctx and ctx.bufnr) or {}) ~= before then
+    error("bulk_replace: the findings list was replaced while files loaded; nothing changed", 0)
+  end
+  for _, b in ipairs(bufs) do
+    if findings.closed(b) then
+      error(("bulk_replace: %s was closed while files loaded; nothing changed"):format(paths[b]), 0)
+    end
+  end
+
   -- Snapshot changedtick of each target buffer so we can count what actually
   -- changed (a substitute bumps changedtick; `update` writing does not).
   local ticks = {}
-  for _, b in ipairs(bufs) do
-    pcall(vim.fn.bufload, b)
-    ticks[b] = vim.api.nvim_buf_get_changedtick(b)
-  end
+  for _, b in ipairs(bufs) do ticks[b] = vim.api.nvim_buf_get_changedtick(b) end
 
   local command = ("smagic%s%s%s%s%s"):format(delim, delim, replacement, delim, flags)
   local saved_pattern, saved_forward, saved_highlight = vim.fn.getreg("/"), vim.v.searchforward, vim.v.hlsearch

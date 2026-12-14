@@ -18,6 +18,8 @@
 
 local M = {}
 
+M.git_status_cache = {}
+
 -- Every provider straps knows, in picker order. Each slot names the config
 -- keys and the vim.b variable for that provider (model_key, models_key,
 -- base_url_key, buf_model_var), an optional default_model, and server_context
@@ -3964,24 +3966,46 @@ return function()
     if jj then
       add("vcs", git and "jj (colocated git)" or "jj")
     elseif git then
-      local desc = "git"
-      local function run(cmd)
-        local ok, res = pcall(function()
-          return vim.system(cmd, { cwd = cwd, text = true }):wait(500)
-        end)
-        if ok and type(res) == "table" and res.code == 0 then
-          return res.stdout or ""
-        end
+      local cache = require("straps.provider").git_status_cache
+      local known = cache[cwd]
+      local commands = {
+        branch = { "git", "rev-parse", "--abbrev-ref", "HEAD" },
+        status = { "git", "status", "--porcelain" },
+      }
+      local function value(res)
+        if type(res) == "table" and res.code == 0 then return res.stdout or "" end
         return nil
       end
-      local branch = run({ "git", "rev-parse", "--abbrev-ref", "HEAD" })
-      if branch and vim.trim(branch) ~= "" then
-        desc = desc .. " (branch " .. vim.trim(branch) .. ")"
+      local function refresh(entry, key)
+        if entry.running[key] then return end
+        entry.running[key] = true
+        local started = pcall(vim.system, commands[key], { cwd = cwd, text = true, timeout = 10000 }, function(res)
+          vim.schedule(function()
+            entry.running[key] = false
+            local got = value(res)
+            if got then entry[key] = got end
+          end)
+        end)
+        if not started then entry.running[key] = false end
       end
-      local status = run({ "git", "status", "--porcelain" })
-      if status then
+      if not known then
+        known = { running = {} }
+        cache[cwd] = known
+        for key, cmd in pairs(commands) do
+          local ok, res = pcall(function() return vim.system(cmd, { cwd = cwd, text = true }):wait(500) end)
+          known[key] = ok and value(res) or nil
+          if known[key] == nil then refresh(known, key) end
+        end
+      else
+        for key in pairs(commands) do refresh(known, key) end
+      end
+      local desc = "git"
+      if known.branch and vim.trim(known.branch) ~= "" then
+        desc = desc .. " (branch " .. vim.trim(known.branch) .. ")"
+      end
+      if known.status then
         local n = 0
-        for _ in status:gmatch("[^\n]+") do
+        for _ in known.status:gmatch("[^\n]+") do
           n = n + 1
         end
         desc = desc .. (n > 0 and (", dirty: " .. n .. " changed files") or ", clean")

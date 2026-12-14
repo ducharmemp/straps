@@ -743,8 +743,9 @@ local function with_pin(bufnr, mutate)
   M.repair_draft(bufnr)
   local last = M.transcript_end(bufnr)
   local pinned = {}
+  local editing = vim.api.nvim_get_mode().mode:match("^[iR]") and vim.api.nvim_get_current_win()
   for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
-    if last > 0 and vim.api.nvim_win_get_cursor(win)[1] == last and since_you_left.follow(win, bufnr) then
+    if win ~= editing and last > 0 and vim.api.nvim_win_get_cursor(win)[1] == last and since_you_left.follow(win, bufnr) then
       pinned[#pinned + 1] = win
     end
   end

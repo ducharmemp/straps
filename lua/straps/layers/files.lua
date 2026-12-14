@@ -75,10 +75,9 @@ return function(input, ctx)
   end
   registry.call("fn.mark_seen", ctx and ctx.bufnr, buf, false)
 
-  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local total = #lines
-  local offset = math.max(1, tonumber(input.offset) or 1)
-  local limit = math.min(tonumber(input.limit) or 2000, 2000)
+  local total = vim.api.nvim_buf_line_count(buf)
+  local offset = math.max(1, math.floor(tonumber(input.offset) or 1))
+  local limit = math.min(math.floor(tonumber(input.limit) or 2000), 2000)
   if offset > total then
     local msg = string.format("read_file: %s has %d lines; offset %d is past the end", input.path, total, offset)
     if #notes > 0 then msg = table.concat(notes, "\n") .. "\n" .. msg end
@@ -87,8 +86,9 @@ return function(input, ctx)
   local last = math.min(total, offset + limit - 1)
   local out = {}
   for _, n in ipairs(notes) do out[#out + 1] = n end
+  local lines = vim.api.nvim_buf_get_lines(buf, offset - 1, last, false)
   for i = offset, last do
-    out[#out + 1] = string.format("  %d\t%s", i, lines[i])
+    out[#out + 1] = string.format("  %d\t%s", i, lines[i - offset + 1])
   end
   if last < total then
     out[#out + 1] = string.format(

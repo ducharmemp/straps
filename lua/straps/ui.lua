@@ -1861,8 +1861,18 @@ local function progress_draw(bufnr)
   local tail = require("straps.state").transcript_end(bufnr)
   if tail == 0 then return end
   local on_header = marker_len(vim.api.nvim_buf_get_lines(bufnr, tail - 1, tail, false)[1]) ~= nil
+  local chunks = { { text, "StrapsProgress" } }
+  if on_header then
+    for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
+      local info = vim.fn.getwininfo(win)[1]
+      if info and info.width - info.textoff < RULE_WIDTH + 1 + vim.fn.strdisplaywidth(st.label) then
+        vim.api.nvim_buf_set_extmark(bufnr, progress_ns, tail - 1, 0, { virt_lines = { chunks } })
+        return
+      end
+    end
+  end
   vim.api.nvim_buf_set_extmark(bufnr, progress_ns, tail - 1, 0, {
-    virt_text = { { text, "StrapsProgress" } },
+    virt_text = chunks,
     virt_text_pos = not on_header and "eol" or nil,
     virt_text_win_col = on_header and RULE_WIDTH + 1 or nil,
   })
@@ -3407,7 +3417,7 @@ function M.setup()
   require("straps.registry").define_default({
     name = "hook.on_progress",
     kind = "hook",
-    doc = "Default progress display: virt_text indicator on the session buffer. "
+    doc = "Default progress display: virtual text beside the transcript tail or below a narrow header. "
       .. "Redefine to reroute progress (vim.notify, fidget.nvim, ...).",
     source = [[return function(ev, ctx) return require("straps.ui").progress(ctx.bufnr, ev) end]],
   })

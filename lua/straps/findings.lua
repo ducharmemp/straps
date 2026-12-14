@@ -11,7 +11,24 @@ local function clear_marks(s)
   end
 end
 
+local function place_marks(s, b)
+  local pending = s.pending[b]
+  if not pending or not vim.api.nvim_buf_is_loaded(b) then return end
+  s.pending[b] = nil
+  local count = vim.api.nvim_buf_line_count(b)
+  for _, i in ipairs(pending) do
+    local e = s.items[i]
+    if e.lnum <= count then
+      s.marks[i] = { buf = b, id = vim.api.nvim_buf_set_extmark(b, tracking_ns, e.lnum - 1, 0,
+        { right_gravity = false, undo_restore = true }) }
+    end
+  end
+end
+
 local function current_items(s)
+  for b in pairs(s.pending) do
+    if vim.api.nvim_buf_is_valid(b) then place_marks(s, b) else s.pending[b] = nil end
+  end
   for i, m in pairs(s.marks) do
     local ok, pos = pcall(vim.api.nvim_buf_get_extmark_by_id, m.buf, tracking_ns, m.id, {})
     if ok and pos[1] then s.items[i].lnum = pos[1] + 1 end
@@ -43,13 +60,78 @@ function M.session_win(bufnr)
   return nil
 end
 
+M.slice_ms = 20
+
+local function can_yield(ctx)
+  return type(ctx) == "table" and type(ctx.await) == "function" and coroutine.running() ~= nil
+end
+
+local function cancelled(ctx)
+  return type(ctx.cancelled) == "function" and ctx.cancelled()
+end
+
+local function next_tick(ctx)
+  ctx.await(function(resume) vim.defer_fn(resume, 0) end)
+end
+
+function M.pacer(ctx)
+  if not can_yield(ctx) then
+    return function() return true end, false
+  end
+  local last = vim.uv.hrtime()
+  return function()
+    if (vim.uv.hrtime() - last) / 1e6 < M.slice_ms then return true end
+    next_tick(ctx)
+    last = vim.uv.hrtime()
+    return not cancelled(ctx)
+  end, true
+end
+
+function M.shared_clock()
+  return { last = vim.uv.hrtime() }
+end
+
+function M.wait_turn(clock, ctx)
+  if not can_yield(ctx) then return true end
+  while (vim.uv.hrtime() - clock.last) / 1e6 >= M.slice_ms do
+    local seen = clock.last
+    next_tick(ctx)
+    if cancelled(ctx) then return false end
+    if clock.last == seen then
+      clock.last = vim.uv.hrtime()
+      return true
+    end
+  end
+  return true
+end
+
+local function with_buffers(items, ctx, pacer)
+  local pace, yields
+  if pacer then pace, yields = pacer.pace, pacer.yields else pace, yields = M.pacer(ctx) end
+  local buffers, resolved, out = {}, {}, {}
+  for i, it in ipairs(items) do
+    out[i] = it
+    if (type(it.bufnr) ~= "number" or it.bufnr == 0) and type(it.filename) == "string" and it.filename ~= "" then
+      if not buffers[it.filename] then
+        if not pace() then return nil end
+        buffers[it.filename] = vim.fn.bufadd(vim.fn.fnamemodify(it.filename, ":p"))
+      end
+      resolved[i] = it.filename
+    end
+  end
+  if yields then
+    for name, b in pairs(buffers) do
+      if not vim.api.nvim_buf_is_valid(b) then buffers[name] = vim.fn.bufadd(vim.fn.fnamemodify(name, ":p")) end
+    end
+  end
+  for i, name in pairs(resolved) do out[i] = vim.tbl_extend("force", out[i], { bufnr = buffers[name] }) end
+  return out
+end
+
 local function normalize(items)
   local out = {}
-  for _, it in ipairs(items) do
+  for _, it in ipairs(with_buffers(items)) do
     local e = vim.deepcopy(it)
-    if (type(e.bufnr) ~= "number" or e.bufnr == 0) and type(e.filename) == "string" and e.filename ~= "" then
-      e.bufnr = vim.fn.bufadd(vim.fn.fnamemodify(e.filename, ":p"))
-    end
     e.lnum = tonumber(e.lnum) or 0
     e.col = tonumber(e.col) or 0
     e.text = e.text or ""
@@ -72,6 +154,12 @@ local function store_set(bufnr, title, items)
       buffer = bufnr,
       callback = function() mirror(bufnr, M.session_win(bufnr)) end,
     })
+    local loaded = vim.api.nvim_create_autocmd("BufReadPost", {
+      callback = function(args)
+        local s = store[bufnr]
+        if s then place_marks(s, args.buf) end
+      end,
+    })
     vim.api.nvim_create_autocmd("BufWipeout", {
       buffer = bufnr,
       once = true,
@@ -80,21 +168,20 @@ local function store_set(bufnr, title, items)
         store[bufnr] = nil
         M.reset_diagnostics(bufnr)
         pcall(vim.api.nvim_del_autocmd, enter)
+        pcall(vim.api.nvim_del_autocmd, loaded)
       end,
     })
   end
   if store[bufnr] then clear_marks(store[bufnr]) end
-  local s = { title = title, items = normalize(items), marks = {} }
+  local s = { title = title, items = normalize(items), marks = {}, pending = {} }
   for i, e in ipairs(s.items) do
     local b = e.bufnr
     if type(b) == "number" and b > 0 and vim.api.nvim_buf_is_valid(b) and e.lnum > 0 then
-      pcall(vim.fn.bufload, b)
-      if e.lnum <= vim.api.nvim_buf_line_count(b) then
-        s.marks[i] = { buf = b, id = vim.api.nvim_buf_set_extmark(b, tracking_ns, e.lnum - 1, 0,
-          { right_gravity = false, undo_restore = true }) }
-      end
+      s.pending[b] = s.pending[b] or {}
+      table.insert(s.pending[b], i)
     end
   end
+  for b in pairs(s.pending) do place_marks(s, b) end
   store[bufnr] = s
 end
 
@@ -111,28 +198,63 @@ function M.reset_diagnostics(bufnr)
   if ns then pcall(vim.diagnostic.reset, ns) end
 end
 
-function M.set_diagnostics(bufnr, items)
+local function closed(b)
+  return not (vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_is_loaded(b))
+end
+M.closed = closed
+
+local function diagnostic_for(b, it)
+  local last = math.max(1, vim.api.nvim_buf_line_count(b))
+  local lnum = math.min(math.max(1, tonumber(it.lnum) or 1), last)
+  return {
+    lnum = lnum - 1,
+    col = math.min(math.max(0, (tonumber(it.col) or 0) - 1), #(vim.api.nvim_buf_get_lines(b, lnum - 1, lnum, false)[1] or "")),
+    message = it.text ~= "" and it.text or "finding",
+    severity = vim.diagnostic.severity.INFO,
+    source = "straps",
+  }
+end
+
+function M.set_diagnostics(bufnr, items, pace)
+  pace = pace or function() return true end
   local ns = namespaces[bufnr] or vim.api.nvim_create_namespace("straps.findings." .. bufnr)
   namespaces[bufnr] = ns
-  local by_buf = {}
+  local result = { stopped = nil, closed = 0 }
+  local function go_on()
+    if not pace() then result.stopped = "cancelled" return false end
+    if not is_session(bufnr) then result.stopped = "session closed" return false end
+    return true
+  end
+  local by_name, names = {}, {}
   for _, it in ipairs(items) do
     local name = type(it.filename) == "string" and it.filename or ""
-    local b = name ~= "" and vim.fn.bufadd(name) or 0
-    local backed = b > 0 and (vim.fn.filereadable(name) == 1 or (vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified))
-    if backed and pcall(vim.fn.bufload, b) and vim.api.nvim_buf_is_loaded(b) then
-      local last = math.max(1, vim.api.nvim_buf_line_count(b))
-      local lnum = math.min(math.max(1, tonumber(it.lnum) or 1), last)
-      by_buf[b] = by_buf[b] or {}
-      table.insert(by_buf[b], {
-        lnum = lnum - 1,
-        col = math.min(math.max(0, (tonumber(it.col) or 0) - 1), #(vim.api.nvim_buf_get_lines(b, lnum - 1, lnum, false)[1] or "")),
-        message = it.text ~= "" and it.text or "finding",
-        severity = vim.diagnostic.severity.INFO,
-        source = "straps",
-      })
+    if name ~= "" then
+      if not by_name[name] then
+        if not go_on() then return result end
+        local b = vim.fn.bufadd(name)
+        local backed = b > 0 and (vim.fn.filereadable(name) == 1 or (vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified))
+        if backed and pcall(vim.fn.bufload, b) and vim.api.nvim_buf_is_loaded(b) then
+          by_name[name] = {}
+          names[#names + 1] = name
+        else
+          by_name[name] = false
+        end
+      end
+      if by_name[name] then table.insert(by_name[name], it) end
     end
   end
-  for b, list in pairs(by_buf) do vim.diagnostic.set(ns, b, list) end
+  for _, name in ipairs(names) do
+    if not go_on() then return result end
+    local b = vim.fn.bufadd(name)
+    if closed(b) then
+      result.closed = result.closed + 1
+    else
+      local list = {}
+      for _, it in ipairs(by_name[name]) do list[#list + 1] = diagnostic_for(b, it) end
+      vim.diagnostic.set(ns, b, list)
+    end
+  end
+  return result
 end
 
 function M.agent_diagnostics(buf, opts)
@@ -167,10 +289,15 @@ local function keep_focus(fn)
   end
 end
 
-function M.set_locations(bufnr, what, open)
-  local win = M.session_win(bufnr)
+function M.set_locations(bufnr, what, open, ctx, pacer)
   local title = what.title
   local items = what.items or {}
+  if ctx then
+    local was_session = is_session(bufnr)
+    items = with_buffers(items, ctx, pacer)
+    if not items or (was_session and not is_session(bufnr)) then return nil end
+  end
+  local win = M.session_win(bufnr)
   if is_session(bufnr) then
     store_set(bufnr, title, items)
     if win then

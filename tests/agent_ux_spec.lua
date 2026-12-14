@@ -1564,6 +1564,75 @@ describe("set_findings diagnostics", function()
     assert.are.equal(0, #ours(b))
   end)
 
+  local function yield_every_step()
+    local saved = findings.slice_ms
+    findings.slice_ms = 0
+    finally(function() findings.slice_ms = saved end)
+  end
+
+  local function files(count)
+    local items = {}
+    for i = 1, count do
+      local path = vim.fn.tempname() .. ".lua"
+      write_file(path, "one\ntwo\nthree\n")
+      items[i] = { path = path, line = 2, text = "finding " .. i }
+    end
+    return items
+  end
+
+  it("does not set the list when the session is wiped while files load", function()
+    local b = session(true)
+    yield_every_step()
+    local out = drive(function(ctx)
+      vim.schedule(function() vim.api.nvim_buf_delete(b, { force = true }) end)
+      return registry.call("tool.set_findings", { items = files(2), open = false }, ctx)
+    end, 5000, { bufnr = b })
+    assert.are.equal("set_findings: the findings list was not set (session closed while files loaded);"
+      .. " this session's previous finding diagnostics were cleared", out)
+  end)
+
+  it("reports diagnostics stopped when the run is cancelled after the list is set", function()
+    local b = session(true)
+    yield_every_step()
+    local cancelled = false
+    local set_diagnostics = findings.set_diagnostics
+    findings.set_diagnostics = function(...)
+      cancelled = true
+      return set_diagnostics(...)
+    end
+    finally(function() findings.set_diagnostics = set_diagnostics end)
+    local items = files(2)
+    local out = drive(function(ctx)
+      return registry.call("tool.set_findings", { items = items, open = false }, ctx)
+    end, 5000, { bufnr = b, cancelled = function() return cancelled end })
+    assert(out:find("loaded 2 entries", 1, true), out)
+    assert(out:find("; diagnostics stopped (cancelled)", 1, true), out)
+    assert.are.equal(0, #vim.diagnostic.get(vim.fn.bufadd(vim.fn.fnamemodify(items[1].path, ":p"))))
+  end)
+
+  it("counts a file closed while diagnostics were set and skips it", function()
+    local b = session(true)
+    yield_every_step()
+    local items = files(2)
+    local first = vim.fn.fnamemodify(items[1].path, ":p")
+    local second = vim.fn.fnamemodify(items[2].path, ":p")
+    local group = vim.api.nvim_create_augroup("set_findings_close_spec", {})
+    finally(function() vim.api.nvim_del_augroup_by_id(group) end)
+    vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = second, once = true, callback = function()
+      vim.schedule(function() vim.api.nvim_buf_delete(vim.fn.bufnr(first), { force = true }) end)
+    end })
+    local out = drive(function(ctx)
+      return registry.call("tool.set_findings", { items = items, open = false }, ctx)
+    end, 5000, { bufnr = b })
+    assert(out:find("; 1 file closed during loading got no diagnostics", 1, true), out)
+    local list = {}
+    for _, d in ipairs(vim.diagnostic.get(vim.fn.bufnr(second))) do
+      if vim.diagnostic.get_namespace(d.namespace).name == "straps.findings." .. b then list[#list + 1] = d end
+    end
+    assert.are.equal(1, #list)
+    assert.are.equal("finding 2", list[1].message)
+  end)
+
   it("wiping the session clears its diagnostics", function()
     local b = session(true)
     set(b, { { path = target, line = 1, text = "gone" } })

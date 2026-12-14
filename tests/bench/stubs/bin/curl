@@ -1,0 +1,22 @@
+#!/bin/sh
+self_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for last; do :; done
+case "$last" in
+  http://203.0.113.7/lines/*)
+    count=${last#http://203.0.113.7/lines/}
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n'
+    i=1
+    while [ "$i" -le "$count" ]; do
+      printf 'line %d of the bench response body\n' "$i"
+      i=$((i + 1))
+    done
+    exit 0
+    ;;
+esac
+IFS=:
+for dir in $PATH; do
+  [ "$dir" = "$self_dir" ] && continue
+  if [ -x "$dir/curl" ]; then exec "$dir/curl" "$@"; fi
+done
+echo "curl: not found" >&2
+exit 127

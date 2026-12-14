@@ -48,12 +48,38 @@
         luaRcContent = ''require("straps").setup({})'';
         wrapperArgs = [ "--prefix" "PATH" ":" (nixpkgs.lib.makeBinPath [ pkgs.curl pkgs.ripgrep ]) ];
       };
+
+      mkBenchParsers = pkgs: pkgs.runCommand "straps-bench-parsers" { } ''
+        install -Dm755 ${mkGrammar pkgs}/parser $out/parser/straps.so
+        install -Dm755 ${pkgs.tree-sitter-grammars.tree-sitter-json}/parser $out/parser/json.so
+      '';
+
+      mkBench = pkgs: pkgs.stdenvNoCC.mkDerivation {
+        name = "straps-bench";
+        src = self;
+        nativeBuildInputs = [ pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.coreutils ];
+        dontBuild = true;
+        doCheck = true;
+        checkPhase = ''
+          export HOME=$TMPDIR
+          export XDG_DATA_HOME=$TMPDIR/data XDG_STATE_HOME=$TMPDIR/state XDG_CACHE_HOME=$TMPDIR/cache XDG_CONFIG_HOME=$TMPDIR/config
+          export STRAPS_BENCH_PARSERS=${mkBenchParsers pkgs}
+          export STRAPS_BENCH_REPORT=$TMPDIR/bench-report.json
+          patchShebangs tests/bench/stubs/bin
+          timeout 3600 nvim --clean --headless -l tests/bench/run.lua
+        '';
+        installPhase = ''
+          mkdir -p $out
+          cp $TMPDIR/bench-report.json $out/report.json
+        '';
+      };
     in
     {
       packages = forAllSystems (pkgs: rec {
         straps-nvim = mkStraps pkgs;
         tree-sitter-straps = mkGrammar pkgs;
         trynix = mkTrynix pkgs;
+        bench = mkBench pkgs;
         default = straps-nvim;
       });
 
@@ -151,9 +177,10 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
-            pkgs.neovim pkgs.ripgrep pkgs.curl pkgs.gzip
+            pkgs.neovim pkgs.ripgrep pkgs.curl pkgs.gzip pkgs.git pkgs.procps
             pkgs.luajitPackages.busted pkgs.luajitPackages.nlua
           ];
+          STRAPS_BENCH_PARSERS = mkBenchParsers pkgs;
         };
       });
     };

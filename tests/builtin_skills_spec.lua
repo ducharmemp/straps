@@ -6,8 +6,9 @@
 -- edit working with noautoread, and its editor-events section has one entry per User autocmd that lua/ fires.
 -- skill.managing_context states rollover.THRESHOLD and the predecessor marker. The skill.guards outline names every
 -- command tool, and skill.guards' claim that a guard defined after setup() installs
--- holds. README's skill table carries the registered doc lines; doc/straps.txt lists every skill and states the count.
--- README and DESIGN.md state the skill count. Every vim.fn and vim.api function the three Neovim skills name exists.
+-- holds. Each doc/straps.txt skill entry starts with the registered doc line; doc/straps.txt lists every skill and
+-- states the count. DESIGN.md states the skill count. Every vim.fn and vim.api function the three Neovim skills name
+-- exists.
 -- skill.inspecting_editor states max_tool_result_bytes' default, eval_lua's category and the child sessions where
 -- straps refuses it. Its queries run; the context tool prints an unnamed buffer as "buffer N"; win_findbuf returns
 -- every window of a split buffer; its tab expression reads the jumplist of a window on another tab page; nvim_win_call
@@ -273,17 +274,31 @@ it("the skill.guards outline names every command tool except capture and pipe, w
   assert.are.same(sorted_keys(with_command), sorted_keys(listed))
 end)
 
-it("README's builtin skill table carries each registered doc line, and README and DESIGN.md state the count", function()
-  local readme = read(root .. "/README.md")
-  local rows = {}
-  for name, doc in readme:gmatch("\n| `(skill%.[%w_]+)` | ([^\n]-) |") do rows[name] = doc end
+it("each doc/straps.txt skill entry starts with its registered doc line, and DESIGN.md states the count", function()
+  local doc = read(root .. "/doc/straps.txt")
+  local function squash(s) return vim.trim((s:gsub("%s+", " "))) end
+  local rows, current = {}, nil
+  for _, line in ipairs(vim.split(doc, "\n", { plain = true })) do
+    local name, rest = line:match("^\t`(skill%.[%w_]+)`(.*)$")
+    if name then
+      current = name
+      rows[name] = rest
+    elseif current and line:match("^\t\t") then
+      rows[current] = rows[current] .. " " .. line
+    else
+      current = nil
+    end
+  end
+  for name, body in pairs(rows) do rows[name] = squash(body) end
   local expected = {}
-  for _, n in ipairs(registry.names("skill")) do expected[n] = registry.get(n).doc end
-  assert.are.same(expected, rows)
+  for _, n in ipairs(registry.names("skill")) do expected[n] = squash(registry.get(n).doc) end
+  assert.are.same(sorted_keys(expected), sorted_keys(rows))
+  for name, line in pairs(expected) do
+    assert.are.equal(line, rows[name]:sub(1, #line), name .. " entry does not start with its doc line")
+  end
   local words = { "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve" }
   local count = words[#sorted_keys(expected) - 4]
   assert(count, "no count word for " .. #sorted_keys(expected) .. " skills")
-  assert.are.equal(count, readme:match("\n(%a+) skills ship built in"))
   assert.are.equal(count:lower(), read(root .. "/DESIGN.md"):match("defines (%a+) `skill%.%*` entries"))
 end)
 

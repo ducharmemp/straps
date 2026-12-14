@@ -57,10 +57,11 @@ The header of each file states its exact run line. While iterating, run
 the spec nearest your change; run the full set before calling the work
 done. Run one busted process per file — loop over `tests/*_spec.lua` from
 the repo root; a bare `busted` runs them all in ONE Neovim and they leak
-state into each other. (`nix flake check` also runs them all, but against
-the flake's tracked source, not your working tree.) Specs use
-`step(function() ... end)` to sequence fixture code between `it` cases in
-document order, so busted's `--shuffle`/`--sort`/`--lazy` are unsupported.
+state into each other. (`nix flake check` also runs them all, on the
+working-tree contents of the files Git tracks; it skips a new spec until Git
+tracks it.) Specs use `step(function() ... end)` to sequence fixture code
+between `it` cases in document order, so busted's
+`--shuffle`/`--sort`/`--lazy` are unsupported.
 
 Hot-loading your edit into this session with `registry_define` is a live
 experiment on the machinery mid-flight. Session scope makes it
@@ -77,7 +78,9 @@ permission path; verify those headless only.
   state, everything is late-bound, agents extend themselves — are
   load-bearing; a change that violates one is wrong even if every test
   passes. When a change alters behavior, update `DESIGN.md` and
-  `README.md` in the same change.
+  `doc/straps.txt` in the same change. Change `README.md` only when
+  the pitch, requirements, install steps, quick start, headline
+  features or data disclosures change.
 - The system prompt itself lives as Lua strings in
   `lua/straps/provider.lua` (`SYSTEM_PROMPT_*_SRC`), including the
   project layer that put this file in front of you. That layer injects

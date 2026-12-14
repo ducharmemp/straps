@@ -352,7 +352,7 @@ raising guard BLOCKS (fail closed) — see "Tool-call guards".
 
 ## Contextual authorization (experimental opt-in)
 
-Contextual mode is disabled by default. `straps_classifier.setup({ contextual = { enabled = true, ... } })` runs after core setup and before any session/guard freeze. The classifier bootstrap installs private core callbacks and a late assessor factory, bypassing its own legacy guard/confirmation chain. It retains other guards and ordinary confirmation. Changing contextual mode/configuration requires restart. The classifier README defines the accepted `disclosure`, `route`, `limits`, `defect_threshold`, and `thresholds` shape; core setup alone does not enable this mode.
+Contextual mode is disabled by default. `straps_classifier.setup({ contextual = { enabled = true, ... } })` runs after core setup and before any session/guard freeze. The classifier bootstrap installs private core callbacks and a late assessor factory, bypassing its own legacy guard/confirmation chain. It retains other guards and ordinary confirmation. Changing contextual mode/configuration requires restart. The straps-classifier help section `:help straps-classifier-contextual` defines the accepted `disclosure`, `route`, `limits`, `defect_threshold`, and `thresholds` shape; core setup alone does not enable this mode.
 
 `authorization.lua` stores immutable instruction events and task revisions outside editable transcript buffers. Core-owned human callbacks capture exact submissions/steering and bound question proposals/answers before queueing. Public loop source flags, transcript role labels, notices, archive receipts, summaries, and copied text do not establish authority. `instructions.lua` shares disk discovery with prompt composition. Private provider construction receipts bind the normalized stored system prompt, standing snapshot, original composition options, and composer identities. Changed stored bytes/standing/definitions suspend authorization pending adoption. Dynamic display changes alone do not confer new authority.
 
@@ -689,8 +689,10 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
       `{ name = api_name, description = entry.doc, input_schema = entry.input_schema or {type="object"} }`.
    d. `resp = registry.call("fn.provider", { system=system, messages=parsed.messages, tools=tools }, ctx)`
       Before the provider call, append an empty `assistant` block marker; the
-      provider emits `text_delta` events which the loop appends via
-      `state.append_text`. (If the response has no text, the empty assistant
+      provider emits `text_delta` events which the loop queues and appends via
+      `state.append_text` on the next main-loop tick, one append for every delta
+      queued by then (each delta still passes the evidence filter and the
+      preview-closed check on its own). (If the response has no text, the empty assistant
       block is harmless — parse omits empty text.)
    e. Append a `tool_use` block for every call in `resp.content`
       (`state.append(bufnr, "tool_use", {id=, name=}, pretty_json(input))`), then run
@@ -1963,7 +1965,9 @@ API names (registry names prefixed `tool.`):
 - `read_file {path, offset?, limit?}` — numbered lines, cap ~2000 lines,
   read through the target's live Neovim buffer (bufadd+bufload, reusing an
   already-open buffer), so unsaved user edits are visible to reads just like
-  edit/write paths.
+  edit/write paths. It reads only the requested line range from the buffer
+  (`nvim_buf_line_count` for the total); copying all 3M lines of a 158 MB file
+  blocked the editor for 2.1 s.
 - `write_file {path, content}` — mkdir -p parent, write through the target's
   buffer; then `registry.call_hooks("hook.after_write", path, ctx)` fans out
   to every `hook.after_write` / `hook.after_write.<suffix>` subscriber
@@ -2046,7 +2050,13 @@ API names (registry names prefixed `tool.`):
   `b:straps_terminal` (the user's own terminals). Read-only for
   `hook.confirm`, like show_buffer. Lives in the exec layer beside
   run_in_terminal so `show=true` works with `layers.editor = false`.
-- `glob {pattern}` — `vim.fn.glob(pattern, false, true)`, cap 500 entries.
+- `glob {pattern}` — `vim.fn.glob(pattern, false, true)`, cap 500 entries. With a run
+  ctx it runs `glob()` in a child `v:progpath --headless -u NONE -i NONE --noplugin -n`
+  through `ctx.await` (subprocess slot, killed on cancel or after 30 s), passing the pattern
+  on stdin, the cwd, and `wildignore`, `suffixes`, `fileignorecase`, `wildignorecase`, `shell`,
+  `shellcmdflag`, `shellquote` and `shellxquote`, so the matches equal the parent's
+  `glob()` and the editor keeps running: `code/**/*.lua` from a home directory blocked it
+  for 2.8 s. A failed spawn, or a call without `ctx.await`, runs `glob()` in place.
 - `grep {pattern, path?, timeout_ms?, enclosing?}` — prefer `rg` if executable, else
   `grep -rn`, cap output. Holds a subprocess slot; under `rg` passes
   `--threads` from `fn.subprocess_threads`; killed after `timeout_ms`
@@ -2063,7 +2073,7 @@ API names (registry names prefixed `tool.`):
   processes one session would; a 43-session fan-out searching a monorepo ran
   enough 14-thread `rg` processes at once that `fork` returned EAGAIN
   system-wide. A counting semaphore shared by `bash`, `run_in_terminal`,
-  `run_quickfix` and `grep` bounds straps-launched processes across the whole
+  `run_quickfix`, `fetch_url`, `grep` and `glob` bounds straps-launched processes across the whole
   Neovim. Four redefinable entries so a plugin shadows the one it wants:
   `fn.subprocess_in_flight()` (read accessor over the counter),
   `fn.subprocess_limit()` (policy: `config.max_subprocesses`, nil → 2 × CPU
@@ -2225,7 +2235,10 @@ API names (registry names prefixed `tool.`):
   ctx, so a provider disclosure prompt is asked once; if that spawn fails, the
   call errors and no worker runs. Entries are grouped by buffer; `ctx.run_parallel`
   runs `min(fn.fanout_limit(), files)` bodies, body 1 taking the first file and
-  the others pulling files from a queue. Within a file, each entry re-reads its
+  the others pulling files from a queue. The skip checks pace their loads with
+  `findings.pacer`; a stop there reports every entry `cancelled` and starts no
+  worker. Each spawn after the first waits for `findings.wait_turn` on a shared
+  clock, so the bodies' spawns fall in separate ticks. Within a file, each entry re-reads its
   line from the findings store (the store's extmarks track earlier workers'
   edits) when its buffer and text still match, otherwise it is `findings list
   replaced`. Each spawn goes through `registry.call("tool.spawn")`, so guards and
@@ -2590,7 +2603,9 @@ environment context + project memory files. In straps each underlying layer
 which stays the single entry `state.new_session` calls, so wholesale
 redefinition still works and the result still lands in the editable system
 block at session creation (env/project content is frozen per session; edit
-the block or start a new session to refresh — document this). The list-based
+the block or start a new session to refresh, except that the git branch and
+changed-file count in a new session come from the last completed background
+refresh — document this). The list-based
 composition (a plugin registers a new `fn.system_prompt_layer.<name>` instead
 of redefining `fn.system_prompt` wholesale) is documented under
 `fn.system_prompt(opts?)` below:
@@ -2600,9 +2615,14 @@ of redefining `fn.system_prompt` wholesale) is documented under
   per line: cwd, platform (`vim.uv.os_uname().sysname`), nvim version, date
   (%Y-%m-%d), and version control: detect `.jj` / `.git` upward from cwd;
   when git, add current branch (`git rev-parse --abbrev-ref HEAD`) and a
-  dirty/clean note from `git status --porcelain` line count. All external
-  calls via `vim.system({...}):wait(500)` wrapped in pcall — the block
-  degrades gracefully to fewer lines, never errors.
+  dirty/clean note from `git status --porcelain` line count. The first call
+  for a working directory runs each command with `vim.system({...}):wait(500)`
+  in pcall and restarts a command that timed out or failed in the background (10 s limit).
+  Later calls for that working directory return the values cached in
+  `provider.git_status_cache` without waiting and refresh them in the
+  background, so a new session or spawned child sees the result of the last
+  completed background refresh; a Linux kernel checkout blocked each new session for 518 ms. The
+  block degrades to fewer lines and never errors.
 - `fn.system_prompt_project()` — ecosystem memory files, LAYERED from
   general to specific so the nearest file wins. Discovered furthest first:
   (1) a global tier — `AGENTS.md` / `CLAUDE.md` under
@@ -3370,10 +3390,11 @@ without throwing.
 
 `:help straps` reference, tagged so `:help straps-hooks`, `:help hook.confirm`,
 `:help straps-config-model` etc. resolve. Tags are generated with
-`:helptags doc` (the committed `doc/tags` file). The doc mirrors this spec and
-the README but is the in-editor surface; keep the three in sync when behavior
-changes (per AGENTS.md, a behavior change updates DESIGN.md and README.md — and
-now doc/straps.txt — in the same change).
+`:helptags doc` (the committed `doc/tags` file). The doc is the user reference
+and mirrors this spec. Per AGENTS.md, a behavior change updates DESIGN.md and
+doc/straps.txt in the same change; README.md changes only when the pitch,
+requirements, install steps, quick start, headline features or data
+disclosures change.
 
 ## init.lua
 
@@ -3503,7 +3524,8 @@ workspace_symbols.
   (default: the session's findings list) reads the innermost enclosing outline
   symbol through its buffer, or a ±`context` window when there is none, the
   unit exceeds 200 lines or no parser exists; merges overlapping ranges per
-  file, marks hit lines with `>`, cuts the range that crosses `max_lines`
+  file, marks hit lines with `>`, paces its file loads with `findings.pacer`
+  (a stop returns what it read and names the files not read), cuts the range that crosses `max_lines`
   (default 600, max 2000) and lists the rest without loading their
   buffers. A header notes a buffer with unsaved changes, because grep line
   numbers come from disk. A line past the end of the file goes into the
@@ -3545,7 +3567,12 @@ show_user, and they never steal the user's focus. A shared PRELUDE helper
   end clamp to the last line and columns past the end to the line length. A
   path that is not a readable file, and has no buffer with unsaved edits, gets
   no diagnostic. Diagnostic positions are fixed at set time;
-  loclist entries follow edits. Wiping the session clears its diagnostics. For
+  loclist entries follow edits. Wiping the session clears its diagnostics. One
+  pacer covers the buffer adds in `set_locations` and the loads in
+  `set_diagnostics`: if the session closes or the run stops during the adds,
+  the list is not set and the result says so; during the diagnostics, the list
+  stays set, the result says the diagnostics stopped, and a file closed in a
+  yield gets none and is counted. For
   findings the agent built itself; grep and run_quickfix already fill the list
   for searches and build output, so the doc points there first.
 - `show_terminal {buffer?}` is the terminal counterpart; it lives in
@@ -3628,6 +3655,12 @@ overwrite. Two topologies, no new files on disk:
   are rejected; these tools accept text edits within cwd only. Batch move_files
   and delete_files reject responses whose WorkspaceEdits share a target buffer
   before applying any edits or moving/deleting files, even if their ranges differ.
+  Both load their files with `findings.pacer` and raise "cancelled before any
+  change" when the run stops during loading or before validation;
+  delete_files also refuses a target whose buffer was closed by then. Each
+  client's will-request goes to the first of its files whose buffer is still
+  valid, and is skipped with a note when none is. The validation, edits and
+  file operations after that run without yielding.
 - Tests: `tests/reconcile_spec.lua`.
 
 Multiplayer AWARENESS (fn.peer_agents, tool.agents, hook.on_run_start,
@@ -3794,7 +3827,11 @@ parent's (tools.lua) — a real decision the agent had no inputs for.
 - `bulk_replace {pattern, replacement, flags?}` — write tool. Runs a guarded
   substitute on the line of every entry in the CURRENT findings list (the set
   grep just made) through `findings.locations_do`, so it's a native multi-file
-  edit that goes through buffers → undoable (ties into ws2). Empty list →
+  edit that goes through buffers → undoable (ties into ws2). It refuses an
+  entry whose buffer was wiped before the call, loads the files with
+  `findings.pacer`, and refuses with nothing changed when the run stops, a
+  file fails to load or is closed, or the list's buffers and texts change
+  while the files load; `locations_do` then runs in one slice. Empty list →
   message ("run grep first"). Put the pattern in the search register, reject
   newline, carriage return, `|` and NUL in pattern/replacement, refuse a
   replacement that starts with `\=` or `~` or ends in an unescaped backslash,
@@ -3892,7 +3929,26 @@ buffer and the jumplist and search register stay unchanged. Shared helpers
 live in `straps.findings` (`ui.lua` delegates):
 `session_win(bufnr)` selects the session's non-floating window with the
 lowest window id. `set_locations` / `get_locations` write and read the private
-session store and mirror it to that window when visible. With no session,
+session store and mirror it to that window when visible. The store loads no
+buffer: it places line-tracking extmarks in buffers that are already loaded,
+places the rest on that buffer's `BufReadPost`, and every store read places
+marks for buffers loaded since (a `noautocmd` load). `set_locations(bufnr,
+what, open, ctx, pacer)` with a run ctx yields through `ctx.await` every
+`findings.slice_ms` ms while it adds buffers, stops without writing when the
+run is cancelled or the session is wiped during a yield, and re-adds a buffer
+wiped during a yield; `grep` passes its ctx. `findings.pacer(ctx)` returns
+that yield as `pace, yields`: `pace()` yields once `slice_ms` has passed since
+the last yield and returns false when the run was cancelled meanwhile; outside
+a coroutine it never yields. `set_findings`, `read_findings`, `bulk_replace`,
+`move_files`, `delete_files` and fanout's entry checks call `pace()` before
+each file they load. None of them yields between its last check and its first
+change; `move_files` and `delete_files` can still yield after the change,
+when the default `hook.after_write` awaits diagnostics between the saves of
+two clients' edits.
+`findings.shared_clock()` and `findings.wait_turn(clock, ctx)` space fanout's
+parallel worker spawns: a waiter that yields claims the clock only if no other
+waiter claimed it during the yield, so one spawn runs per tick. Loading each file
+blocked a `grep` over 6,062 Linux kernel files for 4.5 s. With no session,
 they use `setqflist` / `getqflist`. `locations_do(bufnr, body)` edits each
 entry through `nvim_buf_call`, with extmarks tracking line movements. Each invocation starts a separate undo block per buffer and joins that invocation's entries into the block. Before removing its marks, it saves adjusted entry lines to the authoritative store or native list, including when an entry fails, so later calls use the moved targets. Marks stay at the start of replaced lines when substitutions insert newlines. `grep`, `diagnostics{quickfix}`, `run_quickfix`,
 `set_findings` write through `set_locations`; `bulk_replace` reads through

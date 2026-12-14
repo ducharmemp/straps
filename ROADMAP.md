@@ -1,4 +1,4 @@
-# straps.nvim — roadmap
+# Straps roadmap
 
 Ideated but not yet built. Each entry is self-contained enough to pick up
 cold. Ordered roughly by value-per-line, not commitment. Delete an entry
@@ -7,7 +7,7 @@ when it ships (and fold its design into DESIGN.md).
 ## Registry undo: version history, diff, rollback
 
 The registry is the one thing with no undo. Redefining an entry bumps
-`version` and discards the old source (lua/straps/registry.lua:171-182). For a
+`version` and discards the old source (`M.define` in lua/straps/registry.lua). For a
 system whose thesis is "redefine everything at runtime", that is the missing
 safety net.
 
@@ -17,7 +17,7 @@ safety net.
   diff of the two sources), `registry_rollback { name, to }` (redefine from a
   stored source — a new version).
 - `:StrapsHistory <name>` opening the diff in a split.
-- `registry.remove` is already scope-aware (lua/straps/registry.lua:267): it
+- `registry.remove` is already scope-aware (`M.remove` in lua/straps/registry.lua): it
   removes the nearest shadow in the active chain by default, while
   `opts.scope = "global"` or a buffer number targets a specific scope.
 
@@ -85,20 +85,6 @@ Sketch:
 - Agent nudge: use only when the task needs a long-lived process; otherwise keep
   `bash` / `run_in_terminal` for bounded commands.
 
-## Findings-list isolation for WINDOWLESS sessions
-
-Shipped: `lua/straps/findings.lua` keeps each session's findings in a private
-store. Visible sessions mirror that store into their window's location list
-for native navigation. Hidden sessions retain their findings without creating
-a window or changing the global quickfix list. Tools without a session still
-use the global quickfix list when no window is available.
-
-`bulk_replace` reads the session store in both visibility states. Tracking
-extmarks retain finding positions across multiline replacements and native
-undo. Resetting findings or wiping the session removes its tracking marks.
-Showing a hidden session refreshes its location-list mirror; native list edits
-do not replace the stored findings.
-
 ## Forkable minds: branching the transcript, and live surgery on a running agent
 
 The deepest consequence of invariant 1, and the highest-value entry here. Three
@@ -106,7 +92,7 @@ facts compose into it, each verified live:
 
 1. A session transcript is a real, file-backed, **modifiable** buffer with
    `undofile` on (`ft=straps`, `buftype=""`, under `state.session_dir()`).
-2. `loop.lua:359` calls `state.parse(bufnr)` at the top of **every turn**. There
+2. The turn loop in `loop.lua` calls `state.parse(bufnr)` at the top of **every turn**. There
    is no cached message list — the buffer is re-read from scratch each time, so
    whatever the buffer says at turn N *is* what the agent believes at turn N.
 3. Buffers have branching, persistent undo trees.
@@ -158,7 +144,7 @@ one timeline, and the reversal channel is the buffer's undo tree
 Sketch: `fork { note? }` -> seq handle; `rewind { to_seq, keep? }` (the `keep`
 receipt is carried back); `timelines {}`; `timeline_diff { a, b }`.
 `tool.undo_edit` already implements `history` / `to_seq` / `revert_seq` against
-buffers (editor.lua:2632) — much of this is aiming existing machinery at a
+buffers (`tool.undo_edit` in editor.lua) — much of this is aiming existing machinery at a
 target it was never pointed at.
 
 ### Part 2 (continuation): surgery on a RUNNING agent
@@ -506,9 +492,9 @@ per-session cost readout. A `config.model_prices` map { id -> { input,
 output, cache_read, cache_write } per Mtok } and a `$x.xx` winbar segment.
 Optional; usage/context % is the more useful signal and already shipped.
 
-## SIGKILL-proof process cleanup for shell tools
+## Orphaned processes after SIGKILL of Neovim
 
-Shipped: shell tools (bash, run_quickfix) spawn detached process-group
+Shell tools (bash, run_quickfix) spawn detached process-group
 leaders and group-kill on cancel/timeout; a VimLeavePre autocmd fires every
 active run's cancel fns, so orderly exits (`:qa`, `:qa!`, SIGTERM/SIGHUP)
 kill in-flight command trees. The remaining gap: SIGKILL of Neovim itself

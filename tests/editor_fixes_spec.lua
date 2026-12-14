@@ -1,7 +1,8 @@
 -- tests/editor_fixes_spec.lua — editor.lua tool-failure convention and fixes:
 -- position encoding, async format, write-path concurrency checks, rollback on
 -- failed move/delete, tags fallback, diagnostic ranges, read_symbol cap,
--- show_diff/show_buffer window reuse, delete_file window/buffer handling.
+-- show_diff/show_buffer window reuse, delete_file window/buffer handling,
+-- move_files/delete_files/read_findings stopping when cancelled while files load.
 --   busted tests/editor_fixes_spec.lua
 -- An in-process fake LSP server (vim.lsp.start with a cmd function) records
 -- requests and answers from per-method handlers.
@@ -647,3 +648,138 @@ for _, name in ipairs({ "delete_file", "delete_files" }) do
     end)
   end
 end
+
+local function yield_every_step()
+  local findings = require("straps.findings")
+  local saved = findings.slice_ms
+  findings.slice_ms = 0
+  finally(function() findings.slice_ms = saved end)
+end
+
+local function cancel_after_load(path)
+  local cancelled = false
+  local group = vim.api.nvim_create_augroup("cancel_after_load", {})
+  finally(function() vim.api.nvim_del_augroup_by_id(group) end)
+  vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = path, once = true,
+    callback = function() cancelled = true end })
+  return { cancelled = function() return cancelled end }
+end
+
+for _, name in ipairs({ "move_files", "delete_files" }) do
+  it(name .. " cancelled while files load changes nothing", function()
+    yield_every_step()
+    local base = work .. "/cancel-" .. name
+    local first, second = base .. "-a", base .. "-b"
+    write(first, "first\n"); write(second, "second\n")
+    local _, err = call(name, name == "move_files"
+      and { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } }
+      or { paths = { first, second } }, cancel_after_load(first))
+    assert.are.equal(name .. ": cancelled before any change", err)
+    assert.are.equal(-1, vim.fn.bufnr(second), "loaded a file after the cancel")
+    assert.are.equal("first", disk(first))
+    assert.are.equal("second", disk(second))
+    assert.are.equal(0, vim.fn.filereadable(first .. "-new"))
+  end)
+end
+
+it("delete_files refuses a file whose buffer was closed during the server request", function()
+  local base = work .. "/closed-delete"
+  local first, second = base .. "-a", base .. "-b"
+  write(first, "first\n"); write(second, "second\n")
+  local a = load(first)
+  load(second)
+  attach(a)
+  server.handlers["workspace/willDeleteFiles"] = function()
+    vim.api.nvim_buf_delete(vim.fn.bufnr(second), { force = true })
+    return nil
+  end
+  local _, err = call("delete_files", { paths = { first, second } })
+  assert.are.equal("delete_files: " .. vim.fn.fnamemodify(second, ":~:.") .. " was closed before the change; nothing changed", err)
+  assert.are.equal("first", disk(first))
+  assert.are.equal("second", disk(second))
+end)
+
+it("read_findings cancelled while files load returns what it read and names the rest", function()
+  yield_every_step()
+  local base = work .. "/cancel-read"
+  local first, second = base .. "-a.txt", base .. "-b.txt"
+  write(first, "alpha\n"); write(second, "beta\n")
+  local out, err = call("read_findings", { locations = { first .. ":1", second .. ":1" }, context = 0 }, cancel_after_load(first))
+  assert(not err, tostring(err))
+  assert(out:find("alpha", 1, true), out)
+  assert(not out:find("beta", 1, true), out)
+  assert(out:find("[read stopped (cancelled); not read: " .. second .. "]", 1, true), out)
+end)
+
+for _, name in ipairs({ "move_files", "delete_files" }) do
+  it(name .. " cancelled during the server request changes nothing", function()
+    local base = work .. "/cancel-request-" .. name
+    write(base, "kept\n")
+    attach(load(base))
+    local cancelled = false
+    local method = name == "move_files" and "workspace/willRenameFiles" or "workspace/willDeleteFiles"
+    server.handlers[method] = function()
+      cancelled = true
+      return nil
+    end
+    local _, err = call(name, name == "move_files" and { moves = { { from = base, to = base .. "-new" } } } or { paths = { base } },
+      { cancelled = function() return cancelled end })
+    assert.are.equal(name .. ": cancelled before any change", err)
+    assert.are.equal("kept", disk(base))
+    assert.are.equal(0, vim.fn.filereadable(base .. "-new"))
+  end)
+end
+
+local function wipe_loaded_sources(paths, which)
+  local findings = require("straps.findings")
+  local saved = findings.slice_ms
+  findings.slice_ms = 1e9
+  finally(function() findings.slice_ms = saved end)
+  local calls = 0
+  return { cancelled = function()
+    calls = calls + 1
+    if calls ~= #paths then return false end
+    for _, i in ipairs(which) do vim.api.nvim_buf_delete(vim.fn.bufnr(paths[i]), { force = true }) end
+    for _, i in ipairs(which) do vim.cmd("silent! bwipeout! " .. vim.fn.bufnr(paths[i])) end
+    return false
+  end }
+end
+
+it("move_files sends the server request through a file whose buffer is still open", function()
+  local base = work .. "/first-valid"
+  local first, second = base .. "-a", base .. "-b"
+  write(first, "first\n"); write(second, "second\n")
+  local a, b = load(first), load(second)
+  set_ft(a, "firstvalid"); set_ft(b, "firstvalid")
+  attach(a); attach(b)
+  local requests = 0
+  server.handlers["workspace/willRenameFiles"] = function()
+    requests = requests + 1
+    return nil
+  end
+  local out, err = call("move_files", { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } },
+    wipe_loaded_sources({ first, second }, { 1 }))
+  assert(not err, tostring(err))
+  assert.are.equal(1, requests)
+  assert(not out:find("request failed", 1, true), out)
+  assert.are.equal("second", disk(second .. "-new"))
+end)
+
+it("move_files notes a skipped server request when every file's buffer was closed", function()
+  local base = work .. "/all-closed"
+  local first, second = base .. "-a", base .. "-b"
+  write(first, "first\n"); write(second, "second\n")
+  local a, b = load(first), load(second)
+  set_ft(a, "allclosed"); set_ft(b, "allclosed")
+  attach(a); attach(b)
+  local requests = 0
+  server.handlers["workspace/willRenameFiles"] = function()
+    requests = requests + 1
+    return nil
+  end
+  local out, err = call("move_files", { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } },
+    wipe_loaded_sources({ first, second }, { 1, 2 }))
+  assert(not err, tostring(err))
+  assert.are.equal(0, requests)
+  assert(out:find("willRenameFiles request failed: every file's buffer was closed (moved anyway)", 1, true), out)
+end)

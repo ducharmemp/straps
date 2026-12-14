@@ -10,8 +10,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
       - name: Run checks
-        run: nix flake check --print-build-logs
+        run: nix flake check --keep-going --print-build-logs
+      - name: Benchmark tool calls
+        if: success() || failure()
+        run: nix build .#bench --print-build-logs --max-jobs 1

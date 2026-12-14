@@ -401,7 +401,7 @@ it("skips each kind of unusable entry and runs an entry in an unloaded buffer", 
     { nil, 1, "replace keep with K" },
   })
   vim.api.nvim_buf_delete(wiped_buf, { force = true })
-  vim.cmd("bunload " .. vim.fn.bufnr(a))
+  assert.is_false(vim.api.nvim_buf_is_loaded(vim.fn.bufnr(a)))
   start(parent, { model = "m" })
   wait_done(parent)
   assert.same({ "keep", "OK" }, vim.fn.readfile(a))
@@ -790,3 +790,45 @@ it("stops a worker started again after its deadline stopped it", function()
   assert.same({ "started", "timed out (stopped)" }, events_for(1))
 end)
 
+
+local function yield_every_step()
+  local saved = findings.slice_ms
+  findings.slice_ms = 0
+  finally(function() findings.slice_ms = saved end)
+end
+
+it("starts each worker after the first in a later main-loop tick", function()
+  yield_every_step()
+  local files = { file({ "t1" }), file({ "t2" }), file({ "t3" }) }
+  local parent = session({ { files[1], 1, "replace t1 with T1" }, { files[2], 1, "replace t2 with T2" },
+    { files[3], 1, "replace t3 with T3" } })
+  local order, ticks = {}, 0
+  local group = vim.api.nvim_create_augroup("fanout_ticks_spec", {})
+  finally(function() vim.api.nvim_del_augroup_by_id(group) end)
+  vim.api.nvim_create_autocmd("User", { group = group, pattern = "StrapsFanout", callback = function(ev)
+    if ev.data.status ~= "started" then return end
+    order[#order + 1] = ticks
+    ticks = ticks + 1
+    vim.schedule(function() order[#order + 1] = "tick" end)
+  end })
+  start(parent, { model = "m" })
+  wait_done(parent)
+  assert.same({ 0, "tick", 1, "tick", 2, "tick" }, order)
+end)
+
+it("reports every entry cancelled once when the parent stops while entries are checked", function()
+  yield_every_step()
+  local a, b = file({ "k1" }), file({ "k2" })
+  local parent = session({ { a, 1, "replace k1 with K1" }, { b, 1, "replace k2 with K2" } })
+  local group = vim.api.nvim_create_augroup("fanout_skip_cancel_spec", {})
+  finally(function() vim.api.nvim_del_augroup_by_id(group) end)
+  vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = vim.fn.fnamemodify(a, ":p"), once = true,
+    callback = function() vim.schedule(function() loop.stop(parent) end) end })
+  start(parent, { model = "m" })
+  wait_done(parent)
+  assert.equals(0, #children_of(parent))
+  assert.same({ "cancelled" }, events_for(1))
+  assert.same({ "cancelled" }, events_for(2))
+  assert.is_false(vim.api.nvim_buf_is_loaded(vim.fn.bufnr(b)), "checked an entry after the stop")
+  assert.same({ "k1" }, vim.fn.readfile(a))
+end)

@@ -221,3 +221,61 @@ it("withholds evidence preview when a later content part arrives first", functio
   assert.are.equal("error", run())
   assert.is_nil(table.concat(state.transcript_lines(buf), "\n"):find("private-tail", 1, true))
 end)
+
+it("writes the deltas queued before a flush with one transcript append", function()
+  local append_text, appends = state.append_text, 0
+  state.append_text = function(...)
+    appends = appends + 1
+    return append_text(...)
+  end
+  finally(function() state.append_text = append_text end)
+  local preview
+  handler = function(_, ctx)
+    appends = 0
+    for i = 1, 5 do ctx.emit({ type = "text_delta", output_index = 0, text = "part" .. i .. " " }) end
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    preview = table.concat(state.transcript_lines(buf), "\n")
+    return response({ text("part1 part2 part3 part4 part5 ", "final_answer") })
+  end
+  assert.are.equal("ok", run())
+  assert.truthy(preview:find("part1 part2 part3 part4 part5", 1, true), preview)
+  assert.are.equal(1, appends)
+end)
+
+it("filters an evidence declaration split across deltas of one flush", function()
+  state.append(buf, "tool_use", { name = "ping", id = "p" }, "{}")
+  state.append(buf, "tool_result", { name = "ping", id = "p" }, "result-one")
+  local preview
+  handler = function(_, ctx)
+    ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Found it.\n[[straps-" })
+    ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = 'evidence]] {"claim":"Found it.",' })
+    ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = '"quote":"result-one"}' })
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    preview = table.concat(state.transcript_lines(buf), "\n")
+    return response({ text('Found it.\n[[straps-evidence]] {"claim":"Found it.","quote":"result-one"}', "final_answer") })
+  end
+  assert.are.equal("ok", run())
+  local at = assert(preview:find("Found it.", 1, true), preview)
+  local tail = preview:sub(at)
+  assert.is_nil(tail:find("straps-", 1, true), tail)
+  assert.is_nil(tail:find("result-one", 1, true), tail)
+end)
+
+it("shows the deltas before a second content part in the same flush and hides the rest", function()
+  state.append(buf, "tool_use", { name = "ping", id = "p" }, "{}")
+  state.append(buf, "tool_result", { name = "ping", id = "p" }, "source")
+  local preview
+  handler = function(_, ctx)
+    ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Visible " })
+    ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "prose" })
+    ctx.emit({ type = "text_delta", output_index = 1, content_index = 0, text = "Hidden" })
+    ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Later" })
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    preview = table.concat(state.transcript_lines(buf), "\n")
+    error("transport failed", 0)
+  end
+  assert.are.equal("error", run())
+  assert.truthy(preview:find("Visible prose", 1, true), preview)
+  assert.is_nil(preview:find("Hidden", 1, true), preview)
+  assert.is_nil(preview:find("Later", 1, true), preview)
+end)

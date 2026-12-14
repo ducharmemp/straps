@@ -1491,7 +1491,8 @@ end
       .. " shared instruction, the entry's path:line and the entry's text. Entries in one file run one after"
       .. " another, each worker seeing the line where its entry is now; different files run at the same time"
       .. " (up to fn.fanout_limit files). The first entry's worker starts alone; if it cannot start, no worker"
-      .. " runs and this call fails. Workers are gated: with the default allow they read, edit files and"
+      .. " runs and this call fails. Later workers start one per editor update. If the run stops while the"
+      .. " entries are checked, no worker starts and every entry is reported cancelled. Workers are gated: with the default allow they read, edit files and"
       .. " message the parent, and other calls are denied. A message"
       .. " for this session waits until fanout returns. The result lists each entry's status and its worker's"
       .. " final answer, then the indices of unfinished entries (skipped and replaced ones excluded) to pass as"
@@ -1576,7 +1577,13 @@ return function(input, ctx)
   end
 
   local entries, runnable = {}, {}
-  for _, i in ipairs(indices) do
+  local pace = require("straps.findings").pacer(ctx)
+  local stopped_at
+  for position, i in ipairs(indices) do
+    if not pace() then
+      stopped_at = position
+      break
+    end
     local e = items[i]
     local entry = { index = i, bufnr = e.bufnr, text = e.text, lnum = tonumber(e.lnum) or 0 }
     entries[#entries + 1] = entry
@@ -1701,12 +1708,14 @@ return function(input, ctx)
     return table.concat(out, "\n\n")
   end
 
+  local clock
   local function run()
     local first = runnable[1]
     if not first then return report() end
     local ok_limit, limit = pcall(registry.try_call, "fn.fanout_limit")
     if not ok_limit then abort(nil, "fn.fanout_limit failed", limit) end
     limit = tonumber(limit) or 10
+    clock = require("straps.findings").shared_clock()
     local ok_first, first_err = pcall(start, first, ctx)
     if ctx.cancelled() then
       finalize()
@@ -1728,7 +1737,10 @@ return function(input, ctx)
     local function run_file(c, list, first_started)
       for k, entry in ipairs(list) do
         local ok, err = pcall(function()
-          if not (k == 1 and first_started) then start(entry, c) end
+          if not (k == 1 and first_started) then
+            if not require("straps.findings").wait_turn(clock, c) then return end
+            start(entry, c)
+          end
           if entry.child then collect(entry, c) end
         end)
         if not ok then settle(entry, "error", tostring(err)) end
@@ -1748,6 +1760,17 @@ return function(input, ctx)
     for _ = 2, math.min(limit, #files) do bodies[#bodies + 1] = body(false) end
     ctx.run_parallel(bodies)
     finalize()
+    return report()
+  end
+  if stopped_at then
+    for position = stopped_at, #indices do
+      local i = indices[position]
+      local e = items[i]
+      local entry = { index = i, bufnr = e.bufnr, text = e.text, lnum = tonumber(e.lnum) or 0 }
+      entries[#entries + 1] = entry
+      settle(entry, "cancelled")
+    end
+    for _, entry in ipairs(runnable) do settle(entry, "cancelled") end
     return report()
   end
   local group = vim.api.nvim_create_augroup(("straps_fanout_%d_%d"):format(ctx.bufnr, vim.uv.hrtime()), {})

@@ -256,6 +256,12 @@ local function result_of(r)
   return r
 end
 
+local function first_valid_buf(entries)
+  for _, e in ipairs(entries) do
+    if vim.api.nvim_buf_is_valid(e.buf) then return e.buf end
+  end
+end
+
 -- One request against a SPECIFIC client (resolve/executeCommand must not fan
 -- out). Compat: nvim 0.11 method-call style with a plain-call fallback.
 local function client_request(ctx, client, method, params, buf, timeout_ms)
@@ -1432,6 +1438,8 @@ end
       .. " file merge, so several hits in one function print it once. Reads through Neovim buffers, like"
       .. " read_file; grep reads the files on disk, so a header that says the buffer has unsaved changes means"
       .. " a grep line number can point at a different line. Use it after grep instead of a read_file per hit."
+      .. " Files load a few at a time between editor updates; if the run stops, the result holds what was read"
+      .. " and lists the files not read."
       .. " Parameters: locations (optional) — list of 'path:line' strings; default: this session's findings list"
       .. " (set by the last grep, run_quickfix, set_findings, tool called with quickfix=true, or reply_refs hook);"
       .. " max_lines (optional, default 600, max 2000) — total lines returned; the tool cuts the range that"
@@ -1491,9 +1499,15 @@ return function(input, ctx)
 
   local out, omitted, skipped, notes = {}, {}, {}, {}
   local used = 0
-  for _, key in ipairs(order) do
+  local pace = require("straps.findings").pacer(ctx)
+  local stopped_at
+  for i, key in ipairs(order) do
     local f = files[key]
     local okb, buf
+    if used < budget and not pace() then
+      stopped_at = i
+      break
+    end
     if used >= budget then
       local lines = {}
       for _, l in ipairs(f.lnums) do lines[#lines + 1] = tostring(l) end
@@ -1566,6 +1580,11 @@ return function(input, ctx)
   end
   for i, n in ipairs(notes) do table.insert(out, i, n) end
   if #skipped > 0 then out[#out + 1] = "[skipped: " .. table.concat(skipped, "; ") .. "]" end
+  if stopped_at then
+    local rest = {}
+    for i = stopped_at, #order do rest[#rest + 1] = files[order[i]].path end
+    out[#out + 1] = string.format("[read stopped (cancelled); not read: %s]", table.concat(rest, ", "))
+  end
   if #omitted > 0 then
     local shown = vim.list_slice(omitted, 1, 50)
     local more = #omitted > 50 and string.format(" and %d more", #omitted - 50) or ""
@@ -2034,7 +2053,9 @@ end
       .. " The WHOLE batch is validated first (every source exists, every"
       .. " destination is free, no path used as both a source and a"
       .. " destination) and nothing moves if any entry is invalid — a typo"
-      .. " in entry 5 of 20 never leaves a partial move. For files with an"
+      .. " in entry 5 of 20 never leaves a partial move. The files load a few at"
+      .. " a time between editor updates; a stop before the first change ends the"
+      .. " call with nothing moved. For files with an"
       .. " attached LSP client that supports workspace/willRenameFiles, ALL"
       .. " of that client's files are sent in ONE batched request (not one"
       .. " request per file) and the returned WorkspaceEdit(s) — e.g. import"
@@ -2111,12 +2132,15 @@ return function(input, ctx)
   -- request per file. Entries with no capable client just move plainly.
   local ft_clients = {}
   local buckets, bucket_order = {}, {}
+  local pace = require("straps.findings").pacer(ctx)
   for _, e in ipairs(entries) do
+    if not pace() then error("move_files: cancelled before any change", 0) end
     e.buf = load_buf(e.from, "move_files")
     local ft = vim.bo[e.buf].filetype or ""
     if ft_clients[ft] == nil then
       ft_clients[ft] = wait_clients(ctx, e.buf) or false
     end
+    if ctx.cancelled and ctx.cancelled() then error("move_files: cancelled before any change", 0) end
     local mover
     for _, c in ipairs(ft_clients[ft] or {}) do
       local ok_s, supports = pcall(function() return c:supports_method("workspace/willRenameFiles") end)
@@ -2148,8 +2172,13 @@ return function(input, ctx)
       files_param[#files_param + 1] =
         { oldUri = vim.uri_from_fname(e.from), newUri = vim.uri_from_fname(e.to) }
     end
-    local result, err = client_request(ctx, bucket.client, "workspace/willRenameFiles",
-      { files = files_param }, bucket.entries[1].buf, 8000)
+    local result, err
+    local request_buf = first_valid_buf(bucket.entries)
+    if request_buf then
+      result, err = client_request(ctx, bucket.client, "workspace/willRenameFiles", { files = files_param }, request_buf, 8000)
+    else
+      err = "request failed: every file's buffer was closed"
+    end
     if result and type(result) == "table" and (result.changes or result.documentChanges) then
       pending[#pending + 1] = { edit = result, encoding = bucket.client.offset_encoding }
     elseif err then
@@ -2157,6 +2186,7 @@ return function(input, ctx)
     end
   end
 
+  if ctx.cancelled and ctx.cancelled() then error("move_files: cancelled before any change", 0) end
   validate_workspace_edits(ctx, "move_files", pending, versions)
   for _, p in ipairs(pending) do
     local okap, applied = pcall(apply_workspace_edit, ctx, "move_files", p.edit, p.encoding)
@@ -2350,7 +2380,10 @@ end
       .. " UNLIKE write_file/edit_file/move_file, deletion is NOT undo-tree"
       .. " reversible. The WHOLE batch is validated first (every path"
       .. " exists, no duplicates, no unsaved buffer changes on any of them)"
-      .. " and nothing is deleted if any entry is invalid. For files with an"
+      .. " and nothing is deleted if any entry is invalid. The files load a few at"
+      .. " a time between editor updates; a stop before the first change, or a"
+      .. " file whose buffer was closed meanwhile, ends the call with nothing"
+      .. " deleted. For files with an"
       .. " attached LSP client that supports workspace/willDeleteFiles, ALL"
       .. " of that client's files are sent in ONE batched request (not one"
       .. " per file) and the returned WorkspaceEdit(s) are applied through"
@@ -2414,13 +2447,16 @@ return function(input, ctx)
   -- so each capable server gets ONE request covering all its files.
   local ft_clients = {}
   local buckets, bucket_order = {}, {}
+  local pace = require("straps.findings").pacer(ctx)
   for _, e in ipairs(entries) do
+    if not pace() then error("delete_files: cancelled before any change", 0) end
     e.buf = load_buf(e.path, "delete_files")
     e.tick = vim.api.nvim_buf_get_changedtick(e.buf)
     local ft = vim.bo[e.buf].filetype or ""
     if ft_clients[ft] == nil then
       ft_clients[ft] = wait_clients(ctx, e.buf) or false
     end
+    if ctx.cancelled and ctx.cancelled() then error("delete_files: cancelled before any change", 0) end
     local deleter
     for _, c in ipairs(ft_clients[ft] or {}) do
       local ok_s, supports = pcall(function() return c:supports_method("workspace/willDeleteFiles") end)
@@ -2451,8 +2487,13 @@ return function(input, ctx)
     for _, e in ipairs(bucket.entries) do
       files_param[#files_param + 1] = { uri = vim.uri_from_fname(e.path) }
     end
-    local result, err = client_request(ctx, bucket.client, "workspace/willDeleteFiles",
-      { files = files_param }, bucket.entries[1].buf, 8000)
+    local result, err
+    local request_buf = first_valid_buf(bucket.entries)
+    if request_buf then
+      result, err = client_request(ctx, bucket.client, "workspace/willDeleteFiles", { files = files_param }, request_buf, 8000)
+    else
+      err = "request failed: every file's buffer was closed"
+    end
     if result and type(result) == "table" and (result.changes or result.documentChanges) then
       pending[#pending + 1] = { edit = result, encoding = bucket.client.offset_encoding }
     elseif err then
@@ -2460,6 +2501,12 @@ return function(input, ctx)
     end
   end
 
+  if ctx.cancelled and ctx.cancelled() then error("delete_files: cancelled before any change", 0) end
+  for _, e in ipairs(entries) do
+    if require("straps.findings").closed(e.buf) then
+      error(("delete_files: %s was closed before the change; nothing changed"):format(relname(e.path)), 0)
+    end
+  end
   validate_workspace_edits(ctx, "delete_files", pending, versions)
   validate_delete_targets(ctx, "delete_files", entries)
   for _, p in ipairs(pending) do
@@ -3548,7 +3595,10 @@ end
       .. " analysis) — grep already fills the findings list for searches, and"
       .. " run_quickfix does it for build/lint output, so reach for those first"
       .. " when they apply. Read-only with respect to files (sets the findings"
-      .. " list and, for an on-screen session, its diagnostics). Parameters: items (required) — an array of"
+      .. " list and, for an on-screen session, its diagnostics). Files load a few at a time between editor"
+      .. " updates: if the session closes or the run stops while they load, the list is not set; if that"
+      .. " happens while diagnostics are placed, the list stays set and the result says the diagnostics stopped."
+      .. " Parameters: items (required) — an array of"
       .. " {path, line?, col?, text?}; title (optional) — the list title; open"
       .. " (optional, default true) — open the findings list window.",
     input_schema = {
@@ -3600,14 +3650,28 @@ return function(input, ctx)
     or "straps: findings"
   local open = input.open
   if open == nil then open = true end
-  local list_kind = findings.set_locations(bufnr, { title = title, items = qf }, open)
+  local pace, yields = findings.pacer(ctx)
+  local was_session = findings.is_session(bufnr)
+  local list_kind = findings.set_locations(bufnr, { title = title, items = qf }, open, ctx, { pace = pace, yields = yields })
+  if not list_kind then
+    return ("set_findings: the findings list was not set (%s while files loaded)%s")
+      :format(findings.is_session(bufnr) and "cancelled" or "session closed",
+        was_session and "; this session's previous finding diagnostics were cleared" or "")
+  end
+  local diag
   if findings.is_session(bufnr) then
     if require("straps").config.findings_diagnostics ~= false and list_kind ~= findings.STORE_KIND then
-      findings.set_diagnostics(bufnr, qf)
+      diag = findings.set_diagnostics(bufnr, qf, pace)
     end
   end
-  return ("set_findings: loaded %d entr%s (%s); %s")
-    :format(#qf, #qf == 1 and "y" or "ies", title, findings.nav_hint(list_kind))
+  local notes = {}
+  if diag and diag.stopped then notes[#notes + 1] = ("diagnostics stopped (%s)"):format(diag.stopped) end
+  if diag and diag.closed > 0 then
+    notes[#notes + 1] = ("%d file%s closed during loading got no diagnostics"):format(diag.closed, diag.closed == 1 and "" or "s")
+  end
+  return ("set_findings: loaded %d entr%s (%s); %s%s")
+    :format(#qf, #qf == 1 and "y" or "ies", title, findings.nav_hint(list_kind),
+      #notes > 0 and ("; " .. table.concat(notes, "; ")) or "")
 end
 ]==]),
   })

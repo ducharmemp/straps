@@ -236,6 +236,7 @@ local function flush_emissions(bufnr, run, finish)
       stream.tick = vim.api.nvim_buf_get_changedtick(bufnr)
     end
   end
+  local parts, reached = {}, false
   for _, ev in ipairs(pending or {}) do
     if stream then stream.emitted = true end
     if stream and ev.output_index ~= nil then
@@ -247,9 +248,11 @@ local function flush_emissions(bufnr, run, finish)
       end
     end
     if not (stream and stream.preview_closed) then
-      append(stream and stream.sources and evidence.filter(stream, ev.text) or ev.text)
+      reached = true
+      parts[#parts + 1] = stream and stream.sources and evidence.filter(stream, ev.text) or ev.text
     end
   end
+  if reached then append(table.concat(parts)) end
   if stream and stream.sources and finish and not stream.preview_closed then append(evidence.filter(stream, "", true)) end
 end
 

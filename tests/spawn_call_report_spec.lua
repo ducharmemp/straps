@@ -13,7 +13,9 @@ local state = require("straps.state")
 local loop = require("straps.loop")
 
 local function define(name, source, scope)
-  registry.define({ name = name, kind = name:match("^[^.]+"), doc = "report fixture", source = source }, { scope = scope or "global" })
+  local kind = name:match("^[^.]+")
+  registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil,
+    doc = "report fixture", source = source }, { scope = scope or "global" })
 end
 
 define("hook.guard.report_fixture", [[return function(op, name)
@@ -103,7 +105,7 @@ it("keeps the parent's exact registration when the child shadows it with the sam
   local child = spawn(parent, { "report_identity" }, {
     { use("report_identity", "original") },
     function(ctx)
-      registry.define({ name = "tool.report_identity", kind = "tool", doc = "report fixture", source = source }, { scope = ctx.bufnr })
+      registry.define({ name = "tool.report_identity", kind = "tool", capability = "lua", doc = "report fixture", source = source }, { scope = ctx.bufnr })
       return { use("report_identity", "shadow") }
     end,
   })
@@ -114,7 +116,7 @@ end)
 
 it("orders parallel attempts by provider order when their bodies finish in reverse", function()
   _G.report_order = {}
-  registry.define({ name = "tool.glob", kind = "tool", doc = "report fixture", read = true, source = [[return function(input, ctx)
+  registry.define({ name = "tool.glob", kind = "tool", capability = "read", doc = "report fixture", read = true, source = [[return function(input, ctx)
     if input.first then ctx.await(function(resolve) _G.report_release = resolve end)
     else _G.report_release() end
     table.insert(_G.report_order, input.first)
@@ -152,7 +154,7 @@ end)
 
 it("times out a suspended parallel body and freezes the spawn report across waits and restarts", function()
   _G.report_started = false
-  registry.define({ name = "tool.glob", kind = "tool", doc = "report fixture", read = true, source = [[return function(input, ctx)
+  registry.define({ name = "tool.glob", kind = "tool", capability = "read", doc = "report fixture", read = true, source = [[return function(input, ctx)
     _G.report_started = true
     ctx.await(function() end)
   end]] })

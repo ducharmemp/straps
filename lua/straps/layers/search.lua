@@ -13,6 +13,7 @@ function M.register()
   define({
     name = "tool.glob",
     kind = "tool",
+    capability = "read",
     doc = "Expand a file glob pattern and return matching paths, one per line,"
       .. " capped at 500 entries (a truncation note is added if more matched)."
       .. " Uses Neovim glob() semantics: * matches within a path component, **"
@@ -63,6 +64,7 @@ end
   define({
     name = "tool.path_info",
     kind = "tool",
+    capability = "read",
     doc = "Inspect filesystem metadata for one or more paths without shelling out."
       .. " Returns type, size, permissions, mtime, symlink target, and whether a"
       .. " loaded buffer has unsaved changes. Read-only. Parameters: paths"
@@ -117,6 +119,7 @@ end
   define({
     name = "tool.tree",
     kind = "tool",
+    capability = "read",
     doc = "List a bounded directory tree without shelling out. Honors optional"
       .. " max_depth (default 2, max 6), max_entries (default 200, max 1000),"
       .. " and hidden (default false). Read-only. Parameters: path (optional,"
@@ -185,6 +188,7 @@ end
   define({
     name = "tool.grep",
     kind = "tool",
+    capability = "read",
     doc = "Search file contents for a regular-expression pattern. Uses ripgrep"
       .. " (rg) when installed, otherwise falls back to `grep -rnH`. Returns"
       .. " matching lines as file:line:text, capped at 100000 bytes with a"
@@ -402,6 +406,7 @@ end
   define({
     name = "tool.bulk_replace",
     kind = "tool",
+    capability = "edit",
     doc = "Substitute text across the CURRENT findings list — the set the grep"
       .. " tool populates for THIS session — as a single native multi-file edit."
       .. " Puts the pattern in the search register and runs"

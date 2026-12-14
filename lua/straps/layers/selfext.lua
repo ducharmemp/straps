@@ -13,6 +13,7 @@ function M.register()
   define({
     name = "tool.registry_list",
     kind = "tool",
+    capability = "read",
     doc = "List all registry entries visible to THIS session (global plus"
       .. " session-scoped shadows), one per line formatted as"
       .. " 'name (kind, vN[, session]): first line of doc'. The version N"
@@ -55,6 +56,7 @@ end
   define({
     name = "tool.registry_get",
     kind = "tool",
+    capability = "read",
     doc = "Fetch the full definition of one registry entry as an executable Lua"
       .. " chunk: a require('straps.registry').define{...} call including doc,"
       .. " input_schema, and the complete Lua source. Use this to inspect how"
@@ -83,6 +85,7 @@ end
   define({
     name = "tool.registry_define",
     kind = "tool",
+    capability_resolver = "registry_define",
     doc = "Define or redefine a registry entry for this session — THE"
       .. " self-extension tool. To keep something for later sessions, follow"
       .. " the core prompt's \"What persists\" rule: a project skill goes in"
@@ -185,6 +188,7 @@ end
   define({
     name = "tool.skill",
     kind = "tool",
+    capability = "read",
     doc = "Load a skill — a named piece of stored knowledge (prose) — into"
       .. " the conversation. Skills that existed at session start are listed"
       .. " under '# Skills' in the system prompt; call with no name to list"
@@ -584,6 +588,7 @@ end
   define({
     name = "tool.eval_lua",
     kind = "tool",
+    capability = "lua",
     doc = "Evaluate Lua code inside the running Neovim instance, with full"
       .. " access to vim.* and the straps modules. The code is compiled with"
       .. " load() and run under pcall; use 'return <expr>' to produce output."

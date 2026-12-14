@@ -70,7 +70,7 @@ require("straps.registry").define({
   source = "return function() return 'project-marker' end",
 })
 require("straps.registry").define({
-  name = "tool.project_tool", kind = "tool", doc = "test: project tool",
+  name = "tool.project_tool", kind = "tool", capability = "agent_tool", doc = "test: project tool",
   source = "return function() return 'project-tool' end",
 })
 ]]
@@ -219,7 +219,7 @@ require("straps.registry").define({
   source = "the global corpus skill body",
 })
 require("straps.registry").define({
-  name = "tool.global_tool", kind = "tool", doc = "test: global tool",
+  name = "tool.global_tool", kind = "tool", capability = "agent_tool", doc = "test: global tool",
   source = "return function() return 'global-tool' end",
 })
 ]]
@@ -351,7 +351,7 @@ end)
 
 local promote_root, promote_store, session_buf
 local function promote_tool(name, body)
-  registry.define({ name = name, kind = "tool", doc = "test: promoted", source = body }, { scope = session_buf })
+  registry.define({ name = name, kind = "tool", capability = "lua", doc = "test: promoted", source = body }, { scope = session_buf })
 end
 local function yes() return true end
 
@@ -415,7 +415,7 @@ it("promote refuses a file that already defines the name, an untrusted file, and
   local path = promote_root .. "/.straps.lua"
   local trusted = read_file(path)
   write_file(path, trusted .. "\n-- name='tool.promo_hand'\n"
-    .. "require('straps.registry').define{ name='tool.promo_hand', kind='tool', source='return function() end' }\n")
+    .. "require('straps.registry').define{ name='tool.promo_hand', kind='tool', capability='agent_tool', source='return function() end' }\n")
   local store = vim.json.decode(read_file(promote_store))
   store[path] = vim.fn.sha256(read_file(path))
   write_file(promote_store, vim.json.encode(store))
@@ -437,7 +437,7 @@ it("promote refuses a file that already defines the name, an untrusted file, and
 end)
 
 it("promote refuses names that are not this session's tool or skill", function()
-  registry.define({ name = "tool.promo_global", kind = "tool", source = "return function() end" }, { scope = "global" })
+  registry.define({ name = "tool.promo_global", kind = "tool", capability = "agent_tool", source = "return function() end" }, { scope = "global" })
   registry.define({ name = "fn.promo_fn", kind = "fn", source = "return function() end" }, { scope = session_buf })
   local ok, msg = straps.promote(session_buf, "tool.promo_global", { store_path = promote_store, confirm = yes })
   assert.is_false(ok)
@@ -483,7 +483,7 @@ it("promote refuses protected names and names with a global definition, writing 
   local ok, msg = straps.promote(session_buf, "tool.registry_define", { store_path = promote_store, confirm = yes })
   assert.is_false(ok)
   assert.truthy(msg:find("is protected", 1, true), msg)
-  registry.define({ name = "tool.promo_shadowed", kind = "tool", source = "return function() return 'g' end" }, { scope = "global" })
+  registry.define({ name = "tool.promo_shadowed", kind = "tool", capability = "agent_tool", source = "return function() return 'g' end" }, { scope = "global" })
   promote_tool("tool.promo_shadowed", "return function() return 's' end")
   ok, msg = straps.promote(session_buf, "tool.promo_shadowed", { store_path = promote_store, confirm = yes })
   cd(orig_cwd)

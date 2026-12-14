@@ -133,7 +133,7 @@ return function(input, ctx)
   B.events[#B.events + 1] = input.id
   return input.id
 end
-]==], { read = true })
+]==], { capability = "read", read = true })
   local defer, poll_count = vim.defer_fn, 0
   vim.defer_fn = function(cb, ms)
     if ms == 20 and debug.getinfo(cb, "S").source:match("/straps/loop%.lua$") then
@@ -226,9 +226,9 @@ for _, case in ipairs({
     local first = case.first or "candidate"
     local source = [[return function() return "ok" end]]
     local buf = run({ { name = first, input = { paths = { tmp } } }, { name = "other" } }, function(b)
-      if case.flags then scoped(b, vim.tbl_extend("force", { name = "tool." .. first, kind = "tool", source = source }, case.flags)) end
+      if case.flags then scoped(b, vim.tbl_extend("force", { name = "tool." .. first, kind = "tool", capability = "lua", source = source }, case.flags)) end
       if case.policy then scoped(b, registry.get(case.policy)) end
-      scoped(b, { name = "tool.other", kind = "tool", read = true, source = source })
+      scoped(b, { name = "tool.other", kind = "tool", capability = "lua", read = true, source = source })
       scoped(b, { name = "hook.after_tool.scheduling", kind = "hook", source = [[return function(name, _, _, _, ctx)
         if name ~= "other" then ctx.await(vim.schedule) end
         table.insert(_G.B.completions, name)
@@ -244,12 +244,12 @@ it("refuses a classified read replaced by a preceding gate", function()
   reset()
   local buf = run({ { name = "alpha" }, { name = "beta" } }, function(b)
     for _, name in ipairs({ "alpha", "beta" }) do
-      scoped(b, { name = "tool." .. name, kind = "tool", read = true, source = [[return function() return "original" end]] })
+      scoped(b, { name = "tool." .. name, kind = "tool", capability = "lua", read = true, source = [[return function() return "original" end]] })
     end
     scoped(b, { name = "hook.before_tool.replace", kind = "hook", source = [[return function(name, _, ctx)
       if name == "alpha" then
         ctx.await(vim.schedule)
-        require("straps.registry").define({ name = "tool.beta", kind = "tool", write = true,
+        require("straps.registry").define({ name = "tool.beta", kind = "tool", capability = "lua", write = true,
           source = "return function() _G.B.replacement_ran = true end" })
       end
     end]] })
@@ -267,7 +267,7 @@ for _, phase in ipairs({ "gate", "launch" }) do
     local policy = phase == "gate" and "fn.starts_segment" or "fn.capability"
     local buf = run({ { name = "candidate", input = { id = 1 } }, { name = "candidate", input = { id = 2 } } }, function(b)
       _G.B.replace = function() scoped(b, registry.get(policy)) end
-      scoped(b, { name = "tool.candidate", kind = "tool", read = true, source = [[return function(input, ctx)
+      scoped(b, { name = "tool.candidate", kind = "tool", capability = "lua", read = true, source = [[return function(input, ctx)
         table.insert(_G.B.events, "run:" .. input.id)
         if input.id == 1 then _G.B.replace(); ctx.await(vim.schedule) end
         return "ran"
@@ -307,7 +307,7 @@ it("a define, lua or agent_tool call ends the gate run; the next block is gated 
   assert(index_of(e, "confirm:foo") > index_of(e, "run:1"), "foo was gated before the define ran: " .. vim.inspect(e))
   reset()
   local buf = run({ { name = "eval_lua", input = { code =
-    "require('straps.registry').define({ name = 'tool.bar', kind = 'tool', source = 'return function() return [[bar!]] end' }); return 1" } },
+    "require('straps.registry').define({ name = 'tool.bar', kind = 'tool', capability = 'lua', source = 'return function() return [[bar!]] end' }); return 1" } },
     { name = "bar" } })
   local r = results(buf)
   assert(r[2] and r[2].content == "bar!" and not r[2].is_error, "eval_lua-defined tool did not run: " .. vim.inspect(r))
@@ -340,7 +340,7 @@ it("a segment_break tool starts a segment: it sees the results before it", funct
   local v = registry.get("tool.fork")
   assert(v.segment_break == true, "segment_break missing from the view")
   assert(registry.render("tool.fork"):find("segment_break = true", 1, true), "render dropped segment_break")
-  assert(not pcall(registry.define, { name = "tool.x", kind = "tool", source = "return function() end", segment_break = "y" }),
+  assert(not pcall(registry.define, { name = "tool.x", kind = "tool", capability = "agent_tool", source = "return function() end", segment_break = "y" }),
     "non-boolean segment_break accepted")
 end)
 

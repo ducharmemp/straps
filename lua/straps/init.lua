@@ -104,11 +104,13 @@ M.config = {
   watch_wake_limit = 20,
   -- How deep subagents may nest. 1 (default): a top-level session spawns
   -- children, children cannot spawn. 2 lets children spawn grandchildren;
-  -- each further level adds one generation. 0 hides spawn everywhere.
+  -- each further level adds one generation. 0 hides spawn, spawn_wait and
+  -- fanout everywhere.
   -- fn.spawn_depth_limit clamps the value to [0, 6] so a spawn tree always
   -- fits the registry's scope-chain walk. A gated child (readonly/allow) can
   -- only grant its own children a subset of its own grants.
   max_spawn_depth = 1,
+  max_fanout = 10,
   -- How many straps-launched subprocesses (bash, run_in_terminal,
   -- run_quickfix, grep, fetch_url) may run at once across every session in this Neovim.
   -- nil means 2 * CPU count. fn.subprocess_limit reads it at every admission
@@ -223,7 +225,8 @@ M.config = {
   -- This is a registration gate, not a kill switch: toggling a layer off in a
   -- LATER setup() call does not remove entries a previous setup() already
   -- registered — restart Neovim to actually drop them. editor = false skips
-  -- require("straps.editor").register() (the LSP/tree-sitter tool group);
+  -- require("straps.editor").register() (the LSP/tree-sitter tool group) and
+  -- the fanout tool, which works from that group's findings list;
   -- openai = false skips the OpenAI-only entries inside provider.lua's
   -- register() (fn.openai_api_key, fn.provider_openai and the
   -- fn.openai_oauth_* / fn.openai_codex_* / fn.openai_device_id login entries) —
@@ -586,11 +589,13 @@ function M.setup(opts)
   require("straps.provider").register()
   require("straps.context_ui").setup()
   require("straps.tools").register()
-  -- layers.editor = false skips the LSP/tree-sitter tool group (see the
-  -- config comment above); nil-safe so callers that skip setup() and call
+  -- layers.editor = false skips the LSP/tree-sitter tool group and fanout,
+  -- which works from the editor layer's findings list (see the config
+  -- comment above); nil-safe so callers that skip setup() and call
   -- register() directly are unaffected.
   if (M.config.layers or {}).editor ~= false then
     require("straps.editor").register()
+    require("straps.layers.agents").register_fanout()
   end
   require("straps.ui").setup()
   require("straps.ratchet").setup()

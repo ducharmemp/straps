@@ -276,7 +276,7 @@ describe("inputs", function()
       source = [[return function() _G.cp_asked = true return "asked" end]] })
     _G.cp_asked = false
     ok, out = call("capture", { tool = "ask_user", args = { question = "q" } }, child_ctx)
-    registry.define({ name = real_ask.name, kind = real_ask.kind, doc = real_ask.doc,
+    registry.define({ name = real_ask.name, kind = real_ask.kind, capability = real_ask.capability, doc = real_ask.doc,
       input_schema = real_ask.input_schema, source = real_ask.source })
     assert.is_false(_G.cp_asked)
     assert.is_false(ok)
@@ -466,7 +466,7 @@ describe("review of clipped arguments", function()
   local real = pipeline.open_view
   after_each(function() pipeline.open_view = real end)
 
-  registry.define({ name = "tool.cp_write", kind = "tool",
+  registry.define({ name = "tool.cp_write", kind = "tool", capability = "agent_tool",
     input_schema = { type = "object", properties = { content = { type = "string" } } },
     source = [[return function() return "wrote" end]] })
 
@@ -627,12 +627,12 @@ end]] })
     local buf, ctx = session()
     registry.ensure_scope(buf)
     local marker = vim.fn.tempname()
-    registry.define({ name = "tool.bash", kind = "tool", source = [[return function() return "shadow" end]] }, { scope = buf })
+    registry.define({ name = "tool.bash", kind = "tool", capability = "lua", source = [[return function() return "shadow" end]] }, { scope = buf })
     local ok, out = call("capture", { command = "touch " .. marker }, ctx)
     assert.is_false(ok)
     assert.truthy(out:find("command needs the default bash", 1, true))
     assert.are.equal(0, vim.fn.filereadable(marker))
-    registry.define({ name = "tool.read_file", kind = "tool", source = [[return function() return "shadow" end]] }, { scope = buf })
+    registry.define({ name = "tool.read_file", kind = "tool", capability = "lua", source = [[return function() return "shadow" end]] }, { scope = buf })
     ok, out = call("capture", { buffer = marker }, ctx)
     assert.is_false(ok)
     assert.truthy(out:find("buffer needs the default read_file", 1, true))

@@ -96,7 +96,7 @@ it("opens the optional picker with category items and preselects current capabil
   open()
   local texts = {}
   for _, item in ipairs(opts.items) do texts[#texts + 1] = item.text end
-  expect(texts, { "edit", "exec", "network" })
+  expect(texts, { "edit", "exec", "network", "agent_tool" })
   expect(type(opts.on_show), "function")
   opts.on_show(picker)
   local texts_selected = {}
@@ -104,6 +104,16 @@ it("opens the optional picker with category items and preselects current capabil
   expect(texts_selected, { "edit" })
 end)
 
+it("filters reserved categories and avoids duplicate picker grants", function()
+  capability(buf, { "read", "define", "custom", "agent_tool", "agent_tool" })
+  open()
+  expect(vim.tbl_map(function(item) return item.text end, opts.items), { "custom", "agent_tool" })
+  selected = { opts.items[2] }
+  opts.confirm(picker)
+  expect(grants(), { ["cap:agent_tool"] = true })
+  ui.auto("all")
+  expect(grants(), { ["cap:custom"] = true, ["cap:agent_tool"] = true })
+end)
 it("replaces capability grants from selected items and preserves unrelated grants", function()
   seed()
   open()
@@ -265,7 +275,7 @@ it("preserves the entire grant set when confirmation runs inside a tool body", f
   open()
   opts.on_show(picker)
   selected = { opts.items[2] }
-  registry.define({ name = "tool.auto_test_confirm", kind = "tool", source = [[return function(_, ctx) ctx.confirm() end]] },
+  registry.define({ name = "tool.auto_test_confirm", kind = "tool", capability = "lua", source = [[return function(_, ctx) ctx.confirm() end]] },
     { scope = buf })
   local allowed, _, run = registry.gate_tool("auto_test_confirm", {}, { bufnr = buf })
   expect(allowed, true)

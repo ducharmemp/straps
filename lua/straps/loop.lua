@@ -19,6 +19,7 @@ local runs = {}
 local operations, owned_contexts = {}, setmetatable({}, { __mode = "k" })
 local contextual, human_installed
 local operation, replay
+local child_ctx, start_body
 local replay_serial = 0
 local replay_reservations = {}
 local transaction_faults = {}
@@ -330,6 +331,32 @@ local function new_ctx(bufnr, run)
 
     cancelled = function()
       return run.cancelled
+    end,
+
+    run_parallel = function(bodies)
+      local results, pending, resolve_all = {}, #bodies, nil
+      if not run.cancelled then
+        for i, body in ipairs(bodies) do
+          local function finish(ok, value)
+            if results[i] then return end
+            results[i] = { ok = ok, value = value }
+            pending = pending - 1
+            if pending == 0 and resolve_all then resolve_all() end
+          end
+          start_body(ctx, bufnr, run, finish, function(cctx) finish(true, body(cctx)) end)
+        end
+        if pending > 0 and not run.cancelled then
+          ctx.await(function(resolve)
+            resolve_all = resolve
+            ctx.on_cancel(resolve)
+          end)
+          resolve_all = nil
+        end
+      end
+      for i = 1, #bodies do
+        results[i] = results[i] or { ok = false, value = "run cancelled" }
+      end
+      return results
     end,
 
     forget_call = function(name, input)
@@ -648,7 +675,7 @@ local function parallel_identities(blocks)
   return identities
 end
 
-local function child_ctx(parent_ctx, bufnr, finish, run)
+child_ctx = function(parent_ctx, bufnr, finish, run)
   local ctx = {
     bufnr = bufnr,
     emit = parent_ctx.emit,
@@ -681,6 +708,18 @@ local function child_ctx(parent_ctx, bufnr, finish, run)
     return coroutine.yield()
   end
   return ctx
+end
+
+start_body = function(parent_ctx, bufnr, run, finish, body)
+  local co = coroutine.create(function()
+    local cctx = child_ctx(parent_ctx, bufnr, finish, run)
+    if run.family then contextual.bind(run.family, cctx) end
+    body(cctx)
+  end)
+  local prev_scope = registry.set_active_scope(bufnr)
+  local ok_resume, err = coroutine.resume(co)
+  registry.set_active_scope(prev_scope)
+  if not ok_resume then finish(false, err) end
 end
 
 local CANCELLED_TEXT = "run cancelled before this tool executed"
@@ -1009,6 +1048,8 @@ local function run_turns(bufnr, ctx, run)
     -- re-announces a mid-run switch (the pickers write vim.b between turns).
     registry.call_hooks("hook.on_turn_start", ctx, turn)
     if continuation and drain_steering(bufnr) then continuation = nil end
+    local rollover_retries = 0
+    ::prepare_request::
     local parsed_tick = vim.api.nvim_buf_get_changedtick(bufnr)
     local parsed = state.parse(bufnr)
     -- Newer models (including the default) reject a request that ends on an
@@ -1029,7 +1070,7 @@ local function run_turns(bufnr, ctx, run)
       error("nothing to send — " .. (nothing_to_send(bufnr) or "empty transcript"), 0)
     end
     log(bufnr, { ev = "turn", turn = turn, messages = #parsed.messages })
-    if turn == 1 then
+    if turn == 1 and rollover_retries == 0 then
       require("straps.session_tools").restore(bufnr, ctx, confirm_then_before_tool)
       if run.cancelled then return cancelled_note() end
     end
@@ -1065,19 +1106,29 @@ local function run_turns(bufnr, ctx, run)
       assert(not require("straps.context_management").has_pending(bufnr), "PNG submission cannot use pending retrieval")
       run.image.check(request)
     elseif not management.rollover_protected(bufnr) then
-      local function validate()
-        assert(not run.cancelled and runs[bufnr] == run and not steering_pending(bufnr),
-          "rollover: run cancelled or steering pending")
+      local function validate(after_summary)
+        assert(not run.cancelled and runs[bufnr] == run, "rollover: run cancelled")
         assert(not management.rollover_protected(bufnr), "rollover: transcript protection changed")
+        if steering_pending(bufnr) then
+          assert(after_summary, "rollover: steering pending")
+          return false
+        end
         assert(vim.api.nvim_buf_get_changedtick(bufnr) == parsed_tick, "rollover: transcript changed")
         assert(not continuation or can_continue(), "rollover: continuation changed")
         return true
       end
-      local rolled
+      local rolled, retry
       local function replay_bytes(prepared)
         return require("straps.turn_reasoning").replay_bytes(bufnr, run.reasoning, prepared, parsed.messages, parsed.system, continuation and can_continue)
       end
-      rolled, final_guard = require("straps.rollover").prepare(bufnr, ctx, request, validate, replay_bytes)
+      rolled, final_guard, retry = require("straps.rollover").prepare(bufnr, ctx, request, validate, replay_bytes)
+      if retry then
+        assert(rollover_retries < 3, "rollover: steering interrupted four summaries; messages remain queued")
+        rollover_retries = rollover_retries + 1
+        drain_steering(bufnr)
+        continuation = nil
+        goto prepare_request
+      end
       if rolled then
         continuation = nil
         require("straps.buffer_reasoning").clear(bufnr)
@@ -1287,16 +1338,10 @@ local function run_turns(bufnr, ctx, run)
             pending = pending - 1
             if pending == 0 and resolve_batch then resolve_batch() end
           end
-          local co = coroutine.create(function()
-            local cctx = child_ctx(ctx, bufnr, finish, run)
-            if run.family then contextual.bind(run.family, cctx) end
+          start_body(ctx, bufnr, run, finish, function(cctx)
             finish(finish_tool(cctx, block, cfg, job.run, job.attempt))
             if run.turn_items then run.turn_items[block] = { executed = true } end
           end)
-          local prev_scope = registry.set_active_scope(bufnr)
-          local ok_resume, err = coroutine.resume(co)
-          registry.set_active_scope(prev_scope)
-          if not ok_resume then finish(false, err) end
         end
       end
       if pending > 0 and not run.cancelled then

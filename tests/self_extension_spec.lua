@@ -15,6 +15,11 @@ local function definition(name, kind, scope)
   return { name = name or "tool.extension_probe", kind = kind or "tool", scope = scope,
     source = '_G.extension_compiled = _G.extension_compiled + 1; return function() _G.extension_called = _G.extension_called + 1; return "executed" end' }
 end
+local function trusted_tool(name, capability)
+  local spec = definition(name)
+  spec.capability = capability
+  return spec
+end
 local function session(parent)
   local bufnr = vim.api.nvim_create_buf(false, true)
   buffers[#buffers + 1] = bufnr
@@ -105,7 +110,7 @@ end)
 
 it("does not authorize a protected registry tool shadow through Lua or a name grant", function()
   ctx = session()
-  registry.define(definition("tool.registry_define"), { scope = ctx.bufnr })
+  registry.define(trusted_tool("tool.registry_define", "lua"), { scope = ctx.bufnr })
   registry.grant(ctx.bufnr, "cap:lua")
   registry.set_active_scope(ctx.bufnr)
   registry.grant(ctx.bufnr, registry.tool_grant_key("registry_define"))
@@ -133,7 +138,7 @@ it("denies exec-only definitions and invocation without running their bodies", f
   registry.grant(ctx.bufnr, "cap:exec")
   check(gate("registry_define", definition()) == false, "exec does not grant definition")
   check(_G.extension_compiled == 0, "denied definition has no compile side effects")
-  registry.define(definition(), { scope = ctx.bufnr })
+  registry.define(trusted_tool(nil, "lua"), { scope = ctx.bufnr })
   check(gate("extension_probe", {}) == false, "exec does not grant invocation")
   check(_G.extension_called == 0, "denied invocation has no side effects")
   check(#prompts == 2, "exec-only calls still prompt")
@@ -157,7 +162,7 @@ it("keeps global and protected definitions behind individual consent", function(
   execute("registry_define", requests[1])
   check(_G.extension_compiled == 1, "approved global definition executes")
   answer = 2
-  check(gate("extension_global", {}) == false, "unknown global tool cannot use Lua grant")
+  check(gate("extension_global", {}) == false, "global agent tool cannot use Lua grant")
   check(_G.extension_called == 0, "global invocation denial prevents body")
 end)
 
@@ -276,9 +281,9 @@ it("denies contextual global, protected, missing-input and shadowed registry def
     check(registry.gate_tool("registry_define", input, ctx) == false, "contextual protected/global request denied")
   end
   check(registry.gate_tool("registry_define", nil, ctx) == false, "contextual missing input denied")
-  registry.define(definition("tool.extension_global"), { scope = "global" })
+  registry.define(trusted_tool("tool.extension_global", "agent_tool"), { scope = "global" })
   check(registry.gate_tool("extension_global", {}, ctx) == false, "unclassified global identity denied")
-  registry.define(definition("tool.registry_define"), { scope = ctx.bufnr })
+  registry.define(trusted_tool("tool.registry_define", "lua"), { scope = ctx.bufnr })
   check(registry.gate_tool("registry_define", definition(), ctx) == false, "protected shadow does not inherit trusted definition classification")
   check(_G.extension_called == 0, "protected and global denied bodies never execute")
 end)

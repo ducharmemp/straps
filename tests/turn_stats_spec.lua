@@ -197,7 +197,7 @@ after_each(function()
 end)
 
 local function define_ping()
-  registry.define({ name = "tool.stats_ping", kind = "tool", source = [[return function() return "pong" end]] })
+  registry.define({ name = "tool.stats_ping", kind = "tool", capability = "agent_tool", source = [[return function() return "pong" end]] })
 end
 
 local function define_waiting_confirm()
@@ -257,7 +257,7 @@ end)
 
 it("a real run's seconds count tool time and subtract only this turn's wait growth", function()
   registry.define({ name = "hook.confirm", kind = "hook", source = [[return function() return true end]] })
-  registry.define({ name = "tool.stats_slow", kind = "tool", source = [[return function(input, ctx)
+  registry.define({ name = "tool.stats_slow", kind = "tool", capability = "agent_tool", source = [[return function(input, ctx)
     return ctx.await(function(done) vim.defer_fn(function() done("slow") end, 1600) end)
   end]] })
   _G.straps_stats_calls = 0
@@ -409,7 +409,7 @@ end)
 
 it("a released wait clears ◆ while the run continues", function()
   _G.straps_stats_wake = nil
-  registry.define({ name = "tool.stats_sleep", kind = "tool", source = [[return function(input, ctx)
+  registry.define({ name = "tool.stats_sleep", kind = "tool", capability = "agent_tool", source = [[return function(input, ctx)
     return ctx.await(function(done) _G.straps_stats_wake = done end)
   end]] })
   registry.define({ name = "hook.confirm", kind = "hook", source = [[return function() return true end]] })
@@ -499,7 +499,7 @@ end)
 
 it("a stalled turn stores no stats", function()
   define_waiting_confirm()
-  registry.define({ name = "tool.stats_fail", kind = "tool", source = [[return function() error("broken", 0) end]] })
+  registry.define({ name = "tool.stats_fail", kind = "tool", capability = "agent_tool", source = [[return function() error("broken", 0) end]] })
   _G.straps_stats_calls = 0
   registry.define({ name = "fn.provider", kind = "fn", source = [=[return function()
     _G.straps_stats_calls = _G.straps_stats_calls + 1

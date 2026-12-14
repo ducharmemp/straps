@@ -127,8 +127,16 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes)
     assert(n <= max and not (p.body.tools and next(p.body.tools)) and vim.deep_equal(summary_body, p.body), "rollover: unsafe summary dispatch")
   end
   local response = registry.call("fn.provider", summary, isolated)
-  validate()
-  local lines = successor(bufnr, snap, humans, handoff(response))
+  local retry = validate(true) == false
+  local text = handoff(response)
+  if retry then
+    assert((state.draft_text(bufnr) or "") == "", "rollover: draft changed")
+    local current = assert(store.capture(bufnr))
+    current.tick, current.modified, current.ctime = snap.tick, snap.modified, snap.ctime
+    assert(vim.deep_equal(current, snap), "rollover: source changed during summary")
+    return nil, nil, true
+  end
+  local lines = successor(bufnr, snap, humans, text)
   local parsed = parse_candidate(lines, humans)
   assert(parsed.system == state.parse(bufnr).system, "rollover: successor system changed")
   local candidate = vim.tbl_extend("force", {}, req, { messages = parsed.messages })

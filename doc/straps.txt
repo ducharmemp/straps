@@ -447,8 +447,9 @@ integration or live calibration.
 			Grant capability categories to the current session so the
 			matching tool calls run without a confirm prompt (session
 			buffers only). `:StrapsAuto edit,exec` grants those
-			categories; `all` grants every grantable one. With Snacks available, no argument opens a
-			multi-select picker with current grants selected. Tab
+			categories; `all` includes `agent_tool`. With Snacks,
+			no argument opens a multi-select picker with current
+			grants selected. Tab
 			toggles categories; Enter replaces the category grants
 			with the selection (empty clears them); Esc cancels.
 			Without Snacks, no argument reports the current grants.
@@ -693,8 +694,9 @@ reaches a busy parent this way, without the
 "steering queued" toast a message you typed produces. Each queued entry records
 its source: `user` (you), `harness` (a notice), or `agent` (`send_message`).
 Any queued entry ends a `spawn_wait` early, so a waiting agent reads it at
-once. Steering you send, and any run you start, re-arms |watch_agent| wakes
-for that session.
+once; `fanout` (|straps-fanout|) ignores queued entries, and the agent reads
+them after `fanout` returns. Steering you send, and any run you start, re-arms
+|watch_agent| wakes for that session.
 
 Progress. While a run is active a virtual-text indicator on the last line
 (to the right of the header, when that line is one) shows the phase, elapsed time, stream liveness and the stop/steer hints. The
@@ -811,10 +813,11 @@ directory of the window that made the request, so a |:tcd| in another tab
 does not invalidate it; once that window closes, the current window's
 directory is compared.
 
-Temporary limitation: a `spawn_wait` deadline keeps counting while a child
-waits on a deferred review, so the deadline can expire and stop the child
-mid-review. Decide its requests promptly, or ask the agent to pass a larger
-`timeout_ms` when it spawns the child.
+Temporary limitation: a `spawn_wait` or `fanout` deadline keeps counting while
+a child waits on a deferred review, so the deadline can expire and stop the
+child mid-review. Decide its requests promptly, or ask the agent to pass a
+larger `timeout_ms` when it spawns the child. `fanout` workers are always
+gated children (default `allow = { "edit" }`) and never wait on a review.
 
 With `permission_review = "modal"`, a confirmation prompts with |confirm()|
 and contextual consent opens its split when the request arrives, except a
@@ -946,10 +949,14 @@ watch_wake_limit	(number) 20. How many times |watch_agent| events may
 			appended without starting a run.
 max_spawn_depth		(number) 1. How deep subagents nest: 1 lets a
 			top-level session spawn children that cannot spawn;
-			2 lets children spawn grandchildren; 0 hides `spawn`
-			everywhere. Clamped to [0, 6] by |fn.spawn_depth_limit|.
+			2 lets children spawn grandchildren; 0 hides `spawn`,
+			`spawn_wait` and `fanout` everywhere. Clamped to
+			[0, 6] by |fn.spawn_depth_limit|.
 			See |straps-subagents| for the permission ceiling a
 			nested spawner is under.
+max_fanout		(number) 10. How many files `fanout` works on at
+			once. Clamped to [1, 32] by |fn.fanout_limit|. See
+			|straps-fanout|.
 max_subprocesses	(number|nil) nil -> 2 * CPU count. How many
 			straps-launched subprocesses (`bash`, `run_in_terminal`,
 			`run_quickfix`, `grep`, `fetch_url`) may run at once across every
@@ -1073,7 +1080,8 @@ log_file		(string|nil) nil (off). Structured JSONL event log; see
 layers			(table) { editor = true, openai = true }. Which
 			default registration groups |straps.setup()| performs.
 			`editor` gates the LSP/tree-sitter tool set
-			(lua/straps/editor.lua); `openai` gates the OpenAI
+			(lua/straps/editor.lua) and `fanout`, which works
+			from the editor layer's findings list; `openai` gates the OpenAI
 			backend fns (`fn.openai_api_key`, `fn.provider_openai`,
 			and the ChatGPT and Codex login fns `fn.openai_oauth_*`,
 			`fn.openai_codex_*`, `fn.openai_device_id`).
@@ -1146,11 +1154,29 @@ flag keeps the batch serial even when `read` is true. Unflagged custom tools
 stay serial. Neither flag grants permission. Use `ctx.await` for operations
 that wait; a blocking Lua call still blocks Neovim.
 
+						*straps-tool-permissions*
+When you define a tool with `registry.define`, supply exactly one field:
+
+  `capability`           A core category (see |fn.capability|) or a custom
+                         category that `fn.capability()` lists in the target
+                         scope when you register the tool.
+  `capability_resolver`  A string naming one of four rules for classifying
+                         the call by its arguments:
+                         `indexed_edit`       Check for an index.
+                         `undo_edit`          Check history mode.
+                         `transcript_excise`  Check for blocks or a range.
+                         `registry_define`    Check the definition request.
+
+For example, add `capability = "read"` to a tool that lists buffers. Check
+its declaration with `:StrapsEdit tool.NAME`. The scheduling flag `read = true`
+grants no permission. The agent tool `registry_define` accepts neither field.
+
 						*registry.get* *registry.bind*
 What you get back. `registry.get(name)` returns a read-only COPY of the
-entry's public fields (`name, kind, doc, input_schema, capability, read, write, source,
-version, seq, scope`) — never the compiled function, and never the stored
-table, so writes to it change nothing. To chain onto a previous definition
+entry's public fields (`name, kind, doc, input_schema, capability,
+capability_resolver, read, write, source, version, seq, scope`). The copy
+omits the compiled function. Changes to the copy leave the stored table
+intact. To chain onto a previous definition
 (the |fn.capability| example under |straps-auto|), capture it with
 `registry.bind(name)`, which returns the compiled function resolved now.
 `bind` refuses `tool.*`: tools run only through `registry.call`, which passes
@@ -1206,7 +1232,8 @@ Presentation & interaction:
 
 Self-extension & orchestration:
 	registry_list, registry_get, registry_define, skill, eval_lua,
-	spawn, spawn_wait (|straps-subagents|), agents
+	spawn, spawn_wait (|straps-subagents|), fanout
+	(|straps-fanout|), agents
 	(|straps-multiplayer|), send_message (|straps-send-message-tool|),
 	watch_agent, unwatch_agent (|straps-watch-agent-tool|),
 	transcript_excise
@@ -1343,6 +1370,8 @@ hook.confirm(name, input, ctx, call_id?) -> allowed, reason, source
 		the review float shows the diff above the fields;
 		|:StrapsInspect| or `i` in the review float opens it
 		in a split. Decide with `gy` or |:StrapsPermission|.
+		Directory grants cover `write_file`, `edit_file` and
+		`patch_file` when |fn.capability| returns `edit`.
 		"Always all edits" (`editfiles:*`) covers every |fn.capability|
 		`edit` call, including bulk_replace, rename_symbol, format,
 		move_file(s), undo_edit and code_action with an index; those
@@ -1475,8 +1504,9 @@ hook.on_run_end.notify_parent(ctx, reason)
 		one-line notice to its parent session, so the parent can keep
 		working instead of blocking in `spawn_wait`. See
 		|straps-subagents|. Silent for an ordinary run, a child the
-		user stopped, a child a running `spawn_wait` holds (the claim
-		ends when the wait returns, so later runs notify), and when
+		user stopped, a child a running `spawn_wait` or `fanout`
+		holds (the claim ends when the wait returns, so later runs
+		notify), and when
 		`spawn_notify` is false. Text comes from |fn.spawn_notice|.
 
 					*hook.on_run_end.reply_refs*
@@ -1544,8 +1574,16 @@ fn.spawn_notice({child}, {reason})
 fn.spawn_depth_limit()
 		The effective subagent nesting limit: `max_spawn_depth`
 		clamped to [0, 6]. `spawn` refuses at this depth and
-		|fn.build_tools| hides `spawn`/`spawn_wait` there, so the
-		two agree. Redefine to compute the limit another way.
+		|fn.build_tools| hides `spawn`, `spawn_wait` and `fanout`
+		there, so the two agree. Redefine to compute the limit
+		another way.
+						*fn.fanout_limit*
+fn.fanout_limit()
+		How many files `fanout` works on at once: `max_fanout`
+		clamped to [1, 32]. Redefine to compute the limit another
+		way. `fanout` calls it before starting any worker; if it
+		raises, the call errors and no worker runs. See
+		|straps-fanout|.
 						*hook.on_turn_start*
 hook.on_turn_start(ctx, turn)
 		Called at the top of every turn, after queued steering drains
@@ -1815,18 +1853,17 @@ fn.capability(name, input) -> category
 				Classify a tool call into a permission category:
 				`read` (auto-allowed), `edit`, `delete`, `exec`,
 				`lua`, `net`, `define`, `spawn` (spawn, spawn_wait,
-				send_message, watch_agent and unwatch_agent), or
-				`agent_tool` (an unknown global tool). Session tools
-				without trusted `capability` metadata use `lua`,
-				except a shadow of `tool.registry_define`, which
-				remains `define`. See |straps-auto| for definitions.
-				Called with no arguments it returns the grantable list
-				({edit, delete, exec, lua, net, spawn}); `read`
-				needs no grant, and `define`/`agent_tool` are never
-				grantable. |hook.confirm|, |fn.readonly_policy|,
-				|:StrapsAuto|, and subagent `allow` all read it, so
-				redefine it to add a custom category. See
-				|straps-auto|.
+				send_message, watch_agent, unwatch_agent and
+				fanout), or
+				`agent_tool` (see |straps-auto|).
+				See |straps-tool-permissions| for declarations
+				and |straps-auto| for agent definitions.
+				With no arguments it returns the categories
+				`spawn` accepts in `allow`: {edit, delete,
+				exec, lua, net, spawn}. Session grants add
+				`agent_tool`. `read` needs no grant. No grant
+				covers `define`. See |straps-auto| for custom
+				categories.
 						*fn.readonly_policy*
 fn.readonly_policy(name, input) -> boolean
 				A thin wrapper: `fn.capability(name, input) ==
@@ -1896,9 +1933,14 @@ AUTOMATIC TRANSCRIPT ROLLOVER~
 
 Straps checks the estimated request size before sending a file-backed session
 request. At 80% of the active route and model's usable input allowance, Straps
-makes one tool-free provider request to summarize the whole transcript. The
-summary request can incur provider charges. Unknown allowances skip rollover.
-There is no user setting for the threshold.
+requests a tool-free summary of the whole transcript. Each summary request can
+incur provider charges. Unknown allowances skip rollover. There is no user
+setting for the threshold.
+
+If steering arrives during summarization, Straps discards the stale summary
+and retries with the new messages up to three times per turn. A fourth
+interruption stops the run and leaves the new messages queued. Straps also
+stops if the saved transcript changed or the composer contains a new draft.
 
 An unsubmitted draft defers rollover while the ordinary request still fits.
 If it no longer fits, submit or clear the draft before continuing. Rollover
@@ -2373,7 +2415,8 @@ lands" is the default shape, and `spawn_wait` in the same turn as `spawn` is
 for when the child's answer is the next step; `spawn_wait` on a child that
 already finished returns at once. The notice never carries the child's answer
 text: the point of a subagent is that its context stays its own. An active
-`spawn_wait` silences the child's notice. Collecting a frozen call report
+`spawn_wait` silences the child's notice, and so does `fanout` for its
+workers. Collecting a frozen call report
 preserves queued notices. A child the user stopped is silent, and
 `spawn_notify = false` turns the whole thing off.
 
@@ -2412,6 +2455,72 @@ result says so. A gated child that was not granted `spawn` sees no `spawn`
 tool. An ungated session (the user's permission review or |:StrapsAuto| is its
 gate) is under no ceiling. |:StrapsStop| on a session stops every running
 descendant.
+
+FANOUT							*straps-fanout*
+
+`fanout` runs one subagent (a worker) per entry of the session's findings list,
+every worker on the same model, and returns when all of them end. The agent
+fills the findings list first with `set_findings`, one entry per job, each
+entry's text an exact instruction for that line. A worker sees only the shared
+`instruction`, the entry's path:line and the entry's text.
+
+Parameters:
+	model		(required) The provider's model id for every worker.
+	provider, effort, tools, delegation, timeout_ms
+			Passed to every `spawn` unchanged. Without
+			`provider` or `effort`, a worker inherits the
+			session's, as with `spawn`.
+	instruction	Shared context put before every entry's task.
+	allow		The workers' grants, as in `spawn`. Default
+			`{ "edit" }`. Workers are always gated children:
+			with the default they read, edit files, and
+			message the parent; other calls are denied.
+	entries		1-based indices into the findings list to run.
+			Default all. A value that is not an index errors
+			before any worker starts; duplicates run once.
+			Entries run in findings-list order, whatever
+			order `entries` lists them in.
+
+Entries in one file run one after another: the next entry starts only after
+the previous worker has ended, even after a timeout. Each worker receives the
+line where its entry is now, after earlier workers' edits moved it. Different files
+run at the same time, up to |fn.fanout_limit| files (`max_fanout`, default
+10). A file waits only for a free slot, never for another file's entries to
+finish. The first entry's worker starts alone, so
+a provider disclosure prompt appears once; if that worker cannot start, no
+worker runs and the call fails. A later worker that cannot start is reported
+as `error` (the spawn raised) or `not started` (spawn returned no handle),
+and that file's next entry runs. `fanout` reads the worker's buffer from the
+stock `spawn` result line, "subagent started — buffer N"; a redefined
+`tool.spawn` must keep that line.
+
+Entries are skipped when the entry has no buffer, an invalid or unnamed
+buffer, empty text, a straps session buffer, no line, or a line past the end
+of the buffer. A buffer unloaded after `set_findings` is loaded again and its
+entries run. If the findings list is replaced while `fanout` runs, an entry
+whose buffer or text no longer matches is reported as `findings list replaced`
+and starts no worker.
+
+A message for the session waits until `fanout` returns; workers' completion
+notices are silenced as with `spawn_wait`. With the stock |hook.confirm|,
+`fanout` asks once per call; "always this tool" or a `spawn` grant removes the
+prompt. A custom `hook.confirm` sees `fanout` and then one `spawn` per worker
+while `spawn` is the stock tool. |:StrapsStop| on the session stops every
+running worker. An entry whose worker had already timed out or ended reports
+that (`timed out (stopped)`, `finished` or `ended: <reason>`); every other
+unfinished entry is reported as `cancelled`, as is a worker stopped on its
+own.
+
+The result lists each entry's status (`finished`, `timed out (stopped)`,
+`error`, `cancelled`, `ended: <reason>` (the worker's run ended as "error",
+"stalled", "max_turns" or "blank", or "unknown" when the worker recorded no
+reason), `not started`, `skipped: <reason>`, or `findings list replaced`),
+its worker's
+buffer and final answer, and then the indices of the entries that did not
+finish, to pass as `entries` to a second `fanout`, for example with a stronger
+model. Skipped and replaced entries are left out of that list, because running
+them again would skip them again. Worker session buffers stay loaded, as with `spawn`.
+|StrapsFanout| reports each entry's progress.
 
 |:StrapsAgents| opens the agent dashboard. Loaded sessions retain their
 parent/child tree when a run finishes. Saved transcripts appear separately.
@@ -2504,7 +2613,8 @@ send_message	Tool. Send a message to another session in this Neovim:
 		session the block lands after any text the user had typed in
 		the trailing prompt. In the `spawn` permission category
 		(|fn.capability|). Stock `send_message`, `spawn_wait`, and
-		`spawn` skip ordinary confirmation. Custom confirmation
+		`spawn` skip ordinary confirmation; `fanout` asks once per
+		call. Custom confirmation
 		vetoes still apply. `spawn` asks once per parent session per
 		resolved provider route other than the parent’s current
 		route before sharing the child’s task and metadata.
@@ -2567,27 +2677,33 @@ but disk, where the only signal is a file changing underneath you.
 
 Auto mode grants whole permission categories so the matching tool calls run
 without a confirm prompt. |fn.capability| classifies every call into a
-category. The grantable categories are `edit`, `delete`, `exec`, `lua`, `net`,
-and `spawn`. The `read` category is always auto-allowed. The `define` and
-`agent_tool` categories are never grantable.
+category. |:Straps| and |:StrapsAuto| accept and complete `edit`, `delete`,
+`exec`, `lua`, `net`, `spawn` and `agent_tool`. The |:StrapsAuto| picker offers
+those categories. `all` grants every session category. Straps allows `read`
+without a grant. No grant covers `define`.
+
+`:StrapsAuto agent_tool` lets the session call `message_app`, `ask_app` and
+global tools an agent defines without a prompt. The grant also lets the
+session excise transcript blocks. Listing blocks with `transcript_excise`
+uses `read`. Defining global tools requires confirmation.
 
 The `lua` category also covers structurally valid session-local
-`registry_define` requests for tools, hooks, and functions, plus calls to
-session-scoped tools without explicit trusted capability metadata. The grant
-covers their later revisions. Session skill definitions use `read`, although
-they mutate the session registry. Direct global definitions, malformed or
-unclassified definition requests, and protected definitions use `define`.
+`registry_define` requests for tools, hooks and functions. Straps assigns
+`lua` to session tools an agent defines, including tools it restores on
+resume. A `lua` grant covers their later revisions. Session skill definitions
+use `read` even though they change the registry. Direct global definitions,
+malformed or unclassified requests and protected definitions use `define`.
 Protected names are `hook.confirm`, `fn.capability`, `fn.readonly_policy`,
-`tool.registry_define`, `hook.guard`, and `hook.guard.*`. A session shadow of
-`tool.registry_define` remains `define` when invoked. These direct requests
-require confirmation, with no blanket "Always this tool" approval or
-registry_define tool-name grant bypass. Unknown global tools remain
-`agent_tool`. Manual combined define-and-use approval is deferred.
+`tool.registry_define`, `hook.guard`, and `hook.guard.*`. Protected definitions
+require confirmation with no blanket "Always this tool" approval or
+registry_define tool-name grant bypass. Global tools an agent defines use
+`agent_tool` even when they replace an existing tool. Calls to an agent's
+replacement of `tool.registry_define` use `define` in both scopes.
 
 These rules classify dispatched direct requests. Arbitrary Lua retains
 Neovim process privileges; the rules do not sandbox it. Contextual dispatch
-retains ancestor ceiling checks and definition identities. Transcript
-excision permissions are unchanged.
+retains ancestor ceiling checks and definition identities.
+
 Grant categories to the current session with |:StrapsAuto|: >vim
 	:StrapsAuto edit,exec   " allow edits and shell commands
 	:StrapsAuto             " choose grants with Snacks, else report grants
@@ -2607,8 +2723,8 @@ path-unrestricted: an `edit` grant covers every path, including a trusted
 
 For finer-grained policy, redefine |fn.capability|. The redefinition must
 classify the calls you want into a new category AND add that category to the
-grantable list it returns with no arguments — |:StrapsAuto| and `allow`
-validate against that list. For example, classify git-only `bash` as a `vcs`
+list it returns with no arguments. Both session commands and `spawn`'s `allow`
+accept custom categories from that list. For example, classify git-only `bash` as a `vcs`
 category, add `vcs` to the grantable list, then `:StrapsAuto vcs` grants it. >lua
 	require("straps.registry").define{
 	  name = "fn.capability", kind = "fn",
@@ -2689,6 +2805,7 @@ b:straps_run_reason	The last observed run-ending reason: "ok",
 Straps fires these |User| autocmds from its own modules, not through
 registry hooks, so redefining `hook.on_run_start`, `hook.on_run_end` or any
 other hook does not silence the run events or |StrapsSessionClosed|;
+|StrapsFanout| comes from `tool.fanout`;
 |StrapsBlocked| and |StrapsUnblocked| depend on the prompt calling
 `attention.wait`, as described below. Each callback receives the fields below
 in `args.data`. The loop fires the run events for every run it admits, except
@@ -2731,6 +2848,20 @@ StrapsSessionClosed	The session buffer was unloaded or wiped, and
 			`:edit!` and a `:bunload` followed by a reload in
 			the same tick fire nothing. The session's last
 			|StrapsRunEnd| can come before or after it.
+						*StrapsFanout*
+StrapsFanout		A |straps-fanout| entry changed status.
+			`data = { bufnr, index, status, child }`: `bufnr`
+			is the calling session, `index` the findings
+			entry, `child` the worker buffer once it exists.
+			An entry whose worker spawns fires "started" and
+			later its final status. A skipped, replaced or
+			unstarted entry, and an entry cancelled before
+			its worker spawned, fires only its final status.
+			A stop ends every unfinished entry whose worker
+			was still running, or never spawned, with
+			"cancelled". Final statuses are the result's
+			statuses of |straps-fanout|. `tool.fanout` fires
+			it, so redefining `tool.fanout` silences it.
 
 |StrapsBlocked| and |StrapsUnblocked| come from the waits that the built-in
 permission, consent and question prompts record through `straps.attention`;

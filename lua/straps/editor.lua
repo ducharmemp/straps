@@ -734,6 +734,7 @@ function M.register()
   define({
     name = "tool.diagnostics",
     kind = "tool",
+    capability = "read",
     doc = "Report Neovim diagnostics (LSP/linter warnings and errors). With"
       .. " `path`, loads that file's buffer and returns its diagnostics; without"
       .. " a path, returns diagnostics across all loaded file buffers. Each"
@@ -824,6 +825,7 @@ end
   define({
     name = "tool.diagnostic_at",
     kind = "tool",
+    capability = "read",
     doc = "Report diagnostics covering a specific file position. Returns matching"
       .. " diagnostics as file:line:col: SEVERITY message [source], or a clear"
       .. " no-diagnostic message. Use before code_action when fixing a specific"
@@ -865,6 +867,7 @@ end
   define({
     name = "tool.diagnostic_next",
     kind = "tool",
+    capability = "read",
     doc = "Find the next or previous diagnostic in a file relative to a position."
       .. " Returns one location as file:line:col: SEVERITY message [source]."
       .. " Parameters: path, line, col; direction ('next' default or 'prev');"
@@ -924,6 +927,7 @@ end
   define({
     name = "tool.fix_diagnostic",
     kind = "tool",
+    capability_resolver = "indexed_edit",
     doc = "List or apply code actions for the diagnostic at a file position."
       .. " Findings set by set_findings are not diagnostics for this tool."
       .. " Without index, it lists fixes for diagnostics covering the position"
@@ -1048,6 +1052,7 @@ end
     define({
       name = "tool." .. api_name,
       kind = "tool",
+      capability = "read",
       doc = label .. " for the symbol at a position via the attached LSP client"
         .. " (" .. method .. "). Returns target location(s) as 'file:line:col'."
         .. " With quickfix=true it also loads locations into this session's"
@@ -1093,6 +1098,7 @@ end
   define({
     name = "tool.lsp_status",
     kind = "tool",
+    capability = "read",
     doc = "Report whether Neovim LSP clients are attached/enabled for a file."
       .. " Loads the file's buffer, waits briefly for clients to attach, and lists"
       .. " each client name/id plus whether it supports common navigation methods."
@@ -1140,6 +1146,7 @@ end
   define({
     name = "tool.definition",
     kind = "tool",
+    capability = "read",
     doc = "Go to the definition of the symbol at a position, using the attached"
       .. " LSP client (textDocument/definition). Returns the target location(s)"
       .. " as 'file:line:col'. If no LSP client is attached, falls back to a tags"
@@ -1184,6 +1191,7 @@ end
   define({
     name = "tool.references",
     kind = "tool",
+    capability = "read",
     doc = "Find all references to the symbol at a position via the attached LSP"
       .. " client (textDocument/references, including the declaration). Returns a"
       .. " deduped, sorted list of 'file:line:col'. If no LSP client is attached,"
@@ -1227,6 +1235,7 @@ end
   define({
     name = "tool.tree_sitter_status",
     kind = "tool",
+    capability = "read",
     doc = "Report whether tree-sitter can parse a file: detected filetype, mapped"
       .. " language, parser availability, root node type, and top-level child count."
       .. " Read-only. Parameters: path (required).",
@@ -1262,6 +1271,7 @@ end
   define({
     name = "tool.node_at",
     kind = "tool",
+    capability = "read",
     doc = "Inspect the tree-sitter node at a file position. Returns the smallest"
       .. " named node, its range, parent chain, and capped source text. Read-only."
       .. " Parameters: path, line, col; max_text_bytes optional (default 500, max 5000).",
@@ -1307,6 +1317,7 @@ end
   define({
     name = "tool.read_node",
     kind = "tool",
+    capability = "read",
     doc = "Read source for the tree-sitter node at a position, optionally climbing"
       .. " to an ancestor type (for example function_declaration or class_definition)."
       .. " Returns numbered lines like read_file. Read-only. Parameters: path, line,"
@@ -1413,6 +1424,7 @@ end
   define({
     name = "tool.read_findings",
     kind = "tool",
+    capability = "read",
     doc = "Read the code around search hits in one call. For each location, returns the innermost enclosing"
       .. " function, method or class (the units tool.symbols lists) with 1-based line numbers like read_file;"
       .. " a hit outside any unit, in a unit longer than 200 lines, or in a file without a tree-sitter parser"
@@ -1569,6 +1581,7 @@ end
   define({
     name = "tool.symbols",
     kind = "tool",
+    capability = "read",
     doc = "Produce a document outline for a file: its functions, methods,"
       .. " classes and similar constructs at every nesting depth (nested"
       .. " functions and methods included). Prefers tree-sitter, so it"
@@ -1636,6 +1649,7 @@ end
   define({
     name = "tool.read_symbol",
     kind = "tool",
+    capability = "read",
     doc = "Read the source text of a named symbol (function, method, class, ...)"
       .. " from a file using tree-sitter — a targeted read instead of the whole"
       .. " file. Returns the symbol's lines with 1-based line numbers, like"
@@ -1710,6 +1724,7 @@ end
   define({
     name = "tool.hover",
     kind = "tool",
+    capability = "read",
     doc = "Type information and documentation for the symbol at a position,"
       .. " via the attached LSP client (textDocument/hover) — one call instead"
       .. " of a grep-and-read hunt when you just need a signature or type."
@@ -1757,6 +1772,7 @@ end
   define({
     name = "tool.workspace_symbols",
     kind = "tool",
+    capability = "read",
     doc = "Find a symbol project-wide by (partial) name via the LSP"
       .. " (workspace/symbol) — the step BEFORE definition/references when you"
       .. " do not yet know which file a symbol lives in. Returns one line per"
@@ -1838,6 +1854,7 @@ end
   define({
     name = "tool.rename_symbol",
     kind = "tool",
+    capability = "edit",
     doc = "Semantically rename the symbol at a position across the whole"
       .. " project via the LSP (textDocument/rename) — unlike bulk_replace it"
       .. " renames the SYMBOL, not the text, so same-named identifiers of other"
@@ -1902,6 +1919,7 @@ end
   define({
     name = "tool.move_file",
     kind = "tool",
+    capability = "edit",
     doc = "Move/rename a file on disk. If a language server is attached to"
       .. " it and supports workspace/willRenameFiles, the server is asked"
       .. " FIRST for a WorkspaceEdit fixing up references elsewhere (e.g."
@@ -2011,6 +2029,7 @@ end
   define({
     name = "tool.move_files",
     kind = "tool",
+    capability = "edit",
     doc = "Bulk version of move_file: move/rename several files in one call."
       .. " The WHOLE batch is validated first (every source exists, every"
       .. " destination is free, no path used as both a source and a"
@@ -2215,6 +2234,7 @@ end
   define({
     name = "tool.delete_file",
     kind = "tool",
+    capability = "delete",
     doc = "Delete a file from disk. UNLIKE write_file/edit_file/move_file,"
       .. " this is NOT undo-tree reversible — there is no buffer undo for"
       .. " 'the file is gone'; recovery is whatever the user's own backup or"
@@ -2325,6 +2345,7 @@ end
   define({
     name = "tool.delete_files",
     kind = "tool",
+    capability = "delete",
     doc = "Bulk version of delete_file: delete several files in one call."
       .. " UNLIKE write_file/edit_file/move_file, deletion is NOT undo-tree"
       .. " reversible. The WHOLE batch is validated first (every path"
@@ -2521,6 +2542,7 @@ end
   define({
     name = "tool.code_action",
     kind = "tool",
+    capability_resolver = "indexed_edit",
     doc = "LSP code actions (quick-fixes, auto-imports, refactors) at a"
       .. " position. Without index: LIST the available actions, numbered — this"
       .. " is read-only and auto-allowed. With index=N: APPLY the Nth action"
@@ -2635,6 +2657,7 @@ end
   define({
     name = "tool.format",
     kind = "tool",
+    capability = "edit",
     doc = "Format a file (or a line range of it) with the attached LSP"
       .. " server's formatter (textDocument/formatting or rangeFormatting,"
       .. " async), through the file's buffer — the result lands in"
@@ -2728,6 +2751,7 @@ end
   define({
     name = "tool.context",
     kind = "tool",
+    capability = "read",
     doc = "What is the user looking at right now? Reports every window (the"
       .. " focused one first) with its file, cursor position and visible line"
       .. " range; the last visual selection in the user's file (with its text);"
@@ -2804,6 +2828,7 @@ end
   define({
     name = "tool.show_user",
     kind = "tool",
+    capability = "read",
     doc = "Point the user's editor at a location: show the file in a"
       .. " non-session window (reusing one that already shows it, else a new"
       .. " split), move that window's cursor there (setting a jumplist entry),"
@@ -2890,6 +2915,7 @@ end
   define({
     name = "tool.help_search",
     kind = "tool",
+    capability = "read",
     doc = "Search Neovim's :help (every doc/tags on the runtimepath, plugins"
       .. " included) by tag substring. Returns the matching tag names plus an"
       .. " excerpt of the best match's help section — use it to look up vim/"
@@ -2971,6 +2997,7 @@ end
   define({
     name = "tool.ask_user",
     kind = "tool",
+    capability = "read",
     doc = "Ask the user a question INLINE in the session transcript: the"
       .. " question and numbered options render as virtual lines under the"
       .. " last assistant block, so the conversation above stays visible. Use"
@@ -3039,6 +3066,7 @@ end
   define({
     name = "tool.undo_edit",
     kind = "tool",
+    capability_resolver = "undo_edit",
     doc = "Surgically undo changes in a file through Vim's native undo tree —"
       .. " no git/jj involved. Every straps edit is its own undo block, so a"
       .. " single edit reverts cleanly; and because the tree is read back from"
@@ -3324,6 +3352,7 @@ end
   define({
     name = "tool.show_diff",
     kind = "tool",
+    capability = "read",
     doc = "Show the user a diff in a real side-by-side diff split (Vim's"
       .. " :diffthis, so hunks are highlighted natively) — two versions of"
       .. " something to compare, not prose describing the change. Two modes:"
@@ -3441,6 +3470,7 @@ end
   define({
     name = "tool.show_buffer",
     kind = "tool",
+    capability = "read",
     doc = "Show the user generated or extracted content in a filetype'd scratch"
       .. " split — a report, a table, a data extract, sample code — so it"
       .. " arrives syntax-highlighted and searchable in their editor instead of"
@@ -3507,6 +3537,7 @@ end
   define({
     name = "tool.set_findings",
     kind = "tool",
+    capability = "read",
     doc = "Load a list of locations into this session's findings list (the"
       .. " session window's location list when on-screen, else the session's"
       .. " private store) and open it, and mark each location with an INFO"

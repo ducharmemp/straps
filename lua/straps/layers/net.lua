@@ -13,6 +13,7 @@ function M.register()
   define({
     name = "tool.fetch_url",
     kind = "tool",
+    capability = "net",
     doc = "Fetch an http(s) URL with curl using a timeout and byte cap. It sends"
       .. " no cookies or credentials. Hostnames are resolved first and internal"
       .. " addresses are refused. Use for"

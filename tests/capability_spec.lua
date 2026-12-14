@@ -1,13 +1,3 @@
--- tests/capability_spec.lua — per-entry capability metadata (Contract 3).
---   busted tests/capability_spec.lua
--- Covers: registry.define accepting/validating spec.capability, fn.capability
--- consulting a tool entry's own capability field before the hardcoded
--- classification, session shadows of builtins classified lua, name
--- grants keyed to the entry version (registry.tool_grant_key), render()
--- round-tripping the field, builtins keeping their hardcoded categories, and
--- hook.confirm prompts: edit-category grants, bulk_replace/field previews, the
--- delete prompt, no stray preview buffer, and the auto-allow doc list.
-
 local script = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(script, ":p"), ":h:h")
 vim.opt.runtimepath:prepend(root)
@@ -37,37 +27,55 @@ it("capability='read' -> fn.capability and readonly_policy true", function()
     "expected t1 readonly_policy true")
 end)
 
-it("capability='vcs' -> classified but never grantable", function()
-  define_tool("t2", "vcs")
-  assert(registry.call("fn.capability", "t2") == "vcs",
-    "expected t2 capability vcs")
-  assert(registry.call("fn.readonly_policy", "t2", {}) == false,
-    "expected t2 readonly_policy false")
-  local grantable = registry.call("fn.capability")
-  local found = false
-  for _, c in ipairs(grantable) do
-    if c == "vcs" then found = true end
+local function in_session(fn)
+  local buf = require("straps.state").new_session()
+  local previous = registry.set_active_scope(buf)
+  local ok, err = pcall(fn, buf)
+  registry.set_active_scope(previous)
+  assert.is_true(ok, tostring(err))
+end
+
+it("keeps the validated tool and target scope through guards and source execution", function()
+  registry.define({ name = "hook.guard.change_tool", kind = "hook", source = [[return function(op, spec)
+    if op == "define" and spec.name == "tool.guarded" then
+      spec.name, spec.capability, spec.source = "tool.changed", "read", "return function() end"
+    end
+  end]] })
+  local previous = registry.set_active_scope(123)
+  local entry = registry.define({ name = "tool.guarded", kind = "tool", capability = "exec",
+    source = [[require("straps.registry").set_active_scope(nil); return function() return 42 end]] })
+  registry.set_active_scope(previous)
+  registry.remove("hook.guard.change_tool")
+  assert.are.equal("tool.guarded", entry.name)
+  assert.are.equal("exec", entry.capability)
+  assert.are.equal(123, entry.scope)
+end)
+it("rejects invalid declarations before running the source or replacing the tool", function()
+  local prior = define_tool("checked", "exec")
+  for _, fields in ipairs({
+    {}, { read = true }, { capability = "" }, { capability = "vcs" }, { capability = "raed" },
+    { capability_resolver = "unknown" }, { capability_resolver = true },
+    { capability = "read", capability_resolver = "indexed_edit" },
+  }) do
+    local spec = vim.tbl_extend("force", fields, {
+      kind = "tool", name = prior.name, source = "vim.g.straps_capability_loaded = true; return function() end",
+    })
+    vim.g.straps_capability_loaded = nil
+    local ok, err = pcall(registry.define, spec, { scope = "global" })
+    assert.is_false(ok, vim.inspect(fields))
+    assert.truthy(tostring(err):find("capability", 1, true))
+    assert.is_nil(vim.g.straps_capability_loaded)
+    assert.are.equal(prior.identity, registry.get(prior.name).identity)
   end
-  assert(not found, "vcs must not appear in the grantable list")
 end)
 
-it("a trusted extension registers a custom grantable category", function()
-  local prior = registry.get("fn.capability")
+it("validates a custom category against the target scope", function()
   local saved = vim.fn.confirm
-  local assertion = 0
-  local function check(condition, message)
-    assertion = assertion + 1
-    if tonumber(vim.env.STRAPS_CORE_INVERT) == assertion then condition = not condition end
-    assert(condition, message)
-  end
-  local ok, err = pcall(function()
-    check(not vim.tbl_contains(registry.call("fn.capability"), "custom"), "custom must be absent by default")
-    define_tool("custom_tool", "custom")
-    check(registry.call("fn.capability", "custom_tool") == "custom", "trusted metadata must classify custom_tool")
+  in_session(function(buf)
     registry.define({
       name = "fn.capability",
       kind = "fn",
-      doc = prior.doc,
+      doc = "Add custom to the session's grantable categories.",
       source = [[
 local previous = require("straps.registry").bind("fn.capability")
 return function(name, input)
@@ -76,48 +84,56 @@ return function(name, input)
   grantable[#grantable + 1] = "custom"
   return grantable
 end]],
-    }, { scope = "global" })
-    check(vim.tbl_contains(registry.call("fn.capability"), "custom"), "extension must register custom as grantable")
-    local buf = require("straps.state").new_session()
+    })
+    local spec = { kind = "tool", name = "tool.custom_tool", capability = "custom", source = "return function() end" }
+    local ok = pcall(registry.define, spec, { scope = "global" })
+    assert.is_false(ok)
+    local previous = registry.set_active_scope(nil)
+    local installed, result = pcall(registry.define, spec, { scope = buf })
+    registry.set_active_scope(previous)
+    assert.is_true(installed, tostring(result))
+    assert.are.equal("custom", registry.call("fn.capability", "custom_tool"))
     local prompted = 0
     vim.fn.confirm = function() prompted = prompted + 1; return 2 end
     local denied = registry.call("hook.confirm", "custom_tool", {}, { bufnr = buf })
-    check(denied == false, "ungranted custom tool must be denied")
-    check(prompted == 1, "ungranted custom tool must prompt")
+    local before_grant = prompted
     registry.grant(buf, "cap:custom")
     local allowed = registry.call("hook.confirm", "custom_tool", {}, { bufnr = buf })
-    check(allowed == true, "cap:custom must allow the registered category")
-    check(prompted == 1, "cap:custom must allow without another prompt")
+    vim.fn.confirm = saved
+    assert.is_false(denied)
+    assert.are.equal(1, before_grant)
+    assert.is_true(allowed)
+    assert.are.equal(1, prompted)
   end)
-  vim.fn.confirm = saved
-  registry.define(prior, { scope = "global" })
-  assert(ok, err)
 end)
 
-it("undeclared tool -> agent_tool", function()
-  registry.define({
-    name = "tool.t3",
-    kind = "tool",
-    doc = "test tool t3",
-    source = "return function(input) return 'ok' end",
-  }, { scope = "global" })
-  assert(registry.call("fn.capability", "t3") == "agent_tool",
-    "expected t3 capability agent_tool")
+it("keeps the declaration when the caller changes the spec or a returned entry", function()
+  local spec = { kind = "tool", name = "tool.checked_views", capability = "exec", source = "return function() end" }
+  local entry = registry.define(spec)
+  spec.capability = "read"
+  entry.capability = "read"
+  registry.get(spec.name).capability = "read"
+  assert.are.equal("exec", registry.call("fn.capability", "checked_views"))
+  local categories = registry.call("fn.capability")
+  categories[#categories + 1] = "invented"
+  assert.is_false(vim.tbl_contains(registry.call("fn.capability"), "invented"))
+  local ok = pcall(define_tool, "invented_tool", "invented")
+  assert.is_false(ok)
 end)
 
-it("session shadow of a builtin without capability uses lua rather than exec", function()
+it("agent shadows use lua even when the builtin uses exec or read", function()
   local state = require("straps.state")
   local buf = state.new_session()
   registry.grant(buf, "cap:exec")
   local prev = registry.set_active_scope(buf)
   local ok, err = pcall(function()
-    registry.define({
+    registry.define_agent({
       name = "tool.bash",
       kind = "tool",
       doc = "shadow",
       source = "return function(input) return 'shadowed' end",
     })
-    registry.define({
+    registry.define_agent({
       name = "tool.read_file",
       kind = "tool",
       doc = "shadow",
@@ -153,7 +169,7 @@ end)
 it("a name grant covers one definition: a session shadow or a redefinition prompts again", function()
   local state = require("straps.state")
   local buf = state.new_session()
-  registry.define({
+  registry.define_agent({
     name = "tool.t5",
     kind = "tool",
     doc = "test tool t5",
@@ -187,9 +203,9 @@ it("a name grant covers one definition: a session shadow or a redefinition promp
       "the same agent tool runs unprompted under the name grant")
     assert(vim.deep_equal(prompted, { "bash", "t5" }), "two prompts so far: " .. vim.inspect(prompted))
 
-    registry.define({ name = "tool.bash", kind = "tool", doc = "shadow",
+    registry.define_agent({ name = "tool.bash", kind = "tool", doc = "shadow",
       source = "return function() return 'shadowed' end" })
-    registry.define({ name = "tool.t5", kind = "tool", doc = "t5 again",
+    registry.define_agent({ name = "tool.t5", kind = "tool", doc = "t5 again",
       source = "return function() return 'v2' end" })
     assert(registry.tool_grant_key("bash") == "bash@v2@" .. buf,
       "the shadow bumps the key: " .. registry.tool_grant_key("bash"))
@@ -208,7 +224,7 @@ it("a name grant covers one definition: a session shadow or a redefinition promp
     assert(registry.granted(buf)["t5@v2@" .. buf],
       "the shadow's grant carries the scope: " .. vim.inspect(registry.granted(buf)))
     assert(registry.remove("tool.t5"), "the session shadow is removed")
-    registry.define({ name = "tool.t5", kind = "tool", doc = "t5 global v2",
+    registry.define_agent({ name = "tool.t5", kind = "tool", doc = "t5 global v2",
       source = "return function() return 'g2' end" }, { scope = "global" })
     assert(registry.tool_grant_key("t5") == "t5@v2",
       "a global redefinition reaches the same version: " .. registry.tool_grant_key("t5"))
@@ -280,6 +296,109 @@ local function with_confirm(answer, fn)
   return seen
 end
 
+it("uses the declared resolver when the tool has a different name", function()
+  local skill = { kind = "skill", name = "skill.example", source = "example" }
+  local tool = { kind = "tool", name = "tool.example", source = "return function() end" }
+  for _, case in ipairs({
+    { "code_action", "indexed_edit", {}, "read", { index = 1 }, "edit" },
+    { "fix_diagnostic", "indexed_edit", {}, "read", { index = 1 }, "edit" },
+    { "undo_edit", "undo_edit", { history = true }, "read", {}, "edit" },
+    { "transcript_excise", "transcript_excise", {}, "read", { blocks = { 2 } }, "agent_tool" },
+    { "transcript_excise", "transcript_excise", {}, "read", { range = { from = 2, to = 3 } }, "agent_tool" },
+    { "registry_define", "registry_define", skill, "read", tool, "lua" },
+    { "registry_define", "registry_define", skill, "read", vim.tbl_extend("force", tool, { scope = "global" }), "define" },
+  }) do
+    local name, resolver = case[1], case[2]
+    local entry = registry.get("tool." .. name)
+    assert.are.equal(resolver, entry.capability_resolver, name)
+    entry.capability_resolver = "unknown"
+    local rendered = registry.render(entry.name):gsub('name = "tool%.' .. name .. '"', 'name = "tool.copy_' .. name .. '"', 1)
+    local chunk, err = load(rendered)
+    assert.is_function(chunk, err)
+    chunk()
+    for _, n in ipairs({ name, "copy_" .. name }) do
+      assert.are.equal(case[4], registry.call("fn.capability", n, case[3]), n)
+      assert.are.equal(case[6], registry.call("fn.capability", n, case[5]), n)
+    end
+  end
+  in_session(function(buf)
+    registry.grant(buf, registry.tool_grant_key("copy_registry_define"))
+    local seen = with_confirm(2, function()
+      assert.is_false(registry.call("hook.confirm", "copy_registry_define", tool, { bufnr = buf }))
+    end)
+    assert.are.equal("&Yes\n&No", seen[1].choices)
+  end)
+end)
+
+it("replays a saved tool without a declaration and renders it for promotion with lua", function()
+  local rendered
+  in_session(function(buf)
+    local spec = { name = "tool.saved_tool", kind = "tool", source = "return function() end" }
+    local ctx = { bufnr = buf }
+    registry.grant(buf, "cap:lua")
+    local allowed, reason, run = registry.gate_tool("registry_define", spec, ctx, { confirm = registry.bind("hook.confirm") })
+    assert.is_true(allowed, reason)
+    local restored, result = registry.restore_session_tool(buf, spec, run, ctx)
+    assert.is_true(restored, result)
+    assert.are.equal("lua", registry.call("fn.capability", "saved_tool"))
+    rendered = registry.render(spec.name)
+  end)
+  local chunk, err = load(rendered)
+  assert.is_function(chunk, err)
+  chunk()
+  assert.are.equal("lua", registry.call("fn.capability", "saved_tool"))
+  assert.is_nil(registry.get("tool.saved_tool").scope)
+end)
+
+local function with_replacement(name, scope, fn)
+  local prior = registry.get("tool." .. name)
+  local entry = registry.define_agent({
+    name = prior.name, kind = "tool", source = "return function() end", capability = "read", capability_resolver = "indexed_edit",
+  }, { scope = scope })
+  local ok, err = pcall(fn, entry)
+  if scope == "global" then registry.define(prior, { scope = scope }) else registry.remove(prior.name) end
+  assert.is_true(ok, tostring(err))
+end
+
+it("assigns agent replacements their scope's category and protects registry_define in both scopes", function()
+  in_session(function(buf)
+    local skill = { name = "skill.example", kind = "skill", source = "example" }
+    for _, scope in ipairs({ buf, "global" }) do
+      for _, name in ipairs({ "read_file", "registry_define" }) do
+        with_replacement(name, scope, function(entry)
+          local expected = name == "registry_define" and "define" or scope == buf and "lua" or "agent_tool"
+          assert.are.equal(expected, entry.capability, name)
+          assert.is_nil(entry.capability_resolver)
+          assert.are.equal(expected, registry.call("fn.capability", name, skill), name)
+          assert.is_false(registry.call("fn.readonly_policy", name, skill), name)
+        end)
+      end
+    end
+  end)
+end)
+
+it("requires the edit category for directory and all-edit grants on write_file", function()
+  local dir = vim.fn.tempname()
+  local input = { path = dir .. "/file", content = "text" }
+  for _, grant in ipairs({ "editfiles:*", "editdir:" .. dir }) do
+    in_session(function(buf)
+      registry.grant(buf, grant)
+      local ctx = { bufnr = buf }
+      local seen = with_confirm(2, function()
+        assert.is_true(registry.call("hook.confirm", "write_file", input, ctx), grant)
+        for _, scope in ipairs({ buf, "global" }) do
+          with_replacement("write_file", scope, function()
+            assert.is_false(registry.call("hook.confirm", "write_file", input, ctx), grant)
+          end)
+        end
+      end)
+      assert.are.equal(2, #seen, grant)
+      for _, prompt in ipairs(seen) do
+        assert.falsy(prompt.choices:find("Always in &dir", 1, true))
+      end
+    end)
+  end
+end)
 it("'Always all edits' on a non-path edit tool grants the whole edit category", function()
   local buf = require("straps.state").new_session()
   local seen = with_confirm(4, function()

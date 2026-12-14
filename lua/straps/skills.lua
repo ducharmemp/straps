@@ -67,6 +67,10 @@ Straps fires these User autocmds; each callback receives the listed fields in ar
 - StrapsBlocked {bufnr, kind}. The session started waiting on the user; kind is permission, consent or question.
 - StrapsUnblocked {bufnr}. The session stopped waiting on the user.
 - StrapsSessionClosed {bufnr}. The session buffer was unloaded or wiped and stayed so.
+- StrapsFanout {bufnr, index, status, child}. A fanout entry changed status. An entry whose worker spawns fires started
+  and later its final status; other entries fire only the final status: finished, timed out (stopped), error,
+  cancelled, ended: <run reason>, not started, skipped: <reason>, or findings list replaced. bufnr is the calling session, index the findings entry, child the worker buffer once it exists.
+  tool.fanout fires it, so redefining tool.fanout silences it.
 
 Straps fires the run events and StrapsSessionClosed directly, so redefining a hook does not silence them. StrapsBlocked
 fires when attention.wait, which the built-in permission, consent and question prompts call, records a wait while none

@@ -5,7 +5,7 @@ package.path = root .. "/lua/?.lua;" .. package.path
 
 local registry, controller, ctx, family, epoch, assessed, invalidated, consumed
 local function define(name, source)
-  return registry.define({ name = "tool." .. name, kind = "tool", input_schema = { nested = { value = 1 } },
+  return registry.define({ name = "tool." .. name, kind = "tool", capability = "agent_tool", input_schema = { nested = { value = 1 } },
     source = source or "return function(input) return input.value end" })
 end
 local function setup(assess, consume)
@@ -288,7 +288,7 @@ it("rejects definition replacement and scope shadowing", function()
   define("sample")
   denied_run(run, "definition changed")
   local _, _, shadowed = gate()
-  registry.define({ name = "tool.sample", kind = "tool", source = "return function() return 99 end" }, { scope = 1 })
+  registry.define({ name = "tool.sample", kind = "tool", capability = "lua", source = "return function() return 99 end" }, { scope = 1 })
   denied_run(shadowed, "definition changed")
 end)
 
@@ -543,13 +543,13 @@ end)
 
 it("binds specific grants to caller-scoped definition identities", function()
   setup()
-  local scoped = registry.define({ name = "tool.sample", kind = "tool", source = "return function() return 19 end" }, { scope = 1 })
+  local scoped = registry.define({ name = "tool.sample", kind = "tool", capability = "lua", source = "return function() return 19 end" }, { scope = 1 })
   controller.install_ceiling(2, { parent = 1, allow = { "sample" } }, 1)
   registry.ensure_scope(2, 1)
   ctx = { bufnr = 2 }
   controller.begin_family(ctx)
   assert.is_true(gate())
-  local replacement = registry.define({ name = "tool.sample", kind = "tool", source = "return function() end" }, { scope = 2 })
+  local replacement = registry.define({ name = "tool.sample", kind = "tool", capability = "lua", source = "return function() end" }, { scope = 2 })
   assert.is_true(replacement.identity > scoped.identity)
   assert.is_false(gate())
 end)
@@ -632,7 +632,7 @@ it("rejects child creation after cancellation, redefinition and from another too
   ok, prepared = replaced(ctx)
   assert.is_true(ok)
   assert.is_false(prepared)
-  registry.define({ name = "tool.spawn", kind = "tool",
+  registry.define({ name = "tool.spawn", kind = "tool", capability = "lua",
     source = "return function(input) return _G.authorization_test_child(input) end" }, { scope = 1 })
   mode = "cancel"
   local _, _, cancelled = gate("spawn", { task = "bounded" })
@@ -656,7 +656,7 @@ it("installs spawn child ceilings before returning and grants no raw-name replac
   ctx = { bufnr = 2 }
   controller.begin_family(ctx)
   assert.is_true(gate())
-  registry.define({ name = "tool.sample", kind = "tool", source = "return function() end" }, { scope = 2 })
+  registry.define({ name = "tool.sample", kind = "tool", capability = "lua", source = "return function() end" }, { scope = 2 })
   assert.is_false(gate())
   _G.authorization_test_child = nil
 end)

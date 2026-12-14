@@ -175,7 +175,8 @@ local function merged_entries()
   return out
 end
 
-local COPY_FIELDS = { "name", "kind", "doc", "input_schema", "capability", "segment_break", "read", "write", "source", "version", "seq", "scope", "identity" }
+local COPY_FIELDS = { "name", "kind", "doc", "input_schema", "capability", "capability_resolver", "segment_break", "read", "write",
+  "source", "version", "seq", "scope", "identity" }
 
 local function view(e)
   if not e then return nil end
@@ -301,6 +302,31 @@ local function update_tools(owner)
 end
 -- ------------------------------------------------------------------- define
 
+local function registered_category(scope, category)
+  if require("straps.extension_policy").core_category(category) then return true end
+  local classifier = resolve_in(scope, "fn.capability")
+  if not classifier or category == "" then return false end
+  local previous = active
+  active = scope
+  local ok, categories = pcall(classifier.fn)
+  active = previous
+  return ok and type(categories) == "table" and vim.islist(categories) and vim.tbl_contains(categories, category)
+end
+
+local function tool_policy(spec, origin, scope)
+  local policy = require("straps.extension_policy")
+  if origin then return policy.tool_category({ name = spec.name, scope = scope }) end
+  local prefix = "straps.registry.define: " .. spec.name .. ": "
+  local category, resolver = spec.capability, spec.capability_resolver
+  if (category == nil) == (resolver == nil) then error(prefix .. "declare exactly one of capability or capability_resolver", 0) end
+  if resolver ~= nil then
+    if not policy.resolver(resolver) then error(prefix .. "unknown capability_resolver " .. tostring(resolver), 0) end
+  elseif not registered_category(scope, category) then
+    error(prefix .. "unknown capability " .. category, 0)
+  end
+  return category, resolver
+end
+
 --- Define (or redefine) an entry. Raises on invalid spec or bad source; the
 --- previous entry, if any, is left untouched on failure.
 --- Scope targeting (opts.scope):
@@ -356,7 +382,14 @@ local function define(spec, opts, origin, owner, replay)
     end
   end
 
-  local block = run_guards("define", spec, opts)
+  local scope_buf
+  if not guard and scope_opt ~= "global" then scope_buf = type(scope_opt) == "number" and scope_opt or active end
+  local category, resolver
+  if spec.kind == "tool" then
+    spec = vim.deepcopy(spec)
+    category, resolver = tool_policy(spec, origin, scope_buf)
+  end
+  local block = run_guards("define", spec.kind == "tool" and vim.deepcopy(spec) or spec, opts)
   if block then error(block, 0) end
   if replay and (not vim.deep_equal(replay.spec, spec) or scope_opt ~= nil or owner ~= active) then
     error("session tool replay definition differs from saved spec", 0)
@@ -385,16 +418,7 @@ local function define(spec, opts, origin, owner, replay)
     end
   end
 
-  -- Pick the target entries table from opts.scope / the active scope.
-  local target, scope_buf
-  if guard then
-    target, scope_buf = guards, nil
-  elseif scope_opt == "global" or (scope_opt == nil and active == nil) then
-    target, scope_buf = entries, nil
-  else
-    scope_buf = (type(scope_opt) == "number") and scope_opt or active
-    target = ensure_scope(scope_buf).entries
-  end
+  local target = guard and guards or (scope_buf and ensure_scope(scope_buf).entries or entries)
 
   -- Version/seq build on whatever this define REPLACES OR SHADOWS: the
   -- entry already in the target scope, else the one visible through the
@@ -416,7 +440,8 @@ local function define(spec, opts, origin, owner, replay)
     doc = spec.doc,
     input_schema = vim.deepcopy(spec.input_schema),
     source = spec.source,
-    capability = spec.capability,
+    capability = category,
+    capability_resolver = resolver,
     segment_break = spec.segment_break,
     read = spec.read,
     write = spec.write,
@@ -1308,6 +1333,8 @@ function M.render(name)
   end
   if e.capability ~= nil then
     parts[#parts + 1] = ("  capability = %q,"):format(e.capability)
+  elseif e.capability_resolver ~= nil then
+    parts[#parts + 1] = ("  capability_resolver = %q,"):format(e.capability_resolver)
   end
   if e.segment_break ~= nil then
     parts[#parts + 1] = ("  segment_break = %s,"):format(tostring(e.segment_break))
@@ -1321,9 +1348,8 @@ function M.render(name)
 end
 
 --- Every GLOBAL entry (guards included) rendered and concatenated; executing
---- the result restores the global registry. Ordered by seq so a restore
---- re-registers entries in the original order — preserving the append-only
---- tool ordering across sessions. Session overlays are deliberately excluded:
+--- the result restores the global registry. Preserve the append-only tool
+--- ordering across sessions. Session overlays are deliberately excluded:
 --- they are ephemeral by design (persist one with render() into .straps.lua).
 --- Guard entries replay only before the freeze (i.e. from the global corpus).
 function M.dump()
@@ -1341,6 +1367,23 @@ function M.dump()
   table.sort(names, function(a, b)
     return seq_of(a) < seq_of(b)
   end)
+  local policy = require("straps.extension_policy")
+  local classifier = entries["fn.capability"]
+  local deferred = {}
+  if classifier then
+    local ordered = {}
+    for _, name in ipairs(names) do
+      local entry = entries[name] or guards[name]
+      if entry.kind == "tool" and entry.seq < classifier.seq
+        and (#deferred > 0 or (entry.capability and not policy.core_category(entry.capability))) then
+        deferred[#deferred + 1] = name
+      else
+        ordered[#ordered + 1] = name
+        if entry == classifier then vim.list_extend(ordered, deferred) end
+      end
+    end
+    names = ordered
+  end
   local parts = {}
   for _, name in ipairs(names) do
     -- Render from the global entry directly (render() resolves scoped).

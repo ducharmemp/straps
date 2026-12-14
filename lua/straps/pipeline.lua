@@ -408,7 +408,7 @@ local function advertised(name, bufnr)
   pcall(function() depth = vim.b[bufnr].straps_spawn_depth end)
   pcall(function() parent = vim.b[bufnr].straps_parent end)
   if type(filter) == "table" and #filter > 0 and not vim.tbl_contains(filter, name) then return false end
-  if name == "spawn" or name == "spawn_wait" then
+  if name == "spawn" or name == "spawn_wait" or name == "fanout" then
     local grants = reg.granted(bufnr)
     local max_depth = reg.try_call("fn.spawn_depth_limit") or 1
     if (depth or 0) >= max_depth or (grants["spawn:gated"] == true and not grants["cap:spawn"]) then return false end

@@ -15,7 +15,7 @@ it("retains rejected decision families across stop in the same task and epoch", 
     contextual = assert(loadstring(source:sub(1, first - 1) .. 'if reason == "stopped" then consent.retire_session(stamp.session_id, reason)' .. source:sub(last + 1)))()
   else contextual = require("straps.contextual") end
   local adapters, adoption, screens = {}, nil, {}
-  registry.define({ name = "tool.sample", kind = "tool", source = "return function() return true end" })
+  registry.define({ name = "tool.sample", kind = "tool", capability = "agent_tool", source = "return function() return true end" })
   local fields = { "outcome", "mode", "targets", "effects", "constraints", "reserved_decisions", "latitude", "unresolved_scope" }
   local config = {
     enabled = true, disclosure = { approved = true },

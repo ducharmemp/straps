@@ -205,7 +205,7 @@ end)
 it("the loop appends the note to every request's system, tracking a mid-run switch", function()
   registry.define({ name = "hook.confirm", kind = "hook",
     doc = "test: allow everything", source = "return function() return true end" })
-  registry.define({ name = "tool.noop", kind = "tool", doc = "test: no-op",
+  registry.define({ name = "tool.noop", kind = "tool", capability = "agent_tool", doc = "test: no-op",
     input_schema = { type = "object", properties = vim.empty_dict() },
     source = "return function() return 'ok' end" })
   _G.straps_test_systems = {}

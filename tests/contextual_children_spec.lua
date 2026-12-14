@@ -26,7 +26,7 @@ before_each(function()
   registry.define({ name = "fn.system_prompt", kind = "fn", source = 'return function() return "PROMPT" end' })
   registry.define({ name = "fn.spawn_depth_limit", kind = "fn", source = 'return function() return 4 end' })
   registry.define({ name = "fn.capability", kind = "fn", source = 'return function(name) if name then return "edit" end return {"edit","spawn"} end' })
-  registry.define({ name = "tool.write", kind = "tool", source = 'return function() _G.child_write_body = (_G.child_write_body or 0) + 1 end' })
+  registry.define({ name = "tool.write", kind = "tool", capability = "edit", source = 'return function() _G.child_write_body = (_G.child_write_body or 0) + 1 end' })
   controller = registry.setup_authorization({ assess = function() return { decision = "allow" } end,
     execution_stamp = function(b) return { session = b } end, validate_stamp = function() return true end })
   controller.classify_ceiling(registry.get("tool.spawn").identity, "spawn")
@@ -133,7 +133,7 @@ end)
 
 it("rejects forged family and different exact call before allocation", function()
   assert.has_error(function() bridge.spawn({ task = "work" }, { bufnr = parent }, function() allocated = allocated + 1 end) end)
-  registry.define({ name = "tool.spawn", kind = "tool", source = [[return function(input, ctx)
+  registry.define({ name = "tool.spawn", kind = "tool", capability = "spawn", source = [[return function(input, ctx)
     return require("straps.contextual_children").spawn({ task = "changed" }, ctx, function() error("body executed") end)
   end]] })
   assert.is_false(run({ task = "work" }))
@@ -169,7 +169,7 @@ for _, fails in ipairs({ false, true }) do
         return "depth refusal"
       end)
     end
-    registry.define({ name = "tool.spawn", kind = "tool", source = "return function(input, context) return _G.child_noallocation(input, context) end" })
+    registry.define({ name = "tool.spawn", kind = "tool", capability = "spawn", source = "return function(input, context) return _G.child_noallocation(input, context) end" })
     local ok, result = run()
     assert.equals(not fails, ok)
     assert.matches(fails and "before construction" or "depth refusal", result)

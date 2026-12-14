@@ -167,7 +167,7 @@ straps.config.log_file = tmp .. "/events.log"
 straps.config.cache_ttl = "1h"
 -- Alphabetically FIRST, registered LAST: proves build_tools uses
 -- registration order (append-only, cache-stable), not names() order.
-registry.define({ name = "tool.aaa_first_alphabetically", kind = "tool",
+registry.define({ name = "tool.aaa_first_alphabetically", kind = "tool", capability = "agent_tool",
   doc = "ordering canary", source = [[return function() return "ok" end]] })
 local bufnr, text = run_session("run echo via bash")
 
@@ -987,7 +987,7 @@ end)
 -- batched-tools path end to end.
 local bufc, textc
 step(function()
-  registry.define({ name = "tool.echo_tag", kind = "tool", doc = "echo the tag",
+  registry.define({ name = "tool.echo_tag", kind = "tool", capability = "agent_tool", doc = "echo the tag",
     source = [[return function(input) return "tag-" .. tostring(input.tag) end]] })
   vim.fn.mkdir(tmp .. "/chunky", "p")
   write_exec(tmp .. "/chunky/curl", ([[#!/usr/bin/env bash

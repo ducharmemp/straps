@@ -23,99 +23,21 @@ function M.register()
       .. " read (view/list, always auto-allowed), edit (file writes), delete"
       .. " (not undo-reversible, its own category), exec (shell), lua (eval_lua and session executable extensions),"
       .. " net (fetch_url), define (global, protected or unclassified definitions; never grantable),"
-      .. " spawn (subagents, send_message and watch_agent), and agent_tool"
-      .. " (unknown global tools and operations requiring confirmation; never grantable). Session skills use read. Called with no args it"
-      .. " returns the array of GRANTABLE categories { edit, delete, exec, lua,"
-      .. " net, spawn }. Redefine it to add custom categories — e.g. classify"
-      .. " bash inputs matching ^git%s into a \"vcs\" category. A tool.* entry's"
-      .. " own capability field (settable only via registry.define, not"
-      .. " tool.registry_define) takes precedence except for registry_define and protected session shadows.",
+      .. " spawn (subagents, fanout, send_message, watch_agent and unwatch_agent), and agent_tool"
+      .. " (message_app, ask_app, transcript excision changes and global tools an agent defines). Session skills use read."
+      .. " With no arguments it returns the categories spawn accepts in allow: { edit, delete, exec, lua, net, spawn }."
+      .. " :Straps and :StrapsAuto add agent_tool to that list for session grants, including all."
+      .. " Redefine it to add custom categories — e.g. classify"
+      .. " bash inputs matching ^git%s into a \"vcs\" category. Trusted tools declare capability or capability_resolver.",
     source = [==[
 return function(name, input)
-  local grantable = { "edit", "delete", "exec", "lua", "net", "spawn" }
-  if name == nil then return grantable end
-
-  -- Entries may declare their own category (set only via trusted definition
-  -- paths — registry.define from config/.straps.lua; tool.registry_define
-  -- deliberately does not accept the field, so an agent-defined tool cannot
-  -- self-declare "read").
-  local e = require("straps.registry").get("tool." .. tostring(name))
-  local extensions = require("straps.extension_policy")
-  if e and e.scope ~= nil and extensions.protected(e.name) then return "define" end
-  if name == "registry_define" then return extensions.definition_category(input) end
-  if e and type(e.capability) == "string" then return e.capability end
-  if e and e.scope ~= nil then return extensions.tool_category(e) end
-
-  local read = {
-    read_file = true, glob = true, tree = true, path_info = true, grep = true,
-    registry_list = true, registry_get = true, skill = true,
-    -- editor-native read-only tools (straps.editor)
-    diagnostics = true, diagnostic_at = true, diagnostic_next = true,
-    lsp_status = true,
-    declaration = true, definition = true, type_definition = true,
-    implementation = true, references = true,
-    symbols = true, read_symbol = true, tree_sitter_status = true, node_at = true,
-    read_node = true, read_findings = true, hover = true,
-    workspace_symbols = true, context = true, show_user = true,
-    help_search = true,
-    -- agents only lists other sessions' buffer-local state; it changes nothing.
-    agents = true,
-    -- models reads the configured catalog (no network, no writes).
-    models = true,
-    show_diff = true, show_buffer = true, show_terminal = true, set_findings = true,
-    capture = true, pipe = true,
-    -- ask_user IS user interaction; gating it behind a confirm dialog would
-    -- be asking permission to ask a question.
-    ask_user = true,
-  }
-  if read[name] then return "read" end
-
-  -- code_action / fix_diagnostic without an index only LIST available actions
-  -- (read-only); applying one (index set) is a write.
-  if name == "code_action" or name == "fix_diagnostic" then
-    if type(input) ~= "table" or input.index == nil then return "read" end
-    return "edit"
-  end
-
-  -- undo_edit with history=true only lists the undo states (read-only); an
-  -- actual undo is a buffer+file change.
-  if name == "undo_edit" then
-    if type(input) == "table" and input.history == true then return "read" end
-    return "edit"
-  end
-
-  -- transcript_excise with no blocks/range only lists the transcript's blocks
-  -- (read-only); an actual excision rewrites the transcript, which is the most
-  -- consequential write in the system and always prompts (the "agent_tool"
-  -- fallthrough below, never grantable).
-  if name == "transcript_excise" and type(input) == "table"
-    and input.blocks == nil and input.range == nil then
-    return "read"
-  end
-
-  local edit = {
-    write_file = true, edit_file = true, patch_file = true, bulk_replace = true,
-    format = true, rename_symbol = true, move_file = true, move_files = true,
-  }
-  if edit[name] then return "edit" end
-
-  -- Deletion is not undo-reversible, so it is its own category.
-  if name == "delete_file" or name == "delete_files" then return "delete" end
-
-  if name == "bash" or name == "run_in_terminal" or name == "run_quickfix" then
-    return "exec"
-  end
-  if name == "eval_lua" then return "lua" end
-  if name == "fetch_url" then return "net" end
-  -- send_message writes into another agent's session, and a watch can start
-  -- this session's run: the same blast-radius class as starting one, so they
-  -- share the spawn grant.
-  if name == "spawn" or name == "spawn_wait" or name == "send_message"
-    or name == "watch_agent" or name == "unwatch_agent" then
-    return "spawn"
-  end
-
-  return "agent_tool"
+  local policy = require("straps.extension_policy")
+  if name == nil then return policy.grantable() end
+  local entry = require("straps.registry").get("tool." .. tostring(name))
+  if not entry then return "agent_tool" end
+  if entry.scope ~= nil and policy.protected(entry.name) then return "define" end
+  if entry.capability then return entry.capability end
+  return policy.resolver(entry.capability_resolver)(input)
 end
 ]==],
   })
@@ -222,11 +144,12 @@ return function(name, input, ctx, call_id)
   end
 
   local path_scoped = { write_file = true, edit_file = true, patch_file = true }
-  local is_edit = path_scoped[name] and type(input) == "table" and type(input.path) == "string"
   local category = require("straps.registry").try_call("fn.capability", name, input)
+  local is_edit = category == "edit" and path_scoped[name] and type(input) == "table" and type(input.path) == "string"
   local is_edit_cap = category == "edit" and not is_edit
   local is_delete = category == "delete"
-  local is_definition = name == "registry_define" or category == "define"
+  local entry = registry.get("tool." .. name)
+  local is_definition = name == "registry_define" or category == "define" or (entry and entry.capability_resolver == "registry_define")
 
   local function parent_dir(path)
     local p = vim.fn.fnamemodify(path, ":p:h")

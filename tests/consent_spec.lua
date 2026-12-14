@@ -293,7 +293,7 @@ it("reopens only a fresh trusted real gate and preserves other rejected families
   local stamp = { session_id = "reopen-session", task_id = "reopen-task", epoch = 1, task_revision = 1 }
   local boundary, choice, trusted, change = "rejected-a", "reject", false, nil
   local assessment
-  local definition = { name = "tool.reopen_probe", kind = "tool", source = "return function() return 'executed' end" }
+  local definition = { name = "tool.reopen_probe", kind = "tool", capability = "agent_tool", source = "return function() return 'executed' end" }
   registry.define(definition)
   core = registry.setup_authorization({
     execution_stamp = function() return vim.deepcopy(stamp) end,
@@ -364,7 +364,7 @@ it("binds real registry execution handles and consumes only in final closure", f
   local registry = require("straps.registry")
   local core, connector, consumptions, last_handle = nil, nil, 0, nil
   local stamp = { session_id = "real-session", task_id = "real-task", epoch = 1 }
-  registry.define({ name = "tool.consent_probe", kind = "tool", source = "return function() return 'executed' end" })
+  registry.define({ name = "tool.consent_probe", kind = "tool", capability = "agent_tool", source = "return function() return 'executed' end" })
   core = registry.setup_authorization({
     execution_stamp = function() return vim.deepcopy(stamp) end,
     validate_stamp = function(_, binding) return vim.deep_equal(binding, stamp) end,

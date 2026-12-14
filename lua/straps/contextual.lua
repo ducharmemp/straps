@@ -32,7 +32,7 @@ local function classify_defaults(registry, controller)
     edit = { "write_file", "edit_file", "patch_file", "bulk_replace", "format", "rename_symbol", "move_file", "move_files" },
     delete = { "delete_file", "delete_files" }, exec = { "bash", "run_in_terminal", "run_quickfix" },
     lua = { "eval_lua" }, net = { "fetch_url" },
-    spawn = { "spawn", "spawn_wait", "send_message", "watch_agent", "unwatch_agent" },
+    spawn = { "spawn", "spawn_wait", "send_message", "watch_agent", "unwatch_agent", "fanout" },
   }
   for category, names in pairs(groups) do
     for _, name in ipairs(names) do categories["tool." .. name] = category end

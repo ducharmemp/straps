@@ -147,7 +147,7 @@ it("a wait inside a parallel batch tool body fires StrapsBlocked", function()
 return function(input, ctx)
   if input.wait then _G.batch_release = require("straps.attention").wait(ctx, "question") end
   return "ok"
-end]], { read = true })
+end]], { capability = "read", read = true })
   define("fn.provider", "fn", [[
 return function(req, ctx)
   _G.batch_calls = _G.batch_calls + 1

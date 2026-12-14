@@ -650,7 +650,7 @@ return function()
   end
 
   -- Session shaping (set by tool.spawn on child sessions): an allow-list
-  -- filter, hiding spawn/spawn_wait entirely once the depth budget is
+  -- filter, hiding spawn/spawn_wait/fanout entirely once the depth budget is
   -- spent or the child's own gate would deny spawn (a gated child without
   -- the spawn category) — a tool the model cannot use should not be offered —
   -- and hiding ask_user from every subagent (straps_parent set): the parent
@@ -676,7 +676,7 @@ return function()
     if (depth or 0) >= max_depth or gate_denies_spawn then
       local kept = {}
       for _, t in ipairs(tools) do
-        if t.name ~= "spawn" and t.name ~= "spawn_wait" then kept[#kept + 1] = t end
+        if t.name ~= "spawn" and t.name ~= "spawn_wait" and t.name ~= "fanout" then kept[#kept + 1] = t end
       end
       tools = kept
     end
@@ -3446,6 +3446,16 @@ your tool calls and streamed text live as you work.
   chose when it matters.
 - Do not spawn for work a few of your own tool calls would cover; the
   child costs a whole session of round trips.]]
+    if require("straps.registry").get("tool.fanout") then
+      parts[#parts] = parts[#parts] .. [[
+
+- fanout runs many small, independent, exactly specified edits on a
+  cheaper model: put one entry per edit in the findings list with
+  set_findings, each entry's text a complete instruction for that line,
+  then call fanout{model=...}. Each worker sees only instruction, the
+  entry's path:line and its text. It returns every entry's status and
+  the entries to re-run, for example with a stronger model.]]
+    end
   end
 
   parts[#parts + 1] = [[# You are inside the user's editor
@@ -3605,9 +3615,11 @@ Permissions for registry_define:
   (:StrapsAuto) covers session tool, hook and fn definitions and calls.
   Without it, each definition prompts with Yes/No, and each call of the
   new tool prompts until the user picks Always this tool; a redefinition
-  prompts again. No grant covers the define category. A global tool with
-  a new name is agent_tool: a lua grant does not cover its calls, which
-  prompt with Yes/No/Always this tool.
+  prompts again. No grant covers the define category. Global tools you
+  define use agent_tool, including replacements. A lua grant does not
+  cover their calls. A session agent_tool grant (included in all) covers
+  those calls, message_app, ask_app and changes by transcript_excise.
+  Replacing tool.registry_define in either scope makes its calls use define.
 - A child spawned with allow={"lua"} may make session extensions; a
   readonly child may define session skills; allow={"registry_define"} is
   denied.

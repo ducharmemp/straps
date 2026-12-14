@@ -27,3 +27,13 @@ it("partial layers table: openai left unset stays ON (default true)", function()
   assert(registry.get("fn.openai_oauth_login"), "fn.openai_oauth_login should still be present")
   assert(registry.get("fn.openai_oauth_refresh"), "fn.openai_oauth_refresh should still be present")
 end)
+
+it("partial layers table: editor off, fanout absent from the tools and the prompt", function()
+  assert(registry.get("tool.fanout") == nil, "tool.fanout should be absent")
+  for _, t in ipairs(registry.call("fn.build_tools")) do
+    assert(t.name ~= "fanout", "fn.build_tools should not offer fanout")
+  end
+  local prompt = registry.call("fn.system_prompt_core")
+  assert(prompt:find("\n# Subagents\n", 1, true), "the # Subagents section should remain")
+  assert(not prompt:find("fanout", 1, true), "the prompt should not mention fanout")
+end)

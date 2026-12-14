@@ -7,7 +7,7 @@ require('straps').setup({ session_dir = dir, provider = 'anthropic', model = 'ch
   models = { { id = 'chain-fixture', context = 32000, max_output = 4096 } }, max_tokens = 4096, max_tool_result_bytes = 200000 })
 local state, loop, registry = require('straps.state'), require('straps.loop'), require('straps.registry')
 local api = vim.api
-local function define(name, kind, source) registry.define({ name = name, kind = kind, source = source }) end
+local function define(name, kind, source) registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, source = source }) end
 local function check(label, actual, expected)
   if vim.env.STRAPS_CHAIN_COUNTERFACTUAL == label then expected = { 'counterfactual', label } end
   assert(vim.deep_equal(actual, expected), label .. ': ' .. vim.inspect(actual):sub(1, 500))
@@ -47,7 +47,7 @@ local function fixture_session()
   return buf
 end
 
-local function exercise(steer_during_summary, empty_queue_during_summary)
+local function exercise(during_summary, empty_queue_during_summary)
   local buf = fixture_session()
   local original, latest = 'ORIGINAL HUMAN REQUEST', 'LATEST HUMAN STEERING'
   local sources = { 'FIRST FULL RESULT ' .. string.rep('a', 70000), 'SECOND FULL RESULT ' .. string.rep('b', 70000) }
@@ -75,7 +75,7 @@ local function exercise(steer_during_summary, empty_queue_during_summary)
       end
       vim.schedule(function()
         if n == 1 then send(buf, latest) end
-        if is_summary and steer_during_summary then send(buf, 'NEW STEER DURING SUMMARY') end
+        if is_summary and during_summary then during_summary(buf, #summary_inputs, part) end
         if is_summary and empty_queue_during_summary then vim.b[buf].straps_steering = {} end
         reply(opts, done, part)
       end)
@@ -86,12 +86,8 @@ local function exercise(steer_during_summary, empty_queue_during_summary)
   end)
   vim.system, _G.chain_record = system, nil
   assert(ok, err)
-  if steer_during_summary then
-    check('late-steer-stops-dispatch', calls, { 'main', 'summary' })
-    check('late-steer-no-successor', vim.fn.globpath(dir, '*.straps', false, true), paths)
-    check('late-steer-no-side-effect-replay', effects, { 1 })
-    check('late-steer-kept', vim.b[buf].straps_steering[1].text, 'NEW STEER DURING SUMMARY')
-    return
+  if during_summary then
+    return { buf = buf, calls = calls, paths = paths, effects = effects, requests = requests, inputs = summary_inputs, saved = saved }
   end
   if #calls ~= 5 then print('live transcript tail: ' .. table.concat(state.transcript_lines(buf), '\n'):sub(-1800)) end
   check('dispatch-order', calls, { 'main', 'summary', 'main', 'summary', 'main' })
@@ -122,7 +118,90 @@ local function exercise(steer_during_summary, empty_queue_during_summary)
 end
 
 it('rolls a live run twice with complete predecessors and one tool execution per call', function() exercise(false) end)
-it('keeps steering received during summary generation without dispatching the stale handoff', function() exercise(true) end)
+it('retries three human interruptions and accepts a harness interruption on the next turn', function()
+  local notice = '[straps] NEW NOTICE DURING SUMMARY'
+  local run = exercise(function(buf, i)
+    if i <= 3 then send(buf, 'NEW HUMAN STEER ' .. i) end
+    if i == 5 then loop.steer(buf, notice, { quiet = true, source = 'harness' }) end
+  end)
+  check('retry-order', run.calls, { 'main', 'summary', 'summary', 'summary', 'summary', 'main', 'summary', 'summary', 'main' })
+  check('retry-effects', run.effects, { 1, 2 })
+  check('retry-drained', vim.b[run.buf].straps_steering, nil)
+  check('retry-paths', vim.fn.sort(vim.fn.globpath(dir, '*.straps', false, true)), vim.fn.sort(vim.deepcopy(run.paths)))
+  for i = 1, 3 do
+    check('retry-human-input-' .. i, has(run.inputs[i + 1], 'NEW HUMAN STEER ' .. i), true)
+  end
+  check('retry-harness-input', has(run.inputs[6], notice), true)
+  for turn, summary in ipairs({ 4, 6 }) do
+    local messages = run.requests[turn + 1].messages
+    local human = vim.json.encode(messages[1].content)
+    check('retry-latest-' .. turn, has(human, 'NEW HUMAN STEER 3'), true)
+    check('retry-handoff-' .. turn, messages[2].content[1].text, 'Historical handoff:\nCHAIN-SUMMARY-' .. summary)
+    check('retry-archive-' .. turn, disk(run.paths[turn]), run.saved[summary])
+  end
+  check('retry-harness-source', has(vim.json.encode(run.requests[3].messages[1].content), notice), false)
+  check('retry-finished', has(disk(run.paths[3]), 'CHAIN-FINISHED'), true)
+end)
+
+it('runs first-turn hooks and tool restoration once across a retry', function()
+  local buf = fixture_session()
+  local tools = require('straps.session_tools')
+  local restore, hooks, system = tools.restore, registry.call_hooks, vim.system
+  local restores, starts, calls = 0, 0, 0
+  local ok, err = pcall(function()
+    tools.restore = function(...)
+      restores = restores + 1
+      return restore(...)
+    end
+    registry.call_hooks = function(name, ...)
+      if name == 'hook.on_turn_start' then starts = starts + 1 end
+      return hooks(name, ...)
+    end
+    vim.system = function(_, opts, done)
+      calls = calls + 1
+      vim.schedule(function()
+        if calls == 1 then send(buf, 'RETRY FIRST TURN') end
+        reply(opts, done, { type = 'text', text = 'ANSWER-' .. calls })
+      end)
+      return { kill = function() end }
+    end
+    require('straps.provenance').append(buf, 'history')
+    state.append(buf, 'assistant', nil, string.rep('a', 70000))
+    send(buf, 'first turn')
+    vim.wait(5000, function() return not loop.running(buf) end, 5)
+  end)
+  tools.restore, registry.call_hooks, vim.system = restore, hooks, system
+  if not ok then error(err) end
+  check('first-retry', has(table.concat(state.transcript_lines(buf), '\n'), 'ANSWER-3'), true)
+  check('first-restore', restores, 1)
+  check('first-start', starts, 1)
+end)
+
+for _, reason in ipairs({ 'limit', 'cancel', 'edit', 'saved', 'draft', 'invalid' }) do
+  it('keeps steering and stops rollover on ' .. reason, function()
+    local run = exercise(function(buf, i, part)
+      if i > 4 then return end
+      send(buf, 'PENDING STEER ' .. i)
+      if reason == 'cancel' then loop.stop(buf) end
+      if reason == 'edit' or reason == 'saved' then api.nvim_buf_set_lines(buf, 1, 2, false, { 'EDITED TRANSCRIPT' }) end
+      if reason == 'saved' then
+        state.persist(buf)
+        check('saved-on-disk', has(disk(api.nvim_buf_get_name(buf)), 'EDITED TRANSCRIPT'), true)
+      end
+      if reason == 'draft' then api.nvim_buf_set_lines(buf, state.draft_row(buf) + 1, -1, false, { 'UNSENT DRAFT' }) end
+      if reason == 'invalid' then part.text = ' ' end
+    end)
+    local attempts = reason == 'limit' and 4 or 1
+    local expected = { 'main' }
+    for _ = 1, attempts do expected[#expected + 1] = 'summary' end
+    check(reason .. '-dispatch', run.calls, expected)
+    check(reason .. '-no-successor', vim.fn.globpath(dir, '*.straps', false, true), run.paths)
+    check(reason .. '-effects', run.effects, { 1 })
+    check(reason .. '-queue', vim.b[run.buf].straps_steering, { { source = 'user', text = 'PENDING STEER ' .. attempts } })
+    if reason == 'draft' then check('draft-preserved', state.draft_text(run.buf), 'UNSENT DRAFT') end
+    if reason == 'edit' then check('edit-preserved', api.nvim_buf_get_lines(run.buf, 1, 2, false), { 'EDITED TRANSCRIPT' }) end
+  end)
+end
 it('rolls over when an empty steering queue appears during summary generation', function() exercise(false, true) end)
 
 it('dispatches and clears an empty steering queue left on the buffer before the run', function()

@@ -93,6 +93,7 @@ local registry = require("straps.registry")
 registry.define{
   name = "tool.write_file",     -- namespaced: "tool." | "hook." | "fn." | "skill."
   kind = "tool",                -- "tool" | "hook" | "fn" | "skill"
+  capability = "edit",
   doc  = "Write content to a file. Calls hook.after_write when done.",
   input_schema = { ... },       -- JSON Schema as a Lua table; tools only
   source = [==[
@@ -288,30 +289,16 @@ system prompt without a define-time guard check, and guards on `tool.skill`
 see only `{ name }`, not the path read. Listings omit file paths, and
 the realpath containment check bounds what `tool.skill` reads.
 
-### Capability metadata on entries
+### Tool permissions
 
-`spec.capability` is an optional string on `define()`: when present it must be
-a string (`define` errors otherwise) and is carried onto the entry as
-`entry.capability`. `render()` emits `capability = %q,` (placed after
-`input_schema`, before the `source` long-bracket block) so `registry_get` /
-`dump()` / `.straps.lua` persistence round-trip it. `fn.capability`
-(layers/permissions.lua)
-consults `registry.get("tool." .. name)`: an explicit `capability` field
-wins over ordinary tool classification. `registry_define` dispatch uses its
-protected, input-dependent classification before capability metadata.
-`tool.registry_define` deliberately does NOT accept a `capability` field (its
-input schema has no such property), so an agent-defined tool can never
-self-declare a category like `"read"`; only a trusted definition path —
-`register()`, user config, a trusted `.straps.lua`, or `registry.define`
-called directly from `eval_lua` — can set it. (`eval_lua` is NOT a trusted
-path for `hook.guard.*`: those are frozen before any run.) Without the field,
-an entry resolved from a session scope is classified `lua` whatever its
-name, except a shadow of `tool.registry_define`, which remains `define`.
-A session shadow of `bash` or `read_file` therefore uses the `lua` category
-instead of inheriting the builtin's category. A `lua` grant covers later
-revisions too; tool-name grants remain version-bound (`tool_grant_key`).
-Unknown global tools remain `agent_tool`. The copy `get()` returns carries
-`capability` but writing it is inert.
+**Trusted Lua callers must supply exactly one of `capability` and `capability_resolver` when they define a tool.** The registry rejects a missing or invalid declaration even when the tool replaces an existing entry.
+
+- `capability` names a core category (`read`, `edit`, `delete`, `exec`, `lua`, `net`, `spawn`, `define`, `agent_tool`) or a custom category that `fn.capability()` lists in the target scope at registration.
+- `capability_resolver` names an input rule. `indexed_edit` checks for an index, `undo_edit` checks history mode, `transcript_excise` checks for blocks or a range, and `registry_define` checks the definition request. The field takes a string, not a Lua callback.
+
+`get()` returns a copy of the declaration. `render()` includes it in the Lua source for `registry_get`, `dump()` and `.straps.lua`. The `read` and `write` flags control scheduling.
+
+Agents cannot select either field through `registry_define`. Straps assigns `lua` to session tools, including tools it restores on resume, and `agent_tool` to global tools an agent defines. Replacing `read_file` does not confer `read`. A protected `tool.registry_define` shadow uses `define`. A `lua` grant covers later session tool revisions; `tool_grant_key` binds tool-name grants to a version.
 
 ### Hook fan-out (multi-subscriber hooks)
 
@@ -658,7 +645,11 @@ command, so it fires nothing; a per-buffer pending flag allows one check per
 tick. The event is asynchronous, `b:` variables may be gone, and the session's
 last `StrapsRunEnd` can come before or after it (`:bdelete` leaves the run
 going; `:bwipeout` stops it asynchronously). All three are fired directly,
-like the run events. `:help straps-events`.
+like the run events. `tool.fanout` fires `User StrapsFanout` (`data = { bufnr,
+index, status, child }`) per findings entry: `started` when its worker spawns,
+then a final status (an entry that never spawns fires only the final status),
+through `pcall(nvim_exec_autocmds)`; redefining `tool.fanout` silences it.
+`:help straps-events`.
 
 The run executes inside a coroutine. `ctx` (passed to provider, tools, hooks):
 
@@ -674,6 +665,11 @@ ctx = {
   on_cancel = function(fn) end, -- register cancel handler (e.g. kill curl);
                                 -- handlers cleared after each await completes
   cancelled = function() -> bool,
+  run_parallel = function(bodies) -> results, -- start each body(cctx) on its
+    -- own coroutine with a child ctx (own await, the run's cancel functions,
+    -- the run's contextual family bound); the caller awaits until every body
+    -- returns or the run is cancelled. results[i] = { ok, value }; a body
+    -- unfinished at cancel gets { ok = false, value = "run cancelled" }.
 }
 ```
 
@@ -836,7 +832,9 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   steer, like a user-sourced `loop.start(bufnr, opts)` (source defaults to
   `"user"`), re-arms watch wakes (see "Lifecycle watches").
 - A non-empty queue ends a `spawn_wait` in progress early, so the agent reads
-  the entry at its next turn (see `spawn_wait`).
+  the entry at its next turn (see `spawn_wait`). `fanout` passes
+  `ignore_messages` to `delegation.wait`, so queued entries wait until it
+  returns.
 - Draining (single helper): pop all queued entries and
   `state.append(bufnr, "user", nil, text)` each, clear the queue. Called at
   two points in `run_turns`:
@@ -1864,6 +1862,8 @@ breakpoints so the replayed prefix becomes a server-side cache hit:
 
 An unsubmitted draft defers rollover. The summarizer receives the whole transcript in one tool-free request; refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It includes the original and latest submitted human messages without duplicating a single submission. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
 
+When steering arrives during a successful summary request, Straps checks the saved session and requires an empty draft. Submitting a draft can change the buffer tick, modified flag and file change time. The retry check ignores those fields and compares the file identity and contents. Commit still compares the full snapshot. Straps discards the summary, drains the queue and prepares the same turn again without repeating turn hooks or tool restoration. After three retries, another interruption stops the run with the queue intact.
+
 ### Legacy archive operations
 
 `context_management` remains available for explicit archive preview, apply, pin and retrieval. Enabling it does not enable an automatic archive policy. `:StrapsContextApply` can replace selected spans with `[straps-context:<id>]` receipts after an explicit preview. `tool.context_retrieve` lists or pages originals under the calling session's existing archive grants. Pasting a receipt confers no access. Archived text records evidence with its original role and has no instruction authority.
@@ -2147,7 +2147,7 @@ API names (registry names prefixed `tool.`):
   top-level session, +1 per level) against `fn.spawn_depth_limit()` =
   `config.max_spawn_depth` clamped to [0, 6] (depth D means D+1 chained
   scopes; 6 keeps one hop of headroom under the registry's 8-hop chain walk).
-  spawn refuses at the limit and `fn.build_tools` hides `spawn`/`spawn_wait`
+  spawn refuses at the limit and `fn.build_tools` hides `spawn`/`spawn_wait`/`fanout`
   there, both through the same fn; `fn.build_tools` also hides them for a
   gated scope that lacks `cap:spawn` (`spawn` is a grantable category, so an
   `allow` entry naming it is stored as `cap:spawn`).
@@ -2162,15 +2162,15 @@ API names (registry names prefixed `tool.`):
   the child, and `loop.stop` itself stops every running session whose
   `straps_parent` is the stopped buffer (recursively, on the first stop of a
   run only), so a cancelled parent never orphans its tree even after its
-  cancel handlers were cleared by a later await (spawn_wait installs its own
-  cancel handler for the wait window). A parent need not block
+  cancel handlers were cleared by a later await (`delegation.wait`, used by
+  spawn_wait and fanout, installs its own cancel handler for the wait window). A parent need not block
   at all: when a child's run ends, `hook.on_run_end.notify_parent` pushes a
   completion notice into the parent (see "Subagent completion notices" below),
   so "spawn, keep working, collect when the notice lands" is a first-class
   alternative to `spawn_wait` — and the prompt's `# Subagents` section COMMANDS
   it ("Do NOT block on a child whose answer is not your next step") rather than
   merely permitting it, since a described-but-untriggered option loses to the
-  spawn-then-wait shape the fan-out bullet models concretely.
+  spawn-then-wait shape the parallel-spawn bullet models concretely.
 - `spawn {task, report_calls=[...]}` asks the dispatcher to observe up to 32 distinct tools by their parent-visible registry identities. Each child report covers its initial run's provider tool blocks. A body entry counts even when the body raises or an after-guard withholds its result. Nested registry calls and same-name replacements do not count. `spawn_wait` returns the count and latest attempt in provider order; collecting a frozen report does not wait for a later run or remove queued completion notices. Reporting neither grants a tool nor requires its use.
 - `spawn_wait {buffers}` — awaits the named child buffers (validated: live +
   `straps_parent == ctx.bufnr`) in a SINGLE poll loop, so the wait costs the
@@ -2183,8 +2183,13 @@ API names (registry names prefixed `tool.`):
   it can expire and stop the child mid-review. A follow-up change removes
   `spawn_wait` and the spawn deadline. Returns one `## subagent (buffer N)` section per
   child (status + task + transcript path + the child's last assistant text).
-  `fn.build_tools` hides BOTH `spawn` and `spawn_wait` at the spawn depth limit
-  and for a gated scope without `cap:spawn`.
+  `fn.build_tools` hides `spawn`, `spawn_wait` and `fanout` at the spawn depth
+  limit and for a gated scope without `cap:spawn`; `pipeline.lua`'s
+  `advertised()` applies the same rule to capture and pipe stages.
+  The wait itself is `delegation.wait(ctx, buffers, opts)`, which `spawn_wait`
+  and `fanout` share. It returns `{ children, bad, early, stop_pending }`; its
+  cancel handler is kept across awaits (`ctx.on_cancel(fn, true)`), stops only
+  children still running, and is unregistered when the wait returns.
   Before its first await (one synchronous segment, so no child can finish
   in between) it also **claims** each validated child
   (`vim.b[child].straps_spawn_claimed = true`) and drops any already-queued
@@ -2194,8 +2199,9 @@ API names (registry names prefixed `tool.`):
   buffer wiped mid-wait no longer aborts the call:
   `nvim_buf_get_name` is pcall'd, so one dead child cannot lose its live
   siblings' answers.
-  **Early return.** The poll also resolves when the parent's steering queue is
-  non-empty, whatever the entry's source (user, agent message, a notice for a
+  **Early return.** Unless `opts.ignore_messages` is set (fanout sets it), the
+  poll also resolves when the parent's steering queue is non-empty, whatever
+  the entry's source (user, agent message, a notice for a
   child outside this wait, a watch notice). A message that sits unread while
   the parent blocks is the bug this prevents: before it, a child's
   `send_message{to="parent"}` reached the parent only after the child ended.
@@ -2209,6 +2215,32 @@ API names (registry names prefixed `tool.`):
   `ctx.forget_call("spawn_wait", input)`, which removes that call's key from
   `run.seen_calls`, so the identical re-wait is not counted as a repeat by the
   stall detector. `max_turns` still bounds a run of wakes.
+- `fanout {model, ...}` (`layers/agents.lua` `register_fanout`, registered by
+  `init.setup` after the editor layer and only when `layers.editor ~= false`,
+  so it is the last tool and the prompt-cache prefix is unchanged) runs one
+  worker per findings entry (`findings.get_locations`), all on `model`. It
+  snapshots the selected entries and skips unusable ones (no or invalid buffer,
+  empty text, unnamed buffer, a straps session buffer, a line outside the
+  buffer after `bufload`). The first runnable entry is spawned alone on the run
+  ctx, so a provider disclosure prompt is asked once; if that spawn fails, the
+  call errors and no worker runs. Entries are grouped by buffer; `ctx.run_parallel`
+  runs `min(fn.fanout_limit(), files)` bodies, body 1 taking the first file and
+  the others pulling files from a queue. Within a file, each entry re-reads its
+  line from the findings store (the store's extmarks track earlier workers'
+  edits) when its buffer and text still match, otherwise it is `findings list
+  replaced`. Each spawn goes through `registry.call("tool.spawn")`, so guards and
+  `hook.confirm` see it, and each wait is `delegation.wait(cctx, {child},
+  {ignore_messages=true})`, which claims the worker and silences its notice.
+  A stop marks every unfinished entry `cancelled`, except an entry whose worker
+  had already timed out or ended, which keeps its timeout status or reports
+  that run's ending through the same mapping. A worker that ends while being
+  collected reports its `b:straps_run_reason`: `finished` for "ok", `cancelled`
+  when it was stopped on its own, otherwise `ended: <reason>`. After a timeout
+  the body waits for the worker's run to end before starting that file's next
+  entry. `fn.fanout_limit` is called before the first spawn; if it raises, every
+  runnable entry fires `not started` and the call errors. The result lists each entry's
+  status and answer and the indices to re-run. Workers default to
+  `allow = {"edit"}`.
 
 #### Subagent completion notices
 
@@ -2379,20 +2411,22 @@ Default hooks registered here:
   index, undo_edit non-history); `delete` (delete_file, delete_files —
   deletion is not undo-reversible, so it is its own category); `exec` (bash,
   run_in_terminal, run_quickfix); `lua` (eval_lua, structurally valid
-  session-local tool/hook/fn `registry_define` requests, and session-scoped
-  tool calls without explicit trusted capability metadata); `net` (fetch_url);
+  session-local tool/hook/fn `registry_define` requests, and calls to ordinary
+  session tools an agent defines or restores); `net` (fetch_url);
   `define` (direct global definitions, malformed/unclassified definition
   requests, and protected definitions); `spawn` (spawn, spawn_wait,
-  send_message); `agent_tool` (unknown global tools). Session skill definitions
+  send_message, watch_agent, unwatch_agent, fanout); `agent_tool` (`message_app`, `ask_app`, changes by
+  `transcript_excise` and global tools an agent defines). Session skill definitions
   use `read`, although they mutate the session registry. Protected names are
   `hook.confirm`, `fn.capability`, `fn.readonly_policy`, `tool.registry_define`,
   `hook.guard` and `hook.guard.*`. Invoking a session shadow of
-  `tool.registry_define` also remains `define`. Called with NO arguments the
-  classifier returns the GRANTABLE list `{edit, delete, exec, lua, net, spawn}`.
-  `read` needs no grant; `define` and `agent_tool` are never grantable categories.
+  `tool.registry_define` also remains `define`. With no arguments the classifier
+  returns the categories `spawn` accepts in `allow`: `{edit, delete, exec, lua, net, spawn}`.
+  Session grants add `agent_tool`. `read` needs no grant, including when
+  `transcript_excise` lists blocks. No grant covers `define`.
   These exceptions govern dispatched direct requests, not arbitrary Lua,
   which retains process privileges. Contextual dispatch retains ancestor
-  ceiling checks and definition identities. Transcript excision is unchanged.
+  ceiling checks and definition identities.
 - `fn.readonly_policy(name, input) -> boolean` — now a thin wrapper:
   `capability(name, input) == "read"`. Both `hook.confirm` and spawn's child
   gate consult the shared classification, including session skill definitions.
@@ -2413,9 +2447,9 @@ Default hooks registered here:
   A category grant can still permit the revised tool. `registry_define`
   ignores tool-name grants and offers no "Always this tool" option; direct
   `define` requests require confirmation. Manual combined approval for
-  defining and using an extension is deferred. File edits
-  (write_file/edit_file/patch_file) get path-scoped grants instead of a
-  per-tool toggle: "Always in <parent dir>" stores `editdir:<dir>`
+  defining and using an extension is deferred. For `write_file`, `edit_file`
+  and `patch_file`, path grants require the `edit` category. The prompt offers
+  path grants instead of a per-tool toggle: "Always in <parent dir>" stores `editdir:<dir>`
   (matched as a realpath prefix, so it covers the subtree), "Always in
   this project <root>" stores `editdir:<root>` for the nearest ancestor
   holding a `.git`/`.jj`/`.straps.lua`/`.hg`/`.svn` marker (offered only
@@ -2716,9 +2750,12 @@ Written for agent-ability and ecosystem norms; concise, imperative:
   message it to work around the prompt. Plus: write the task self-contained (the
   child sees none of the parent's conversation),
   `readonly`/`allow`/`tools`/`show`, and choosing the child's model/effort
-  instead of inheriting by habit.
+  instead of inheriting by habit. When `tool.fanout` is registered, a last
+  bullet says when to use `fanout` (many small, independent, exactly specified
+  edits on a cheaper model) and how (one entry per edit with `set_findings`,
+  then `fanout{model=...}`).
 - Subagent adaptation: with `opts.subagent` the `# Subagents` section
-  (spawn/spawn_wait guidance) is dropped and a `# You are a subagent`
+  (spawn/spawn_wait/fanout guidance) is dropped and a `# You are a subagent`
   section is appended — the parent sees only the final reply, so it must be
   complete and follow the task's answer format, and ambiguity goes into
   that reply (or `send_message{to="parent"}`) rather than to the user —
@@ -2743,9 +2780,9 @@ Written for agent-ability and ecosystem norms; concise, imperative:
   frozen once the first session opens (see skill.guards); the
   definition prompt is Yes/No; without a lua grant each definition prompts,
   each call of the new tool prompts until Always this tool, and a redefinition
-  prompts again; no grant covers define; a new-name global tool is agent_tool,
-  so a lua grant does not cover its calls, which prompt with Yes/No/Always this
-  tool; allow={"lua"} children may extend, readonly children may define skills,
+  prompts again; no grant covers define; a global tool the agent defines uses agent_tool,
+  so a lua grant does not cover its calls. A session agent_tool grant covers
+  them. Children with allow={"lua"} may extend, readonly children may define skills,
   allow={"registry_define"} is denied; session scope limits visibility, not
   what the Lua can do. The persistence paragraph states that session scope
   keeps an entry out of sessions other than this one and its subagents, and
@@ -3053,13 +3090,13 @@ Existing suites must all still pass.
   `printf 'ctx' | nvim - +'Straps! edit,exec -- fix the failing test'`.
   The command splits `opts.args` at the first whitespace-delimited `--`:
   tokens before it are permission categories (comma/space separated, `all`
-  = every `fn.capability()` category, expanded in the command), text after
+  = every session category, including `agent_tool`), text after
   it is the instruction, trimmed at both ends and otherwise untouched.
   `ui.open_session(split_cmd, opts)` takes
   `{ grants, instruction, send, explicit_split }`: categories are validated
   BEFORE any buffer exists (bad token → notify, nothing created), granted
   as `cap:<c>` via `registry.grant` (the `:StrapsAuto` path, so
-  `hook.confirm` and guards are untouched; `define`/`agent_tool` still prompt),
+  `hook.confirm` and guards are untouched; `define` still prompts),
   the instruction goes into the trailing user block through
   `state.seed_user` (escape_line'd, so piped text reading as a marker cannot
   forge a block; refuses unless the last block is an empty user block), and
@@ -3081,7 +3118,7 @@ Existing suites must all still pass.
   categories. Tested in `tests/launch_spec.lua`, including two child-nvim
   startup cases with HOME/XDG redirected.
 - `:StrapsSend` (current straps buffer), `:StrapsStop`, `:StrapsContinue`.
-- `:StrapsAuto [off|cat,...]` (session buffers only, `ui.auto`) — grants
+- `:StrapsAuto [off|all|cat,...]` (session buffers only, `ui.auto`) — grants
   capability categories to the current session by writing `cap:<category>`
   keys via `registry.grant`: `:StrapsAuto edit,exec` grants those, no
   arg opens a Snacks multi-select picker when available, or reports current
@@ -3090,8 +3127,9 @@ Existing suites must all still pass.
   selection (empty clears them), and Esc cancels without changes. Confirmation
   targets the original session buffer and preserves editdir:/tool grants.
   Picker failures report current grants. `off` clears all cap: keys (leaving
-  editdir:/tool grants intact). Completion offers off plus the grantable
-  categories from `fn.capability()`.
+  editdir:/tool grants intact). Both commands use the same session list for
+  explicit grants, completion and `all`: `fn.capability()` plus `agent_tool`.
+  The picker uses that list too. `:StrapsAuto` also completes `off`.
 - `:StrapsEdit <name>` (completion from `registry.names()`) — opens
   `straps://registry/<name>` scratch-acwrite buffer containing
   `registry.render(name)`, `filetype=lua`; `BufWriteCmd` executes the buffer
@@ -3333,7 +3371,8 @@ Expose `M.registry`, `M.state`, `M.loop` for user config files.
 
 `M.config.layers` (`{ editor = true, openai = true }`, both default on) gates
 which default registration groups `setup()` performs, at GROUP granularity:
-`editor = false` skips `require("straps.editor").register()` entirely;
+`editor = false` skips `require("straps.editor").register()` entirely, and
+`register_fanout()` with it, since `fanout` works from the findings list;
 `openai = false` skips the openai-only entries registered inside
 `provider.lua`'s `register()` (`fn.openai_api_key`, the `fn.openai_oauth_*`
 login entries, `fn.openai_device_id`, `fn.provider_openai`; guarded in two

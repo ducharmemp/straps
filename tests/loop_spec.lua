@@ -19,7 +19,7 @@ require("straps").config.session_dir = vim.fn.tempname()
 
 
 local function define(name, kind, doc, source)
-  registry.define({ name = name, kind = kind, doc = doc, source = source })
+  registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, doc = doc, source = source })
 end
 
 local function buf_text(bufnr)
@@ -100,7 +100,7 @@ return function(req, ctx)
   elseif n == 2 then
     -- mid-run redefinition: the run's next tool.ping call must pick this up
     require("straps.registry").define({
-      name = "tool.ping", kind = "tool", doc = "ping v2",
+      name = "tool.ping", kind = "tool", capability = "lua", doc = "ping v2",
       source = [[return function() return "pong-2" end]],
     })
     return { stop_reason = "tool_use", content = {

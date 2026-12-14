@@ -19,7 +19,7 @@ local loop = require("straps.loop")
 require("straps.provider").register()
 
 local function define(name, kind, doc, source, opts)
-  return registry.define({ name = name, kind = kind, doc = doc, source = source }, opts)
+  return registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, doc = doc, source = source }, opts)
 end
 
 -- Guards are frozen at the first loop.start, so the one guard this file uses
@@ -261,7 +261,7 @@ it("a tool body abandoned mid-await does not refuse the session's grants forever
   -- abandons them mid-await (the run coroutine itself is force-resumed by the
   -- backstop, so only the parallel path can leak).
   local rf = registry.get("tool.read_file")
-  registry.define({ name = "tool.read_file", kind = "tool", doc = "test: awaits forever", read = true, source = [[
+  registry.define({ name = "tool.read_file", kind = "tool", capability = "read", doc = "test: awaits forever", read = true, source = [[
 return function(input, ctx)
   _G.ps_wedged = (_G.ps_wedged or 0) + 1
   ctx.await(function() end)
@@ -293,7 +293,7 @@ end
     assert(registry.granted(buf)["cap:exec"], "grant after abandoned bodies must succeed")
   end)
   straps.config.stop_backstop_ms = prev
-  registry.define({ name = rf.name, kind = rf.kind, doc = rf.doc, input_schema = rf.input_schema, source = rf.source, read = rf.read })
+  registry.define({ name = rf.name, kind = rf.kind, capability = rf.capability, doc = rf.doc, input_schema = rf.input_schema, source = rf.source, read = rf.read })
   assert(ok_case, err_case)
 end)
 

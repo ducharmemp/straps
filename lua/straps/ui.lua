@@ -978,9 +978,16 @@ function M.show_session(bufnr, split_cmd, opts)
   return present_session(bufnr, split_cmd, opts)
 end
 
---- The grantable permission categories (fn.capability() with no args).
 function M.grantable_categories()
-  return require("straps.registry").try_call("fn.capability") or {}
+  local categories, seen = {}, { read = true, define = true }
+  for _, category in ipairs(require("straps.registry").try_call("fn.capability") or {}) do
+    if not seen[category] then
+      categories[#categories + 1] = category
+      seen[category] = true
+    end
+  end
+  if not seen.agent_tool then categories[#categories + 1] = "agent_tool" end
+  return categories
 end
 
 -- nil when every token is a grantable category, else the error message.

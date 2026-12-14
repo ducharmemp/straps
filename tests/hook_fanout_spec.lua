@@ -18,7 +18,7 @@ local loop = require("straps.loop")
 require("straps.provider").register()
 
 local function define(name, kind, doc, source)
-  registry.define({ name = name, kind = kind, doc = doc, source = source })
+  registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, doc = doc, source = source })
 end
 
 -- ---------------------------------------------------------- write_file setup

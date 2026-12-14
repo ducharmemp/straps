@@ -21,6 +21,7 @@ function M.register()
   define({
     name = "tool.transcript_excise",
     kind = "tool",
+    capability_resolver = "transcript_excise",
     doc = "Excise dead weight from a session transcript — your OWN context"
       .. " window, or a subagent's — reclaiming it from every later request."
       .. " The transcript buffer IS the request: it is re-parsed every turn, so"

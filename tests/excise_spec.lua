@@ -19,7 +19,7 @@ require("straps.provider").register()
 require("straps.tools").register()
 
 local function define(name, kind, doc, source)
-  registry.define({ name = name, kind = kind, doc = doc, source = source })
+  registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, doc = doc, source = source })
 end
 
 define("hook.confirm", "hook", "test: allow all", "return function() return true end")

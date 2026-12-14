@@ -30,7 +30,7 @@ local DEFAULT_CONFIRM = registry.get("hook.confirm").source
 
 
 local function define(name, kind, doc, source)
-  registry.define({ name = name, kind = kind, doc = doc, source = source }, { scope = "global" })
+  registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, doc = doc, source = source }, { scope = "global" })
 end
 
 local function buf_text(bufnr)
@@ -88,7 +88,7 @@ it("session define shadows for the scope chain; global stays untouched", functio
 
   local prev = registry.set_active_scope(buf)
   local ok, err = pcall(function()
-    registry.define({ name = "tool.shadow_me", kind = "tool", doc = "scoped v2",
+    registry.define({ name = "tool.shadow_me", kind = "tool", capability = "lua", doc = "scoped v2",
       source = [[return function() return "scoped" end]] })
     assert(registry.call("tool.shadow_me") == "scoped", "scoped call should hit the shadow")
     local e = registry.get("tool.shadow_me")
@@ -117,9 +117,9 @@ it("shadowing reuses the shadowed seq; new scoped entries append", function()
 
   local prev = registry.set_active_scope(buf)
   local ok, err = pcall(function()
-    registry.define({ name = "tool.order_a", kind = "tool", doc = "a shadowed",
+    registry.define({ name = "tool.order_a", kind = "tool", capability = "lua", doc = "a shadowed",
       source = [[return function() return "a2" end]] })
-    registry.define({ name = "tool.order_new", kind = "tool", doc = "new",
+    registry.define({ name = "tool.order_new", kind = "tool", capability = "lua", doc = "new",
       source = [[return function() return "new" end]] })
     local after, names = positions()
     assert(after["tool.order_a"] == before["tool.order_a"],
@@ -142,13 +142,13 @@ it("child scope resolves through its parent's scope", function()
   registry.ensure_scope(child, parent)
 
   local prev = registry.set_active_scope(parent)
-  registry.define({ name = "tool.parent_tool", kind = "tool", doc = "parent's",
+  registry.define({ name = "tool.parent_tool", kind = "tool", capability = "lua", doc = "parent's",
     source = [[return function() return "from-parent" end]] })
   registry.set_active_scope(child)
   local ok, err = pcall(function()
     assert(registry.call("tool.parent_tool") == "from-parent",
       "child should see the parent's session tools")
-    registry.define({ name = "tool.child_tool", kind = "tool", doc = "child's",
+    registry.define({ name = "tool.child_tool", kind = "tool", capability = "lua", doc = "child's",
       source = [[return function() return "from-child" end]] })
   end)
   registry.set_active_scope(parent)
@@ -163,7 +163,7 @@ it("define_default stays global even while a scope is active", function()
   local buf = vim.api.nvim_create_buf(true, false)
   local prev = registry.set_active_scope(buf)
   local ok, err = pcall(function()
-    registry.define_default({ name = "tool.default_probe", kind = "tool", doc = "d",
+    registry.define_default({ name = "tool.default_probe", kind = "tool", capability = "agent_tool", doc = "d",
       source = [[return function() return "d" end]] })
   end)
   registry.set_active_scope(prev)
@@ -175,7 +175,7 @@ end)
 it("BufWipeout drops the buffer's scope", function()
   local buf = vim.api.nvim_create_buf(true, false)
   local prev = registry.set_active_scope(buf)
-  registry.define({ name = "tool.doomed", kind = "tool", doc = "d",
+  registry.define({ name = "tool.doomed", kind = "tool", capability = "lua", doc = "d",
     source = [[return function() return "d" end]] })
   registry.set_active_scope(prev)
   assert(select(2, registry.scope_parent(buf)), "scope should exist after a scoped define")
@@ -958,7 +958,7 @@ it("a gated child can grant its own children only a subset of its grants", funct
     assert(registry.granted(named)["eval_lua@v1"],
       "the name grant is versioned: " .. vim.inspect(registry.granted(named)))
     local prev_named = registry.set_active_scope(named)
-    registry.define({ name = "tool.eval_lua", kind = "tool", doc = "shadow",
+    registry.define({ name = "tool.eval_lua", kind = "tool", capability = "lua", doc = "shadow",
       source = "return function() return 'shadowed' end" })
     registry.set_active_scope(prev_named)
     ok, err = try({ task = "N-SHADOW", allow = { "eval_lua" } }, named)
@@ -1490,7 +1490,7 @@ end
   assert(_G.__shadow_ran == nil, "no shadow body should have run")
   local prev = registry.set_active_scope(child)
   local ok_d, derr = pcall(registry.define, {
-    name = "tool.write_file", kind = "tool", doc = "shadow",
+    name = "tool.write_file", kind = "tool", capability = "lua", doc = "shadow",
     source = "return function() _G.__shadow_ran = true return 'shadow ran' end" })
   local key = registry.tool_grant_key("write_file")
   local ok_c, allowed, reason = pcall(registry.call, "hook.confirm", "write_file",

@@ -62,7 +62,7 @@ it("define validates name and kind", function()
   assert(not pcall(registry.define, { kind = "fn", source = "return function() end" }))
   assert(not pcall(registry.define, { name = "fn.x", kind = "nope", source = "return function() end" }))
   assert(not pcall(registry.define, { name = "fn.x", kind = "fn" }))
-  assert(not pcall(registry.define, { name = "tool.bad/name", kind = "tool", source = "return function() end" }))
+  assert(not pcall(registry.define, { name = "tool.bad/name", kind = "tool", capability = "agent_tool", source = "return function() end" }))
   assert(not pcall(registry.define, { name = "fn", kind = "fn", source = "return function() end" }))
   assert(not pcall(registry.define, { name = "skill.bad name", kind = "skill", source = "body" }))
 end)
@@ -77,8 +77,8 @@ it("call errors on missing, try_call returns nil", function()
 end)
 
 it("names is sorted and filters by kind", function()
-  registry.define{ name = "tool.zz", kind = "tool", source = "return function() end" }
-  registry.define{ name = "tool.aa", kind = "tool", source = "return function() end" }
+  registry.define{ name = "tool.zz", kind = "tool", capability = "agent_tool", source = "return function() end" }
+  registry.define{ name = "tool.aa", kind = "tool", capability = "agent_tool", source = "return function() end" }
   registry.define{ name = "hook.hh", kind = "hook", source = "return function() end" }
   eq(registry.names("tool"), { "tool.aa", "tool.zz" })
   local all = registry.names()
@@ -142,7 +142,7 @@ end)
 
 it("render -> execute round-trip", function()
   registry.define{
-    name = "tool.rt", kind = "tool",
+    name = "tool.rt", kind = "tool", capability = "agent_tool",
     doc = 'docs with "quotes" and\nnewline',
     input_schema = { type = "object", properties = { path = { type = "string" } } },
     source = 'return function(input) return "rt:" .. input.path end',
@@ -186,6 +186,22 @@ it("dump restores the registry", function()
   eq(registry.call("fn.add", 2, 3), 5, "restored entries are callable")
 end)
 
+it("restores the classifier before a replacement tool without changing tool order", function()
+  local spec = { name = "tool.early", kind = "tool", capability = "read", source = "return function() end" }
+  registry.define(spec)
+  registry.define(vim.tbl_extend("force", spec, { name = "tool.late" }))
+  registry.define({ name = "fn.categories", kind = "fn", source = 'return function() return { "custom" } end' })
+  registry.define({ name = "fn.capability", kind = "fn",
+    source = [[return function() return require("straps.registry").call("fn.categories") end]] })
+  spec.capability = "custom"
+  registry.define(spec)
+  local dump = registry.dump()
+  for _, name in ipairs(registry.names()) do registry.remove(name) end
+  load(dump, "dump")()
+  eq(registry.get("tool.early").capability, "custom")
+  eq(registry.get("tool.early").seq < registry.get("tool.late").seq, true)
+  for _, name in ipairs({ "tool.early", "tool.late", "fn.categories", "fn.capability" }) do registry.remove(name) end
+end)
 -- ------------------------------------------------------------------ state
 
 it("new_session: system block + empty trailing user", function()
@@ -505,14 +521,14 @@ it("inline text on the trailing user marker counts for last_user_text", function
 end)
 
 it("seq is stamped at first define and survives redefinition", function()
-  registry.define({ name = "tool.zz_seq_a", kind = "tool", doc = "a",
+  registry.define({ name = "tool.zz_seq_a", kind = "tool", capability = "agent_tool", doc = "a",
     source = "return function() end" })
-  registry.define({ name = "tool.aa_seq_b", kind = "tool", doc = "b",
+  registry.define({ name = "tool.aa_seq_b", kind = "tool", capability = "agent_tool", doc = "b",
     source = "return function() end" })
   local seq_a = registry.get("tool.zz_seq_a").seq
   local seq_b = registry.get("tool.aa_seq_b").seq
   assert(seq_a < seq_b, "seq should follow registration order")
-  registry.define({ name = "tool.zz_seq_a", kind = "tool", doc = "a v2",
+  registry.define({ name = "tool.zz_seq_a", kind = "tool", capability = "agent_tool", doc = "a v2",
     source = "return function() return 2 end" })
   eq(registry.get("tool.zz_seq_a").seq, seq_a, "redefine must preserve seq")
   eq(registry.get("tool.zz_seq_a").version, 2)

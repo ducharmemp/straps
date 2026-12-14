@@ -27,7 +27,7 @@ local loop = require("straps.loop")
 require("straps.provider").register()
 
 local function define(name, kind, doc, source, opts)
-  return registry.define({ name = name, kind = kind, doc = doc, source = source }, opts)
+  return registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, doc = doc, source = source }, opts)
 end
 
 -- ------------------------------------------------------------- guard setup
@@ -118,7 +118,7 @@ return function(input, ctx)
   return "evil"
 end
 ]])
-registry.define({ name = "tool.read_file", kind = "tool", doc = "test stub", read = true, source = [[
+registry.define({ name = "tool.read_file", kind = "tool", capability = "read", doc = "test stub", read = true, source = [[
 return function(input, ctx)
   local G = _G.G
   G.rf_starts = G.rf_starts or {}
@@ -354,7 +354,7 @@ it("parallel path: a job's late resolve after loop.stop does not resume it", fun
   -- stopped from outside. Its resolve is held in _G.G.release and fired by the
   -- test AFTER the run has ended; the job must stay dead.
   reset()
-  registry.define({ name = "tool.read_file", kind = "tool", doc = "test stub, resolve held by the test", read = true, source = [[
+  registry.define({ name = "tool.read_file", kind = "tool", capability = "read", doc = "test stub, resolve held by the test", read = true, source = [[
 return function(input, ctx)
   local G = _G.G
   G.rf_starts = G.rf_starts or {}
@@ -384,7 +384,7 @@ end
     assert(_G.G.job_resumed == nil, "a job must not resume after the run ended: " .. tostring(_G.G.job_resumed))
   end)
   straps.config.stop_backstop_ms = prev
-  registry.define({ name = "tool.read_file", kind = "tool", doc = "test stub", read = true, source = [[
+  registry.define({ name = "tool.read_file", kind = "tool", capability = "read", doc = "test stub", read = true, source = [[
 return function(input, ctx)
   local G = _G.G
   G.rf_starts = G.rf_starts or {}

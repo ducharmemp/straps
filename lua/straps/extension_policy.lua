@@ -30,4 +30,30 @@ function M.tool_category(entry)
   return entry.scope ~= nil and "lua" or "agent_tool"
 end
 
+local grantable = { "edit", "delete", "exec", "lua", "net", "spawn" }
+
+function M.grantable()
+  return vim.list_extend({}, grantable)
+end
+
+function M.core_category(name)
+  return name == "read" or name == "define" or name == "agent_tool" or vim.tbl_contains(grantable, name)
+end
+
+local resolvers = {
+  registry_define = M.definition_category,
+  indexed_edit = function(input)
+    return type(input) == "table" and input.index ~= nil and "edit" or "read"
+  end,
+  undo_edit = function(input)
+    return type(input) == "table" and input.history == true and "read" or "edit"
+  end,
+  transcript_excise = function(input)
+    return type(input) == "table" and input.blocks == nil and input.range == nil and "read" or "agent_tool"
+  end,
+}
+
+function M.resolver(name)
+  return resolvers[name]
+end
 return M

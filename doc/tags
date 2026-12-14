@@ -36,6 +36,7 @@
 :StrapsStop	straps.txt	/*:StrapsStop*
 :StrapsTaskReset	straps.txt	/*:StrapsTaskReset*
 StrapsBlocked	straps.txt	/*StrapsBlocked*
+StrapsFanout	straps.txt	/*StrapsFanout*
 StrapsRunEnd	straps.txt	/*StrapsRunEnd*
 StrapsRunStart	straps.txt	/*StrapsRunStart*
 StrapsSessionClosed	straps.txt	/*StrapsSessionClosed*
@@ -54,6 +55,7 @@ fn.compact	straps.txt	/*fn.compact*
 fn.context_budget	straps.txt	/*fn.context_budget*
 fn.context_plan	straps.txt	/*fn.context_plan*
 fn.context_summarize	straps.txt	/*fn.context_summarize*
+fn.fanout_limit	straps.txt	/*fn.fanout_limit*
 fn.list_models	straps.txt	/*fn.list_models*
 fn.llamacpp_api_key	straps.txt	/*fn.llamacpp_api_key*
 fn.log	straps.txt	/*fn.log*
@@ -120,6 +122,7 @@ straps-context-management	straps.txt	/*straps-context-management*
 straps-contextual-authorization	straps.txt	/*straps-contextual-authorization*
 straps-desktop-capture.txt	straps-desktop-capture.txt	/*straps-desktop-capture.txt*
 straps-events	straps.txt	/*straps-events*
+straps-fanout	straps.txt	/*straps-fanout*
 straps-fn	straps.txt	/*straps-fn*
 straps-guards	straps.txt	/*straps-guards*
 straps-health	straps.txt	/*straps-health*
@@ -141,6 +144,7 @@ straps-steering	straps.txt	/*straps-steering*
 straps-subagents	straps.txt	/*straps-subagents*
 straps-subprocesses	straps.txt	/*straps-subprocesses*
 straps-tabular	straps.txt	/*straps-tabular*
+straps-tool-permissions	straps.txt	/*straps-tool-permissions*
 straps-tools	straps.txt	/*straps-tools*
 straps-watch-agent-tool	straps.txt	/*straps-watch-agent-tool*
 straps.nvim	straps.txt	/*straps.nvim*

@@ -996,7 +996,7 @@ describe("skill.running_checks", function()
     local efm = "%-G%\\s%#Checking%.%#," .. "%f:%l:%m"
     local body = tool_source:gsub("<command>", function() return "echo '  Checking x'; echo a.c:3:boom; exit 1" end)
       :gsub("<errorformat>", function() return efm end):gsub("}, ctx%)", ", open = false }, ctx)")
-    registry.define({ name = "tool.skills_check_probe", kind = "tool", doc = "probe",
+    registry.define({ name = "tool.skills_check_probe", kind = "tool", capability = "agent_tool", doc = "probe",
       input_schema = { type = "object" }, source = body })
     local ok, out = pcall(registry.call, "tool.skills_check_probe", {}, await_ctx())
     registry.remove("tool.skills_check_probe")

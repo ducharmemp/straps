@@ -5,7 +5,7 @@ package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.pa
 
 local registry, state, loop, management, buf, original, events, calls, completions, operation, replay
 local function define(name, kind, source)
-  registry.define({ name = name, kind = kind, source = source })
+  registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, source = source })
 end
 local function text() return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n") end
 local function wait_done()

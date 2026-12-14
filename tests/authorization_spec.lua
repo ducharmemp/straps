@@ -404,8 +404,8 @@ end)
 
 it("installs the enforceable delegated capability subset before activation", function()
   local registry = assert(loadfile(root .. "/lua/straps/registry.lua"))()
-  local write = registry.define({ name = "tool.write", kind = "tool", source = "return function() return true end" })
-  local execute = registry.define({ name = "tool.execute", kind = "tool", source = "return function() return true end" })
+  local write = registry.define({ name = "tool.write", kind = "tool", capability = "edit", source = "return function() return true end" })
+  local execute = registry.define({ name = "tool.execute", kind = "tool", capability = "exec", source = "return function() return true end" })
   local controller = registry.setup_authorization({
     execution_stamp = auth.execution_stamp, validate_stamp = auth.validate_stamp,
     assess = function() return { decision = "allow" } end,

@@ -6,6 +6,7 @@ function M.register()
   define({
     name = "tool.capture",
     kind = "tool",
+    capability = "read",
     doc = "Keep a command's output, a live file buffer or a tool result in this session's memory under a handle, without"
       .. " putting the data in the transcript. Give exactly one source: command (shell, run like bash and gated as"
       .. " bash), buffer (a file path, read through its buffer including unsaved edits, gated as read_file), or tool +"
@@ -43,6 +44,7 @@ end
   define({
     name = "tool.pipe",
     kind = "tool",
+    capability = "read",
     doc = "Send data into the arguments of the tool named by to; the receipt carries no data, though a destination"
       .. " that writes its input into a transcript (transcript_excise, send_message, spawn, fork) puts it there. Source:"
       .. " from (a capture handle, optionally /stream), buffer (a file path, read through its buffer, gated as"

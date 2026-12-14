@@ -592,7 +592,7 @@ it("# Self-extension states registry_define permissions the model can act on", f
     "prompts until the user picks Always this tool",
     "No grant covers the define category",
     "A child spawned with allow={\"lua\"} may make session extensions",
-    "global tool with a new name is agent_tool",
+    "define use agent_tool, including replacements",
     "keeps an entry out of sessions other than this one and its subagents",
     "full process privileges",
   })

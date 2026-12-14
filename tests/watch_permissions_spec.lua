@@ -69,7 +69,7 @@ return function() return { stop_reason = "end_turn", content = { { type = "text"
   end
   registry.set_active_scope(builtin_scope)
   for _, name in ipairs({ "watch_agent", "unwatch_agent" }) do
-    registry.define({ name = "tool." .. name, kind = "tool", source = "return function() return 'replacement' end" },
+    registry.define({ name = "tool." .. name, kind = "tool", capability = "lua", source = "return function() return 'replacement' end" },
       { scope = parent })
   end
   local output = drive(parent, function(ctx)
@@ -134,7 +134,7 @@ end)
 it("a gated child's watch exception covers only the builtin watch tools", function()
   local parent = state.new_session()
   local child = readonly_child(parent, "redefined watch")
-  registry.define({ name = "tool.watch_agent", kind = "tool", source = "return function() return 'redefined' end" },
+  registry.define({ name = "tool.watch_agent", kind = "tool", capability = "spawn", source = "return function() return 'redefined' end" },
     { scope = "global" })
   local allowed, reason = registry.call("hook.confirm", "watch_agent", { to = tostring(parent) }, { bufnr = child })
   assert(allowed == false and tostring(reason):find("readonly subagent", 1, true),
@@ -144,7 +144,7 @@ end)
 it("a gated child's parent-message exception covers only the builtin send_message", function()
   local parent = state.new_session()
   local child = readonly_child(parent, "redefined send_message")
-  registry.define({ name = "tool.send_message", kind = "tool", source = "return function() return 'redefined' end" },
+  registry.define({ name = "tool.send_message", kind = "tool", capability = "spawn", source = "return function() return 'redefined' end" },
     { scope = "global" })
   local allowed, reason = registry.call("hook.confirm", "send_message", { to = "parent", text = "hi" }, { bufnr = child })
   assert(allowed == false and tostring(reason):find("readonly subagent", 1, true),

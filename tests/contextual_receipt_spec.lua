@@ -10,7 +10,7 @@ local input_marker, source_marker, target_marker = "receipt-input-private", "rec
 before_each(function()
   for _, name in ipairs({ "contextual", "registry", "authorization", "consent" }) do package.loaded["straps." .. name] = nil end
   registry = require("straps.registry")
-  registry.define({ name = "tool.sample", kind = "tool", source = "return function() local value = '" .. source_marker .. "'; return 'body completed' end" })
+  registry.define({ name = "tool.sample", kind = "tool", capability = "agent_tool", source = "return function() local value = '" .. source_marker .. "'; return 'body completed' end" })
   adapters, policy = {}, { decision = "allow", reasons = {}, effects = {}, source_ids = {} }
   local config = {
     enabled = true, limits = { max_bytes = 1048576, max_depth = 32, max_items = 10000 }, disclosure = { approved = true },

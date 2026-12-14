@@ -5,7 +5,7 @@ package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.pa
 
 local registry, state, loop, controller, operation, replay, events, contexts, calls
 local function define(name, kind, source)
-  registry.define({ name = name, kind = kind, source = source })
+  registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, source = source })
 end
 local function session()
   local buf = state.new_session()
@@ -109,7 +109,7 @@ it("binds actual parallel contexts and preserves inherited nested registry calls
   require("straps.layers.permissions").register()
   _G.contextual_loop_children = {}
   for _, name in ipairs({ "read_file", "glob" }) do
-    registry.define({ name = "tool." .. name, kind = "tool", read = true, source = [[return function(_, ctx)
+    registry.define({ name = "tool." .. name, kind = "tool", capability = "read", read = true, source = [[return function(_, ctx)
       _G.contextual_loop_children[#_G.contextual_loop_children + 1] = ctx
       local registry = require('straps.registry')
       local allowed, reason, run = registry.gate_tool('sample', {}, ctx)
@@ -418,7 +418,7 @@ local function real_coordinator()
   define("fn.build_tools", "fn", "return function() return {} end")
   require("straps.layers.permissions").register()
   for _, name in ipairs({ "sample", "read_file", "glob" }) do
-    registry.define({ name = "tool." .. name, kind = "tool", read = name ~= "sample", source = "return function() return 'linked result' end" })
+    registry.define({ name = "tool." .. name, kind = "tool", capability = name == "sample" and "agent_tool" or "read", read = name ~= "sample", source = "return function() return 'linked result' end" })
   end
   local errors = {}
   for _, autocmd in ipairs(vim.api.nvim_get_autocmds({ group = "straps_loop_close", event = "BufWipeout" })) do
@@ -446,7 +446,7 @@ end
 
 it("terminates the gated contextual record when parallel launch refuses a policy change", function()
   local buf, _, _, human = active_real_session()
-  registry.define({ name = "tool.read_file", kind = "tool", read = true, source = [[return function(_, ctx)
+  registry.define({ name = "tool.read_file", kind = "tool", capability = "read", read = true, source = [[return function(_, ctx)
     local registry = require("straps.registry")
     registry.define(registry.get("fn.capability"), { scope = ctx.bufnr })
     return "policy replaced"

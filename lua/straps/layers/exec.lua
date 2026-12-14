@@ -13,6 +13,7 @@ function M.register()
   define({
     name = "tool.bash",
     kind = "tool",
+    capability = "exec",
     doc = "Run a shell command via `bash -lc` and return its result with"
       .. " clearly labeled sections: exit code, stdout, stderr. The command"
       .. " runs in Neovim's global working directory (getcwd(-1, -1)); prefix"
@@ -215,6 +216,7 @@ end
   define({
     name = "tool.run_in_terminal",
     kind = "tool",
+    capability = "exec",
     doc = "Run a shell command in a :terminal buffer that has NO window by default,"
       .. " so N agents running terminals do not clutter the user's layout. Use it for"
       .. " test suites, builds, and anything long-running; use bash for quick, quiet"
@@ -398,6 +400,7 @@ end
   define({
     name = "tool.show_terminal",
     kind = "tool",
+    capability = "read",
     doc = "Show the user a terminal buffer from run_in_terminal (which runs with no"
       .. " window) in a 15-line split at the bottom, scrolled to the end. Call it when"
       .. " the user needs to see the output: a failure, a result worth their eyes."
@@ -473,6 +476,7 @@ end
   define({
     name = "tool.run_quickfix",
     kind = "tool",
+    capability = "exec",
     doc = "Run a shell command (a build, a test run, a linter, a typecheck) and"
       .. " parse its output into this session's findings list (the session"
       .. " window's location list when on-screen; a windowless session keeps it in"

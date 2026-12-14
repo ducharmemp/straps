@@ -365,7 +365,7 @@ it("retains the original private command callbacks when the plugin is sourced ag
 end)
 
 local function denied_command_session()
-  registry.define({ name = "tool.command_denial", kind = "tool", source = "return function() error('denied tool executed') end" })
+  registry.define({ name = "tool.command_denial", kind = "tool", capability = "agent_tool", source = "return function() error('denied tool executed') end" })
   vim.cmd("Straps -- local work")
   local buf = assert(last("create"))[2]
   core_human.submit(buf, "local work", function() end)

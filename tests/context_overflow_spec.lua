@@ -11,7 +11,7 @@ local function check(value)
   if not value then failed = "overflow assertion " .. assertion end
   assert(value, "overflow assertion " .. assertion .. "\n" .. (buf and vim.api.nvim_buf_is_valid(buf) and table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n"):sub(-1500) or ""))
 end
-local function define(name, kind, source) registry.define({ name = name, kind = kind, source = source }) end
+local function define(name, kind, source) registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, source = source }) end
 local function text() return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n") end
 local function reject()
   error(setmetatable({ kind = "context_overflow", rejected = true, response_started = false, provider = "openai",

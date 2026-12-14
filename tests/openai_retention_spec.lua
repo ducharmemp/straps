@@ -260,7 +260,7 @@ for _, mode in ipairs({ 'in-place change', 'replacement' }) do
     key('key', 'codex', 'a')
     run('first')
     assert.same({ 'rs_1' }, private_ids(run('second')))
-    registry.define({ name = 'tool.retention_ping', kind = 'tool', read = true, source = [[return function() return 'pong' end]] })
+    registry.define({ name = 'tool.retention_ping', kind = 'tool', capability = 'read', read = true, source = [[return function() return 'pong' end]] })
     registry.define({ name = 'hook.confirm', kind = 'hook', source = [[return function() return true end]] })
     local transform = mode == 'replacement' and 'body.input = vim.deepcopy(body.input); ' or ''
     local change = 'if body.input[#body.input].content == "third" then ' .. transform .. 'body.input[1].content = "changed" end; body.store = false'
@@ -307,7 +307,7 @@ for _, undo in ipairs({ false, true }) do
       restored = vim.deep_equal(before, state.transcript_lines(buf))
     end
     registry.define({ name = 'fn.log', kind = 'fn', source = [[return function(ev) _G.retention_log(ev) end]] })
-    registry.define({ name = 'tool.retention_ping', kind = 'tool', read = true, source = [[return function() return 'pong' end]] })
+    registry.define({ name = 'tool.retention_ping', kind = 'tool', capability = 'read', read = true, source = [[return function() return 'pong' end]] })
     registry.define({ name = 'hook.confirm', kind = 'hook', source = [[return function() return true end]] })
     output = function(n)
       if n ~= 2 then return items(n) end

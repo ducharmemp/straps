@@ -13,6 +13,7 @@ function M.register_tools()
   define({
     name = "tool.read_file",
     kind = "tool",
+    capability = "read",
     doc = "Read a file through its Neovim buffer, so open unsaved changes are"
       .. " the source of truth (matching edit/write paths). A note is prepended"
       .. " when the file changed on disk since load or was modified by another"
@@ -104,6 +105,7 @@ end
   define({
     name = "tool.write_file",
     kind = "tool",
+    capability = "edit",
     doc = "Write content to a file, creating parent directories as needed and"
       .. " overwriting the file if it exists. The write goes THROUGH the file's"
       .. " Neovim buffer (loaded/created as needed and reused if already open, so"
@@ -228,6 +230,7 @@ end
   define({
     name = "tool.edit_file",
     kind = "tool",
+    capability = "edit",
     doc = "Edit a file by exact plain-text replacement. old_string is matched"
       .. " literally (no regex or Lua patterns) against the file's CURRENT buffer"
       .. " contents (so unsaved user edits are seen). Errors if old_string is not"
@@ -387,6 +390,7 @@ end
   define({
     name = "tool.patch_file",
     kind = "tool",
+    capability = "edit",
     doc = "Apply one or more structured line-range hunks to a file through its"
       .. " live Neovim buffer. Each hunk is {start_line, end_line, new_text,"
       .. " expected_old_text?}: 1-based inclusive lines to replace; for insertion,"

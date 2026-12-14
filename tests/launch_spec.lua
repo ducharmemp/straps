@@ -70,12 +70,57 @@ end)
 
 it(":Straps all grants every grantable category", function()
   local buf = run("Straps all")
-  local want = registry.call("fn.capability")
-  table.sort(want)
+  local want = { "agent_tool", "delete", "edit", "exec", "lua", "net", "spawn" }
   assert(vim.deep_equal(cap_grants(buf), want), "grants: " .. vim.inspect(cap_grants(buf)))
   vim.cmd("close")
 end)
 
+it("offers agent_tool for session grants without changing child categories", function()
+  local buf = run("Straps agent_tool")
+  assert.are.same({ "agent_tool" }, cap_grants(buf))
+  for _, command in ipairs({ "Straps", "StrapsAuto" }) do
+    assert.is_true(vim.tbl_contains(vim.fn.getcompletion(command .. " agent_", "cmdline"), "agent_tool"))
+  end
+  assert.is_false(vim.tbl_contains(registry.call("fn.capability"), "agent_tool"))
+  run("StrapsAuto off")
+  assert.are.same({}, cap_grants(buf))
+  run("StrapsAuto agent_tool")
+  assert.are.same({ "agent_tool" }, cap_grants(buf))
+  vim.cmd("close")
+end)
+
+it("auto all covers app tools and excision until revoked, while definitions still prompt", function()
+  local buf = run("Straps")
+  local ctx = { bufnr = buf }
+  local saved, prompts = vim.fn.confirm, 0
+  vim.fn.confirm = function() prompts = prompts + 1; return 2 end
+  local function confirm(name, input) return registry.call("hook.confirm", name, input, ctx) end
+  local results = {}
+  for _, name in ipairs({ "ask_app", "message_app" }) do
+    registry.define({ name = "tool." .. name, kind = "tool", capability = "agent_tool", source = "return function() end" }, { scope = buf })
+  end
+  local previous = registry.set_active_scope(buf)
+  run("StrapsAuto all")
+  results.ask = confirm("ask_app", {})
+  results.message = confirm("message_app", {})
+  results.excise = confirm("transcript_excise", { blocks = { 2 } })
+  local before = prompts
+  results.define = confirm("registry_define", { kind = "fn", name = "fn.capability", source = "return function() end" })
+  run("StrapsAuto off")
+  results.ask_off = confirm("ask_app", {})
+  results.message_off = confirm("message_app", {})
+  registry.set_active_scope(previous)
+  vim.fn.confirm = saved
+  vim.cmd("close")
+  assert.is_true(results.ask)
+  assert.is_true(results.message)
+  assert.is_true(results.excise)
+  assert.are.equal(0, before)
+  assert.is_false(results.define)
+  assert.is_false(results.ask_off)
+  assert.is_false(results.message_off)
+  assert.are.equal(3, prompts)
+end)
 it(":Straps with an unknown category errors before creating a session", function()
   local before = session_bufs()
   local wins = #vim.api.nvim_list_wins()

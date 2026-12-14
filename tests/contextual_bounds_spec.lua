@@ -5,7 +5,7 @@ package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.pa
 
 local registry, state, loop, controller, raw_input, raw_formats, bodies, original_encode, session_dir
 local marker = "bounds-raw-input-must-not-be-rendered"
-local function define(name, kind, source) registry.define({ name = name, kind = kind, source = source }) end
+local function define(name, kind, source) registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, source = source }) end
 
 before_each(function()
   for _, name in ipairs({ "loop", "registry", "state", "contextual", "authorization", "consent" }) do package.loaded["straps." .. name] = nil end

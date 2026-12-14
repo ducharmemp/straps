@@ -145,7 +145,7 @@ end)
 
 it("preserves text and tool order, runs one call, and keeps terminal-only text", function()
   registry.define({ name = "hook.confirm", kind = "hook", source = "return function() return true end" })
-  registry.define({ name = "tool.phase_ping", kind = "tool", source = "return function() _G.phase_ping = _G.phase_ping + 1; return 'pong' end" })
+  registry.define({ name = "tool.phase_ping", kind = "tool", capability = "agent_tool", source = "return function() _G.phase_ping = _G.phase_ping + 1; return 'pong' end" })
   _G.phase_ping = 0
   local tool = { type = "tool_use", id = "p", name = "phase_ping", input = vim.empty_dict() }
   handler = function(_, ctx, n)

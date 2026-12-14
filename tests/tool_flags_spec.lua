@@ -28,10 +28,12 @@ it("rejects non-booleans and flags on non-tools before replacing the entry", fun
   for _, flag in ipairs({ "read", "write" }) do
     for _, kind in ipairs({ "tool", "fn", "skill", "hook" }) do
       local spec = { name = kind .. ".flags_invalid", kind = kind, source = source }
-      local prior = registry.define(spec)
+      local trusted = vim.tbl_extend("force", spec, { capability = kind == "tool" and "agent_tool" or nil })
+      local prior = registry.define(trusted)
       for _, value in ipairs(kind == "tool" and { "false", 1, {} } or { false, true }) do
         spec[flag] = value
-        local ok, err = pcall(registry.define, spec)
+        trusted[flag] = value
+        local ok, err = pcall(registry.define, trusted)
         assert.is_false(ok)
         assert.matches(flag, err, 1, true)
         assert.same(prior.identity, registry.get(spec.name).identity)

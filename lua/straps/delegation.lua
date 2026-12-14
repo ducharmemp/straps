@@ -233,4 +233,140 @@ function M.check_provider(ctx, argv)
   return (key and vim.fn.sha256(key) or nil) == expected.account
 end
 
+function M.wait(ctx, buffers, opts)
+  opts = opts or {}
+  local loop = require("straps.loop")
+  local reports = require("straps.call_report")
+
+  local children, records, waiting, bad = {}, {}, {}, {}
+  for _, b in ipairs(buffers) do
+    local child = math.floor(tonumber(b) or -1)
+    local ok_valid, record = M.wait_target(ctx.bufnr, child)
+    if ok_valid then
+      children[#children + 1] = child
+      records[child] = record
+      if not record or reports.active(record) then waiting[#waiting + 1] = child end
+    else
+      bad[#bad + 1] = child
+    end
+  end
+
+  local function in_run(child)
+    return not records[child] or reports.active(records[child])
+  end
+  local function claim(child, value)
+    if records[child] then
+      records[child].claimed = value
+    else
+      pcall(function() vim.b[child].straps_spawn_claimed = value end)
+    end
+  end
+  for _, c in ipairs(waiting) do claim(c, true) end
+  pcall(function()
+    local queue = vim.b[ctx.bufnr].straps_steering
+    if type(queue) ~= "table" or #queue == 0 then return end
+    local prefixes = {}
+    for _, c in ipairs(waiting) do
+      prefixes[#prefixes + 1] = ("[straps] subagent buffer %d: "):format(c)
+    end
+    local kept = {}
+    for _, entry in ipairs(queue) do
+      local s, source = loop.steering_entry(entry)
+      local drop = false
+      if source == "harness" then
+        for _, pre in ipairs(prefixes) do
+          if s:sub(1, #pre) == pre then
+            drop = true
+            break
+          end
+        end
+      end
+      if not drop then kept[#kept + 1] = entry end
+    end
+    if #kept ~= #queue then vim.b[ctx.bufnr].straps_steering = #kept > 0 and kept or nil end
+  end)
+
+  local timed_out = {}
+  local woken = false
+  local function steering_queued()
+    if opts.ignore_messages then return false end
+    local queue
+    pcall(function() queue = vim.b[ctx.bufnr].straps_steering end)
+    return type(queue) == "table" and #queue > 0
+  end
+  local unregister
+  local ok_wait, wait_err = pcall(function()
+    if #waiting == 0 then return end
+    if ctx.on_cancel then
+      unregister = ctx.on_cancel(function()
+        for _, c in ipairs(waiting) do
+          if in_run(c) and loop.running(c) then pcall(loop.stop, c) end
+          claim(c, nil)
+        end
+      end, true)
+    end
+    ctx.await(function(resolve)
+      local starts = {}
+      for _, c in ipairs(waiting) do
+        local started = vim.uv.now()
+        pcall(function() started = vim.b[c].straps_spawn_started_ms or started end)
+        starts[c] = started
+      end
+      local function poll()
+        local pending = false
+        for _, c in ipairs(waiting) do
+          if in_run(c) and loop.running(c) then
+            local limit = 600000
+            pcall(function() limit = vim.b[c].straps_spawn_timeout_ms or 600000 end)
+            if vim.uv.now() - starts[c] >= limit then
+              timed_out[c] = true
+              if opts.on_timeout then pcall(opts.on_timeout, c) end
+              pcall(loop.stop, c)
+            else
+              pending = true
+            end
+          end
+        end
+        if not pending then
+          resolve(true)
+        elseif steering_queued() then
+          woken = true
+          resolve(true)
+        else
+          vim.defer_fn(poll, 100)
+        end
+      end
+      poll()
+    end)
+    ctx.await(function(resolve) vim.defer_fn(resolve, 200) end)
+  end)
+  if type(unregister) == "function" then unregister() end
+  for _, c in ipairs(waiting) do claim(c, nil) end
+  if not ok_wait then error(wait_err, 0) end
+
+  local results, stop_pending = {}, false
+  for _, child in ipairs(children) do
+    local nm = ""
+    pcall(function() nm = vim.api.nvim_buf_get_name(child) end)
+    local where = nm ~= "" and vim.fn.fnamemodify(nm, ":~:.") or ("buffer " .. child)
+    local task = ""
+    pcall(function() task = vim.b[child].straps_task or "" end)
+    local record = records[child]
+    local result = { child = child, task = task, where = where, answer = "" }
+    if not timed_out[child] and woken and in_run(child) and loop.running(child) then
+      result.status = "still running"
+    else
+      result.answer = record and (record.answer or "") or reports.answer(child)
+      result.status = timed_out[child] and "timed out (stopped)" or "finished"
+      if record and record.status == "unavailable" then result.status = "initial run unavailable" end
+      if timed_out[child] and record and reports.active(record) then
+        result.status, stop_pending = "timed out (stop pending)", true
+      end
+    end
+    if record then result.report = reports.render(record) end
+    results[#results + 1] = result
+  end
+  return { children = results, bad = bad, early = woken, stop_pending = stop_pending }
+end
+
 return M

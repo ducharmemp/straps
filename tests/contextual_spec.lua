@@ -87,7 +87,7 @@ before_each(function()
     package.loaded["straps.registry"] = assert(loadstring(source, "@" .. root .. "/lua/straps/registry.lua"))()
   end
   registry, auth = require("straps.registry"), require("straps.authorization")
-  registry.define({ name = "tool.sample", kind = "tool", source = "return function(input) return input.value end" })
+  registry.define({ name = "tool.sample", kind = "tool", capability = "agent_tool", source = "return function(input) return input.value end" })
   adapters, screens, consent_screens = {}, {}, {}
   factories, assessed, enqueued, facts, composition = 0, 0, 0, "original", "composer"
   standing = { id = "standing", config_hash = "config", sources = {} }
@@ -790,7 +790,7 @@ for _, choice in ipairs({ "reject", "once" }) do
   it("consumes the original denial reopen after " .. (choice == "reject" and "rejection" or "a later confirmation veto"), function()
     local replays, confirmations, bodies = 0, 0, 0
     _G.contextual_replay_body = function() bodies = bodies + 1; return 7 end
-    registry.define({ name = "tool.sample", kind = "tool", source = "return function() return _G.contextual_replay_body() end" })
+    registry.define({ name = "tool.sample", kind = "tool", capability = "agent_tool", source = "return function() return _G.contextual_replay_body() end" })
     config.consent_display = function(_, answer) answer(answer_choice) end
     config.replay = function(_, oldctx, fresh_gate)
       replays = replays + 1
@@ -830,7 +830,7 @@ for _, scenario in ipairs({ "hard denial", "missing disclosure", "failed synthes
       return result
     end
     _G.contextual_override_body = function() bodies = bodies + 1; return 7 end
-    registry.define({ name = "tool.sample", kind = "tool", source = "return function() return _G.contextual_override_body() end" })
+    registry.define({ name = "tool.sample", kind = "tool", capability = "agent_tool", source = "return function() return _G.contextual_override_body() end" })
     config.consent_display = function(view, answer) shown = view; answer("once") end
     config.replay = function(_, oldctx, fresh_gate)
       local freshctx = { bufnr = oldctx.bufnr }
@@ -1114,7 +1114,7 @@ it("delegates only capabilities permitted by the real parent and child ceilings"
     local plan = adapters.children.prepare("spawn", 1, options)
     return adapters.children.attach(plan, child, subset, { scope = child })
   end
-  registry.define({ name = "tool.spawn", kind = "tool", source = "return function(input) return _G.contextual_ceiling_child(input) end" })
+  registry.define({ name = "tool.spawn", kind = "tool", capability = "spawn", source = "return function(input) return _G.contextual_ceiling_child(input) end" })
   config.disclosure = { approved = true }
   contextual.setup(config)
   adapters.human.create(1)
@@ -1157,7 +1157,7 @@ it("requires successful final-scope child receipt commit before delegation activ
     local plan = adapters.children.prepare("spawn", 1, options)
     adapters.children.attach(plan, 2, options.delegation, token)
   end
-  registry.define({ name = "tool.spawn", kind = "tool", source = "return function(input) return _G.contextual_receipt_child(input) end" })
+  registry.define({ name = "tool.spawn", kind = "tool", capability = "spawn", source = "return function(input) return _G.contextual_receipt_child(input) end" })
   boot(true)
   adopt()
   local subset = { targets = {}, effects = {}, capabilities = { "sample" }, sources = { auth.snapshot(1).adopted[1] } }
@@ -1184,7 +1184,7 @@ it("rejects a failed child commit and leaves copied forks suspended without auth
     local plan = adapters.children.prepare("spawn", 1, options)
     return adapters.children.attach(plan, child, nil, token)
   end
-  registry.define({ name = "tool.spawn", kind = "tool", source = "return function(input) return _G.contextual_receipt_child(input) end" })
+  registry.define({ name = "tool.spawn", kind = "tool", capability = "spawn", source = "return function(input) return _G.contextual_receipt_child(input) end" })
   boot(true)
   adopt()
   local ctx = { bufnr = 1 }
@@ -1215,7 +1215,7 @@ it("binds child delegation to frozen options and subscribes delegated children t
     adapters.children.attach(plan, child, subset, { scope = child })
     return "attached"
   end
-  registry.define({ name = "tool.spawn", kind = "tool", source = "return function() return _G.contextual_child_fixture() end" })
+  registry.define({ name = "tool.spawn", kind = "tool", capability = "spawn", source = "return function() return _G.contextual_child_fixture() end" })
   boot(true)
   adopt()
   subset = { targets = {}, effects = {}, capabilities = { "sample" }, sources = { auth.snapshot(1).adopted[1] } }

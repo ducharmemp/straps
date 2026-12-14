@@ -24,7 +24,7 @@ before_each(function()
     source = source:sub(1, first - 1) .. change[2] .. source:sub(last + 1)
   end
   registry = assert(loadstring(source, "@" .. root .. "/lua/straps/registry.lua"))()
-  registry.define({ name = "tool.sample", kind = "tool", source = "return function() _G.input_limit_body(); return true end" })
+  registry.define({ name = "tool.sample", kind = "tool", capability = "agent_tool", source = "return function() _G.input_limit_body(); return true end" })
   assessed, bodies = 0, 0
   _G.input_limit_body = function() bodies = bodies + 1 end
 end)

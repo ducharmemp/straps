@@ -553,7 +553,7 @@ return function(input, ctx)
       end
       if not drop then kept[#kept + 1] = entry end
     end
-    if #kept ~= #queue then vim.b[ctx.bufnr].straps_steering = kept end
+    if #kept ~= #queue then vim.b[ctx.bufnr].straps_steering = #kept > 0 and kept or nil end
   end)
 
   -- Await ALL outstanding children in a SINGLE await: one poll loop checks

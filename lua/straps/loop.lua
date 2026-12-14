@@ -886,6 +886,11 @@ function M.stop_then(bufnr, finish, abort)
   M.user_stop(bufnr)
 end
 
+local function steering_pending(bufnr)
+  local queue = vim.b[bufnr].straps_steering
+  return type(queue) == "table" and #queue > 0
+end
+
 -- Drain the steering queue (vim.b straps_steering): append each queued entry's
 -- text as an ordinary user block and clear the queue. Returns true if anything
 -- was drained. The buffer IS the request, so the next parse picks these up.
@@ -893,6 +898,7 @@ local function drain_steering(bufnr)
   local state = require("straps.state")
   local queue = vim.b[bufnr].straps_steering
   if type(queue) ~= "table" or #queue == 0 then
+    if type(queue) == "table" then vim.b[bufnr].straps_steering = nil end
     return false
   end
   for _, entry in ipairs(queue) do
@@ -1010,7 +1016,7 @@ local function run_turns(bufnr, ctx, run)
     -- not with an opaque HTTP 400 after a round trip.
     local function can_continue()
       return continuation and not run.cancelled and runs[bufnr] == run and route_current(continuation.route)
-        and continuation.tick == vim.api.nvim_buf_get_changedtick(bufnr) and not vim.b[bufnr].straps_steering
+        and continuation.tick == vim.api.nvim_buf_get_changedtick(bufnr) and not steering_pending(bufnr)
     end
     if continuation and not can_continue() then return run.cancelled and cancelled_note() or "ok" end
     if not continuation and (#parsed.messages == 0 or parsed.messages[#parsed.messages].role ~= "user") then
@@ -1060,7 +1066,7 @@ local function run_turns(bufnr, ctx, run)
       run.image.check(request)
     elseif not management.rollover_protected(bufnr) then
       local function validate()
-        assert(not run.cancelled and runs[bufnr] == run and not vim.b[bufnr].straps_steering,
+        assert(not run.cancelled and runs[bufnr] == run and not steering_pending(bufnr),
           "rollover: run cancelled or steering pending")
         assert(not management.rollover_protected(bufnr), "rollover: transcript protection changed")
         assert(vim.api.nvim_buf_get_changedtick(bufnr) == parsed_tick, "rollover: transcript changed")
@@ -1123,7 +1129,7 @@ local function run_turns(bufnr, ctx, run)
     else
       if final_guard then
         ctx.rollover_guard = function(prepared)
-          assert(not run.cancelled and runs[bufnr] == run and not vim.b[bufnr].straps_steering
+          assert(not run.cancelled and runs[bufnr] == run and not steering_pending(bufnr)
             and vim.api.nvim_buf_get_changedtick(bufnr) == run.evidence_stream.tick, "rollover: successor changed before dispatch")
           if not vim.deep_equal(registry.call("fn.build_tools"), tools) then error("rollover: tools changed before dispatch") end
           final_guard(prepared)
@@ -1450,8 +1456,7 @@ function M.start(bufnr, opts)
     vim.notify("straps: a run is already active for this buffer", vim.log.levels.WARN)
     return
   end
-  local queued = vim.b[bufnr].straps_steering
-  local unsendable = not (type(queued) == "table" and #queued > 0) and nothing_to_send(bufnr)
+  local unsendable = not steering_pending(bufnr) and nothing_to_send(bufnr)
   if unsendable then
     vim.notify("straps: nothing to send — " .. unsendable, vim.log.levels.WARN)
     return

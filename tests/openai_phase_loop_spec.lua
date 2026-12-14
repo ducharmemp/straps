@@ -54,6 +54,27 @@ it("dispatches a commentary tail on the same route without a user message", func
   assert.is_false(guard_changed)
 end)
 
+it("continues the commentary tail when an empty steering queue appears before dispatch", function()
+  local build_tools, injected = registry.call, false
+  registry.call = function(name, ...)
+    if name == "fn.build_tools" and #calls == 1 then
+      vim.b[buf].straps_steering = {}
+      injected = true
+    end
+    return build_tools(name, ...)
+  end
+  handler = function(_, _, n)
+    if n == 1 then return response({ text("Checking.", "commentary") }, true) end
+    return response({ text("Done.", "final_answer") })
+  end
+  assert.are.equal("ok", run())
+  assert.is_true(injected)
+  assert.are.equal(2, #calls)
+  assert.are.same({ role = "assistant", content = { text("Checking.", "commentary") } }, calls[2][2])
+  assert.are.equal(2, #calls[2])
+  assert.is_nil(vim.b[buf].straps_steering)
+end)
+
 it("limits repeated commentary with max_turns", function()
   vim.b[buf].straps_max_turns = 2
   handler = function() return response({ text("Working", "commentary") }, true) end

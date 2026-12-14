@@ -818,6 +818,11 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   notice: subagent completion, watch, autocmd bridge) or `"agent"`
   (`send_message`). Readers go through `loop.steering_entry(entry)`, which also
   accepts a legacy plain string as a user entry.
+- An empty queue counts as no queue. A `{}` in vim.b reads back as a truthy
+  table, so the loop tests for pending steering by length (`steering_pending`),
+  never by truthiness; draining sets an empty table to nil, and a `spawn_wait`
+  that drops every queued entry writes nil, not `{}`. A stray `{}` once failed
+  every later turn's rollover check with "run cancelled or steering pending".
 - `loop.steer(bufnr, text, opts)`: `opts = { quiet, source }` (source defaults
   to `"user"`); a legacy boolean `opts` is `quiet`, and a quiet legacy caller
   is the harness. If a run is active, push onto the queue (read
@@ -2183,9 +2188,10 @@ API names (registry names prefixed `tool.`):
   Before its first await (one synchronous segment, so no child can finish
   in between) it also **claims** each validated child
   (`vim.b[child].straps_spawn_claimed = true`) and drops any already-queued
-  completion notice for it from the parent's steering queue — see below. Only
-  entries with source `harness` are candidates, so text the user typed with the
-  notice prefix stays. A child buffer wiped mid-wait no longer aborts the call:
+  completion notice for it from the parent's steering queue (a queue left empty
+  is set to nil) — see below. Only entries with source `harness` are
+  candidates, so text the user typed with the notice prefix stays. A child
+  buffer wiped mid-wait no longer aborts the call:
   `nvim_buf_get_name` is pcall'd, so one dead child cannot lose its live
   siblings' answers.
   **Early return.** The poll also resolves when the parent's steering queue is

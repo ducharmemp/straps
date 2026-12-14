@@ -445,6 +445,47 @@ it("spawn_wait claims its children and drops their queued notices", function()
   assert(out:find("subagent (buffer", 1, true), "spawn_wait should still return its report")
 end)
 
+it("spawn_wait clears the steering queue when it drops every queued notice", function()
+  local parent = state.new_session()
+  local mine_a = child_of(parent, "A")
+  local mine_b = child_of(parent, "B")
+  vim.b[parent].straps_steering = {
+    { text = ("[straps] subagent buffer %d: finished"):format(mine_a), source = "harness" },
+    { text = ("[straps] subagent buffer %d: finished"):format(mine_b), source = "harness" },
+  }
+  local unpack = unpack or table.unpack
+  local function pack(...) return { n = select("#", ...), ... } end
+  local out, finished, co
+  local ctx = {
+    bufnr = parent,
+    await = function(start)
+      local resolved = false
+      start(function(...)
+        if resolved then return end
+        resolved = true
+        local a = pack(...)
+        vim.schedule(function()
+          if coroutine.status(co) == "suspended" then
+            local ok, e = coroutine.resume(co, unpack(a, 1, a.n))
+            if not ok then finished = true; error(e) end
+          end
+        end)
+      end)
+      return coroutine.yield()
+    end,
+  }
+  co = coroutine.create(function()
+    out = registry.call("tool.spawn_wait", { buffers = { mine_a, mine_b } }, ctx)
+    finished = true
+  end)
+  local ok, err = coroutine.resume(co)
+  assert(ok, tostring(err))
+  assert(vim.wait(10000, function() return finished end, 20), "spawn_wait did not return")
+  assert(out:find("subagent (buffer", 1, true), "spawn_wait should still return its report")
+  assert(vim.b[parent].straps_steering == nil,
+    "an emptied queue must be cleared, not left as {}: " .. vim.inspect(vim.b[parent].straps_steering))
+end)
+
 it("the dedupe prefix cannot confuse child 1 with child 12", function()
   -- "buffer 1: " must not prefix-match "buffer 12: " — the trailing ": " is
   -- what makes that true, and the notice text contains [ ] so a pattern match

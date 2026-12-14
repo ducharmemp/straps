@@ -33,7 +33,7 @@ local function reply(opts, done, part)
   done({ code = 0, stderr = 'STRAPS_HTTP_STATUS:200\n' })
 end
 
-local function exercise(steer_during_summary)
+local function fixture_session()
   dir = vim.fn.tempname()
   require('straps').config.session_dir = dir
   define('fn.system_prompt', 'fn', "return function() return 'CHAIN-SYSTEM' end")
@@ -44,6 +44,11 @@ local function exercise(steer_during_summary)
   define('tool.record', 'tool', 'return function(input) return _G.chain_record(input.n) end')
   local buf = state.new_session()
   require('straps.ui').show_session(buf, 'none')
+  return buf
+end
+
+local function exercise(steer_during_summary, empty_queue_during_summary)
+  local buf = fixture_session()
   local original, latest = 'ORIGINAL HUMAN REQUEST', 'LATEST HUMAN STEERING'
   local sources = { 'FIRST FULL RESULT ' .. string.rep('a', 70000), 'SECOND FULL RESULT ' .. string.rep('b', 70000) }
   local calls, paths, requests, summary_inputs, saved, effects, expected_inputs = {}, {}, {}, {}, {}, {}, {}
@@ -71,6 +76,7 @@ local function exercise(steer_during_summary)
       vim.schedule(function()
         if n == 1 then send(buf, latest) end
         if is_summary and steer_during_summary then send(buf, 'NEW STEER DURING SUMMARY') end
+        if is_summary and empty_queue_during_summary then vim.b[buf].straps_steering = {} end
         reply(opts, done, part)
       end)
       return { kill = function() end }
@@ -112,7 +118,31 @@ local function exercise(steer_during_summary)
   check('chain-summary', has(summary_inputs[2], 'CHAIN-SUMMARY-1'), true)
   check('chain-path', has(summary_inputs[2], paths[1]), true)
   check('final-answer', has(disk(paths[3]), 'CHAIN-FINISHED'), true)
+  if empty_queue_during_summary then check('empty-queue-cleared', vim.b[buf].straps_steering, nil) end
 end
 
 it('rolls a live run twice with complete predecessors and one tool execution per call', function() exercise(false) end)
 it('keeps steering received during summary generation without dispatching the stale handoff', function() exercise(true) end)
+it('rolls over when an empty steering queue appears during summary generation', function() exercise(false, true) end)
+
+it('dispatches and clears an empty steering queue left on the buffer before the run', function()
+  local buf = fixture_session()
+  vim.b[buf].straps_steering = {}
+  local calls, system = 0, vim.system
+  local ok, err = pcall(function()
+    vim.system = function(_, opts, done)
+      calls = calls + 1
+      vim.schedule(function() reply(opts, done, { type = 'text', text = 'EMPTY-QUEUE-ANSWER' }) end)
+      return { kill = function() end }
+    end
+    send(buf, 'hello')
+    assert(vim.wait(5000, function() return not loop.running(buf) end, 5), 'live run hung')
+  end)
+  vim.system = system
+  assert(ok, err)
+  local text = table.concat(state.transcript_lines(buf), '\n')
+  check('empty-queue-provider-calls', calls, 1)
+  check('empty-queue-answer', has(text, 'EMPTY-QUEUE-ANSWER'), true)
+  check('empty-queue-no-run-error', has(text, 'straps: run error'), false)
+  check('empty-queue-drained', vim.b[buf].straps_steering, nil)
+end)

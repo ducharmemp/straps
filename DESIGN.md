@@ -832,9 +832,9 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   steer, like a user-sourced `loop.start(bufnr, opts)` (source defaults to
   `"user"`), re-arms watch wakes (see "Lifecycle watches").
 - A non-empty queue ends a `spawn_wait` in progress early, so the agent reads
-  the entry at its next turn (see `spawn_wait`). `fanout` passes
-  `ignore_messages` to `delegation.wait`, so queued entries wait until it
-  returns.
+  the entry at its next turn (see `spawn_wait`). It ends fanout's
+  `delegation.wait` early too, but fanout keeps waiting for the worker's run
+  to end, so queued entries wait until fanout returns.
 - Draining (single helper): pop all queued entries and
   `state.append(bufnr, "user", nil, text)` each, clear the queue. Called at
   two points in `run_turns`:
@@ -2199,8 +2199,7 @@ API names (registry names prefixed `tool.`):
   buffer wiped mid-wait no longer aborts the call:
   `nvim_buf_get_name` is pcall'd, so one dead child cannot lose its live
   siblings' answers.
-  **Early return.** Unless `opts.ignore_messages` is set (fanout sets it), the
-  poll also resolves when the parent's steering queue is non-empty, whatever
+  **Early return.** The poll also resolves when the parent's steering queue is non-empty, whatever
   the entry's source (user, agent message, a notice for a
   child outside this wait, a watch notice). A message that sits unread while
   the parent blocks is the bug this prevents: before it, a child's
@@ -2230,14 +2229,42 @@ API names (registry names prefixed `tool.`):
   edits) when its buffer and text still match, otherwise it is `findings list
   replaced`. Each spawn goes through `registry.call("tool.spawn")`, so guards and
   `hook.confirm` see it, and each wait is `delegation.wait(cctx, {child},
-  {ignore_messages=true})`, which claims the worker and silences its notice.
-  A stop marks every unfinished entry `cancelled`, except an entry whose worker
-  had already timed out or ended, which keeps its timeout status or reports
-  that run's ending through the same mapping. A worker that ends while being
-  collected reports its `b:straps_run_reason`: `finished` for "ok", `cancelled`
-  when it was stopped on its own, otherwise `ended: <reason>`. After a timeout
-  the body waits for the worker's run to end before starting that file's next
-  entry. `fn.fanout_limit` is called before the first spawn; if it raises, every
+  {on_timeout=...})`, which claims the worker and silences its notice; if a
+  queued message ends the wait early, `collect` keeps waiting for the run to
+  end under the same deadline (`b:straps_spawn_started_ms` plus
+  `b:straps_spawn_timeout_ms`) and stops the worker when it passes.
+  Each entry records facts as they happen: `child` when its worker spawns and
+  `timed_out` when its deadline stops it, either in `delegation.wait` (through
+  `opts.on_timeout`, before the wait's settle await) or in `collect`, which
+  keeps checking the deadline after the wait returns and stops each run of the
+  worker that is still going past it (a `User StrapsRunStart` autocmd counts
+  each worker's runs, so a new run is stopped once and a stopping one is left
+  alone). The wait runs in the same synchronous step as the spawn, so it rejects
+  its target only when the worker's buffer was wiped during the spawn; it then
+  returns at once, and `outcome` reports the run end recorded for that buffer. One `settle(entry, status)`
+  sets the status once and fires the final event. Its status comes from one
+  `outcome(entry)`: `timed out (stopped)` if the deadline stopped it,
+  `cancelled` if the worker is still running (a parent stop), otherwise how its
+  run ended: `finished` for "ok", `cancelled` for "cancelled",
+  `ended: <reason>` for anything else. A `User StrapsRunEnd` autocmd that lives
+  for the call records the reason (`cancelled` when the event says the run was
+  stopped) and answer of the latest run of each child of this session when it
+  ends (a worker it spawned counts even after its buffer is wiped),
+  including a run that ends inside `tool.spawn`, so a worker buffer wiped
+  afterwards keeps them; `b:straps_run_reason` is the fallback, and also what a
+  run that ends without `StrapsRunEnd` (a transaction fault) reports, because
+  `StrapsRunStart` clears the previous run's record. Both autocmds sit in one
+  augroup per call, deleted when the call returns. A kept `ctx.on_cancel`
+  handler covers a call that never returns (a transaction fault on the parent
+  leaves the fanout coroutine suspended): `stop_backstop_ms` + 1000 ms after the
+  cancel, if the call has not returned, it stops every worker whose entry has
+  no status (a transaction fault does not cascade to children), settles every
+  entry and deletes the augroup. `collect` calls it after the worker's
+  run ends, and after a parent stop `finalize` calls it for every spawned entry
+  without a status (an unspawned one is `cancelled`), so both paths agree. After a timeout the body waits for the worker's
+  run to end before starting that file's next entry. While it waits, fanout
+  keeps `b:straps_spawn_claimed` set, so a run started in that window sends no
+  completion notice; `settle` clears the claim. `fn.fanout_limit` is called before the first spawn; if it raises, every
   runnable entry fires `not started` and the call errors. The result lists each entry's
   status and answer and the indices to re-run. Workers default to
   `allow = {"edit"}`.

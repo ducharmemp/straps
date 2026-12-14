@@ -289,7 +289,6 @@ function M.wait(ctx, buffers, opts)
   local timed_out = {}
   local woken = false
   local function steering_queued()
-    if opts.ignore_messages then return false end
     local queue
     pcall(function() queue = vim.b[ctx.bufnr].straps_steering end)
     return type(queue) == "table" and #queue > 0

@@ -89,6 +89,11 @@ vim.notify = function(msg, ...)
   return original_notify(msg, ...)
 end
 
+local fanout_events = {}
+vim.api.nvim_create_autocmd("User", { pattern = "StrapsFanout", callback = function(ev)
+  fanout_events[#fanout_events + 1] = vim.deepcopy(ev.data)
+end })
+
 local function wait_for(fn, what) assert(vim.wait(10000, fn, 10), what or "condition timed out") end
 
 local function active_session()
@@ -167,8 +172,11 @@ it("stops its workers when a replayed fanout is cancelled", function()
   wait_for(function() return #worker_turns == 1 end, "worker did not start")
   local worker = worker_turns[1]
   assert.is_true(loop.running(worker))
+  fanout_events = {}
   loop.stop(buf)
   wait_for(function() return not loop.running(worker) end, "worker still running after the stop")
+  wait_for(function() return #fanout_events > 0 end, "no final StrapsFanout event after the stop")
+  assert.equals("cancelled", fanout_events[1].status)
   assert.is_true(result)
   assert.is_nil(operation_errors[1], operation_errors[1])
 end)

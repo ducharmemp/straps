@@ -1591,18 +1591,26 @@ return function(input, ctx)
 
   local function settle(entry, status, answer)
     if entry.status then return end
+    if entry.child then pcall(function() vim.b[entry.child].straps_spawn_claimed = nil end) end
     entry.status, entry.answer = status, answer
     event(entry, status)
   end
+  local run_ends, run_starts, children = {}, {}, {}
+  local function record_end(ev)
+    local b = type(ev.data) == "table" and ev.data.bufnr
+    local parent
+    pcall(function() parent = vim.b[b].straps_parent end)
+    if parent ~= ctx.bufnr and not children[b] then return end
+    run_ends[b] = { reason = ev.data.cancelled and "cancelled" or ev.data.reason,
+      answer = require("straps.call_report").answer(b) }
+  end
   local function outcome(entry)
-    if entry.lost then
-      return "error", "worker buffer " .. entry.child .. " is no longer a subagent of this session"
-    end
-    if require("straps.loop").running(entry.child) then return "cancelled" end
-    local answer = require("straps.call_report").answer(entry.child)
+    local run_end = run_ends[entry.child]
+    local answer = run_end and run_end.answer or require("straps.call_report").answer(entry.child)
     if entry.timed_out then return "timed out (stopped)", answer end
-    local reason
-    pcall(function() reason = vim.b[entry.child].straps_run_reason end)
+    if require("straps.loop").running(entry.child) then return "cancelled" end
+    local reason = run_end and run_end.reason
+    if not reason then pcall(function() reason = vim.b[entry.child].straps_run_reason end) end
     if reason == "ok" then return "finished", answer end
     if reason == "cancelled" then return "cancelled", answer end
     return "ended: " .. tostring(reason or "unknown"), answer
@@ -1626,13 +1634,26 @@ return function(input, ctx)
     local child = tonumber(out:match("subagent started — buffer (%d+)"))
     if not child then return settle(entry, "not started", out) end
     entry.child = child
+    children[child] = true
     event(entry, "started")
   end
   local function collect(entry, c)
-    local res = delegation.wait(c, { entry.child }, { ignore_messages = true,
-      on_timeout = function() entry.timed_out = true end })
-    entry.lost = res.children[1] == nil
-    while not entry.lost and require("straps.loop").running(entry.child) do
+    local stopped_run
+    delegation.wait(c, { entry.child }, { on_timeout = function()
+      entry.timed_out, stopped_run = true, run_starts[entry.child] or 0
+    end })
+    pcall(function() vim.b[entry.child].straps_spawn_claimed = true end)
+    local started, limit = vim.uv.now(), 600000
+    pcall(function()
+      started = vim.b[entry.child].straps_spawn_started_ms or started
+      limit = vim.b[entry.child].straps_spawn_timeout_ms or limit
+    end)
+    while require("straps.loop").running(entry.child) do
+      local current = run_starts[entry.child] or 0
+      if stopped_run ~= current and vim.uv.now() - started >= limit then
+        entry.timed_out, stopped_run = true, current
+        pcall(require("straps.loop").stop, entry.child)
+      end
       c.await(function(resolve) vim.defer_fn(resolve, 50) end)
     end
     settle(entry, outcome(entry))
@@ -1680,53 +1701,84 @@ return function(input, ctx)
     return table.concat(out, "\n\n")
   end
 
-  local first = runnable[1]
-  if not first then return report() end
-  local ok_limit, limit = pcall(registry.try_call, "fn.fanout_limit")
-  if not ok_limit then abort(nil, "fn.fanout_limit failed", limit) end
-  limit = tonumber(limit) or 10
-  local ok_first, first_err = pcall(start, first, ctx)
-  if ctx.cancelled() then
+  local function run()
+    local first = runnable[1]
+    if not first then return report() end
+    local ok_limit, limit = pcall(registry.try_call, "fn.fanout_limit")
+    if not ok_limit then abort(nil, "fn.fanout_limit failed", limit) end
+    limit = tonumber(limit) or 10
+    local ok_first, first_err = pcall(start, first, ctx)
+    if ctx.cancelled() then
+      finalize()
+      return report()
+    end
+    if not ok_first then abort(first, "the first worker did not start", first_err) end
+    if not first.child then abort(first, "the first worker did not start", first.answer or first.status) end
+
+    local files, by_buf = {}, {}
+    for _, entry in ipairs(runnable) do
+      if not by_buf[entry.bufnr] then
+        by_buf[entry.bufnr] = {}
+        files[#files + 1] = entry.bufnr
+      end
+      table.insert(by_buf[entry.bufnr], entry)
+    end
+    local queue = {}
+    for i = 2, #files do queue[#queue + 1] = files[i] end
+    local function run_file(c, list, first_started)
+      for k, entry in ipairs(list) do
+        local ok, err = pcall(function()
+          if not (k == 1 and first_started) then start(entry, c) end
+          if entry.child then collect(entry, c) end
+        end)
+        if not ok then settle(entry, "error", tostring(err)) end
+      end
+    end
+    local function body(first_body)
+      return function(c)
+        if first_body then run_file(c, by_buf[files[1]], true) end
+        local b = table.remove(queue, 1)
+        while b do
+          run_file(c, by_buf[b], false)
+          b = table.remove(queue, 1)
+        end
+      end
+    end
+    local bodies = { body(true) }
+    for _ = 2, math.min(limit, #files) do bodies[#bodies + 1] = body(false) end
+    ctx.run_parallel(bodies)
     finalize()
     return report()
   end
-  if not ok_first then abort(first, "the first worker did not start", first_err) end
-  if not first.child then abort(first, "the first worker did not start", first.answer or first.status) end
-
-  local files, by_buf = {}, {}
-  for _, entry in ipairs(runnable) do
-    if not by_buf[entry.bufnr] then
-      by_buf[entry.bufnr] = {}
-      files[#files + 1] = entry.bufnr
-    end
-    table.insert(by_buf[entry.bufnr], entry)
+  local group = vim.api.nvim_create_augroup(("straps_fanout_%d_%d"):format(ctx.bufnr, vim.uv.hrtime()), {})
+  vim.api.nvim_create_autocmd("User", { group = group, pattern = "StrapsRunEnd", callback = record_end })
+  vim.api.nvim_create_autocmd("User", { group = group, pattern = "StrapsRunStart", callback = function(ev)
+    local b = type(ev.data) == "table" and ev.data.bufnr
+    if children[b] then run_ends[b], run_starts[b] = nil, (run_starts[b] or 0) + 1 end
+  end })
+  local returned = false
+  local function cleanup()
+    pcall(vim.api.nvim_del_augroup_by_id, group)
   end
-  local queue = {}
-  for i = 2, #files do queue[#queue + 1] = files[i] end
-  local function run_file(c, list, first_started)
-    for k, entry in ipairs(list) do
-      local ok, err = pcall(function()
-        if not (k == 1 and first_started) then start(entry, c) end
-        if entry.child then collect(entry, c) end
-      end)
-      if not ok then settle(entry, "error", tostring(err)) end
-    end
-  end
-  local function body(first_body)
-    return function(c)
-      if first_body then run_file(c, by_buf[files[1]], true) end
-      local b = table.remove(queue, 1)
-      while b do
-        run_file(c, by_buf[b], false)
-        b = table.remove(queue, 1)
+  local unregister = ctx.on_cancel(function()
+    local cfg = rawget(require("straps"), "config") or {}
+    vim.defer_fn(function()
+      if returned then return end
+      for _, entry in ipairs(runnable) do
+        if entry.child and not entry.status and require("straps.loop").running(entry.child) then
+          pcall(require("straps.loop").stop, entry.child)
+        end
       end
-    end
-  end
-  local bodies = { body(true) }
-  for _ = 2, math.min(limit, #files) do bodies[#bodies + 1] = body(false) end
-  ctx.run_parallel(bodies)
-  finalize()
-  return report()
+      pcall(finalize)
+      cleanup()
+    end, (cfg.stop_backstop_ms or 4000) + 1000)
+  end, true)
+  local ok, result = pcall(run)
+  returned = true
+  if type(unregister) == "function" then unregister() end
+  cleanup()
+  if not ok then error(result, 0) end
+  return result
 end
 ]==],
   })

@@ -1504,9 +1504,9 @@ hook.on_run_end.notify_parent(ctx, reason)
 		one-line notice to its parent session, so the parent can keep
 		working instead of blocking in `spawn_wait`. See
 		|straps-subagents|. Silent for an ordinary run, a child the
-		user stopped, a child a running `spawn_wait` or `fanout`
-		holds (the claim ends when the wait returns, so later runs
-		notify), and when
+		user stopped, a child a running `spawn_wait` holds (the
+		claim ends when the wait returns, so later runs notify), a
+		fanout worker whose entry has no final status yet, and when
 		`spawn_notify` is false. Text comes from |fn.spawn_notice|.
 
 					*hook.on_run_end.reply_refs*
@@ -2482,9 +2482,11 @@ Parameters:
 			order `entries` lists them in.
 
 Entries in one file run one after another: the next entry starts only after
-the previous worker has ended, even after a timeout. Each worker receives the
-line where its entry is now, after earlier workers' edits moved it. Different files
-run at the same time, up to |fn.fanout_limit| files (`max_fanout`, default
+the previous worker has ended, even after a timeout. fanout does not track a
+worker after its entry has a final status, so a worker started again after
+that (by a message or by the user) can run alongside later entries. Each
+worker receives the line where its entry is now, after earlier workers' edits
+moved it. Different files run at the same time, up to |fn.fanout_limit| files (`max_fanout`, default
 10). A file waits only for a free slot, never for another file's entries to
 finish. The first entry's worker starts alone, so
 a provider disclosure prompt appears once; if that worker cannot start, no
@@ -2859,7 +2861,8 @@ StrapsFanout		A |straps-fanout| entry changed status.
 			its worker spawned, fires only its final status.
 			A stop ends every unfinished entry whose worker
 			was still running, or never spawned, with
-			"cancelled". Final statuses are the result's
+			"cancelled", unless its deadline had already
+			stopped it ("timed out (stopped)"). Final statuses are the result's
 			statuses of |straps-fanout|. `tool.fanout` fires
 			it, so redefining `tool.fanout` silences it.
 

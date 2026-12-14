@@ -51,6 +51,14 @@ local function worker(ctx)
   local text = text_of(b)
   local path, line = text:match("Location: (%S+):(%d+)")
   local verb, rest = text:match("Task: (%a+) ([^\n]*)")
+  if vim.b[b].fanout_crash then error("worker crashed", 0) end
+  local rerun = vim.b[b].fanout_rerun
+  if rerun then
+    vim.b[b].fanout_rerun = nil
+    if rerun == "hang" then ctx.await(function(resolve) ctx.on_cancel(resolve) end) end
+    if rerun == "slow" then ctx.await(function(resolve) vim.defer_fn(resolve, 600) end) end
+    return reply(ctx, "ran again")
+  end
   if not vim.b[b].fanout_turn then
     vim.b[b].fanout_turn = 1
     local old, new, wait = (rest or ""):match("^(%S+) with (%S+) ?w?a?i?t? ?(%d*)")
@@ -58,6 +66,10 @@ local function worker(ctx)
       model = vim.b[b].straps_model or vim.b[b].straps_openai_model,
       provider = vim.b[b].straps_provider, effort = vim.b[b].straps_effort }
     if verb == "crash" then error("worker crashed", 0) end
+    if verb == "deaf" then
+      ctx.await(function() end)
+      error("resumed without a result", 0)
+    end
     if verb == "slowstop" then
       ctx.await(function(resolve) ctx.on_cancel(function() vim.defer_fn(resolve, 700) end) end)
       log[#log + 1] = { event = "end", old = rest }
@@ -179,8 +191,10 @@ it("starts a file's next entry when that file's worker ends, without waiting for
   local b = file({ "bee", "y", "cee" })
   local parent = session({ { a, 1, "replace slow with SLOW wait 1200" }, { b, 1, "replace bee with b1|b2" },
     { b, 3, "replace cee with CEE" } })
+  local run_end_hooks = #vim.api.nvim_get_autocmds({ event = "User", pattern = "StrapsRunEnd" })
   start(parent, { model = "cheap-model", instruction = "Edit only the named line." })
   wait_done(parent)
+  assert.equals(run_end_hooks, #vim.api.nvim_get_autocmds({ event = "User", pattern = "StrapsRunEnd" }))
 
   assert.same({ "SLOW", "x" }, vim.fn.readfile(a))
   assert.same({ "b1", "b2", "y", "CEE" }, vim.fn.readfile(b))
@@ -329,8 +343,10 @@ it("returns one error and starts no worker when allow exceeds a gated parent's g
   local a = file({ "x" })
   local parent = session({ { a, 1, "replace x with X" }, { a, 1, "replace x with Y" } })
   registry.grant(parent, "spawn:gated")
+  local run_end_hooks = #vim.api.nvim_get_autocmds({ event = "User", pattern = "StrapsRunEnd" })
   start(parent, { model = "m" })
   wait_done(parent)
+  assert.equals(run_end_hooks, #vim.api.nvim_get_autocmds({ event = "User", pattern = "StrapsRunEnd" }))
   assert.equals(0, #children_of(parent))
   assert.truthy(result_text():find("the first worker did not start, so no worker ran", 1, true), result_text())
   assert.truthy(result_text():find("exceeds this session's own grants", 1, true), result_text())
@@ -600,3 +616,177 @@ it("keeps a timed-out status when the parent stops while the worker is still shu
   wait_done(parent)
   assert.same({ "started", "timed out (stopped)" }, events_for(1))
 end)
+
+it("keeps a timed-out status when the parent stops before the wait returns", function()
+  local a, b = file({ "x" }), file({ "z" })
+  local parent = session({ { a, 1, "hang here" }, { b, 1, "hang forever" } })
+  local before_stop
+  local au = vim.api.nvim_create_autocmd("User", { pattern = "StrapsRunEnd", callback = function(ev)
+    if before_stop == nil and vim.b[ev.data.bufnr].straps_parent == parent then
+      before_stop = events_for(1)
+      loop.stop(parent)
+    end
+  end })
+  start(parent, { model = "m", timeout_ms = 300 })
+  wait_done(parent)
+  vim.api.nvim_del_autocmd(au)
+  assert.same({ "started" }, before_stop)
+  assert.same({ "started", "timed out (stopped)" }, events_for(1))
+end)
+
+it("reports a worker whose buffer is wiped right after it ends by how its run ended", function()
+  local a = file({ "x" })
+  local parent = session({ { a, 1, "replace x with X" } })
+  local wipe = vim.api.nvim_create_autocmd("User", { pattern = "StrapsRunEnd", callback = function(ev)
+    if vim.b[ev.data.bufnr].straps_parent == parent then
+      vim.schedule(function() pcall(vim.api.nvim_buf_delete, ev.data.bufnr, { force = true }) end)
+    end
+  end })
+  start(parent, { model = "m" })
+  wait_done(parent)
+  vim.api.nvim_del_autocmd(wipe)
+  assert.same({ "X" }, vim.fn.readfile(a))
+  assert.same({ "started", "finished" }, events_for(1))
+  assert.truthy(result_text():find("finished %(worker buffer %d+%)\nreplaced x"), result_text())
+end)
+
+it("reports a worker stopped on its own as cancelled when its forced resume raises", function()
+  local a, b = file({ "x" }), file({ "z" })
+  local parent = session({ { a, 1, "deaf here" }, { b, 1, "hang forever" } })
+  start(parent, { model = "m" })
+  assert(vim.wait(5000, function() return #events_for(1) > 0 and #events_for(2) > 0 end, 5), "workers did not start")
+  local deaf, hung
+  for _, e in ipairs(events) do
+    if e.index == 1 then deaf = e.child else hung = e.child end
+  end
+  config.stop_backstop_ms = 100
+  loop.stop(deaf)
+  assert(vim.wait(3000, function() return #events_for(1) > 1 end, 10), "entry 1 got no final event")
+  loop.stop(hung)
+  wait_done(parent)
+  assert.equals("error", vim.b[deaf].straps_run_reason)
+  assert.same({ "started", "cancelled" }, events_for(1))
+end)
+
+it("keeps the reason of a worker whose run ends inside spawn and whose buffer is wiped", function()
+  local a = file({ "x" })
+  local parent = session({ { a, 1, "crash now" } })
+  local wipe = vim.api.nvim_create_autocmd("User", { pattern = "StrapsRunEnd", callback = function(ev)
+    if vim.b[ev.data.bufnr].straps_parent == parent then
+      vim.schedule(function() pcall(vim.api.nvim_buf_delete, ev.data.bufnr, { force = true }) end)
+    end
+  end })
+  start(parent, { model = "m" })
+  wait_done(parent)
+  vim.api.nvim_del_autocmd(wipe)
+  assert.same({ "started", "ended: error" }, events_for(1))
+end)
+
+it("reports a running worker whose buffer is wiped as cancelled", function()
+  local a, b = file({ "x" }), file({ "z" })
+  local parent = session({ { a, 1, "replace x with X" }, { b, 1, "hang forever" } })
+  start(parent, { model = "m" })
+  assert(vim.wait(5000, function() return #events_for(2) > 0 end, 10), "worker 2 did not start")
+  local hung
+  for _, e in ipairs(events) do if e.index == 2 then hung = e.child end end
+  assert(vim.wait(2000, function() return loop.running(hung) end, 10), "worker 2 is not running")
+  vim.api.nvim_buf_delete(hung, { force = true })
+  wait_done(parent)
+  assert.same({ "started", "cancelled" }, events_for(2))
+end)
+
+it("reports a worker started again before its entry settles by its last run", function()
+  local a = file({ "x" })
+  local parent = session({ { a, 1, "replace x with X" } })
+  local restarted
+  local au = vim.api.nvim_create_autocmd("User", { pattern = "StrapsRunEnd", callback = function(ev)
+    local bb = ev.data.bufnr
+    if restarted or not vim.api.nvim_buf_is_valid(bb) or vim.b[bb].straps_parent ~= parent then return end
+    restarted = bb
+    vim.schedule(function()
+      vim.b[bb].fanout_crash = true
+      state.append_text(bb, "again")
+      loop.start(bb)
+    end)
+  end })
+  start(parent, { model = "m" })
+  wait_done(parent)
+  vim.api.nvim_del_autocmd(au)
+  assert.equals("error", vim.b[restarted].straps_run_reason)
+  assert.same({ "started", "ended: error" }, events_for(1))
+end)
+
+local function restart_after_first_end(parent, verb, delay)
+  local restarted
+  local au = vim.api.nvim_create_autocmd("User", { pattern = "StrapsRunEnd", callback = function(ev)
+    local bb = ev.data.bufnr
+    if restarted or not vim.api.nvim_buf_is_valid(bb) or vim.b[bb].straps_parent ~= parent then return end
+    restarted = bb
+    vim.defer_fn(function()
+      vim.b[bb].fanout_rerun = verb
+      state.append_text(bb, "again")
+      loop.start(bb)
+    end, delay or 0)
+  end })
+  return au, function() return restarted end
+end
+
+it("keeps the completion notice of a worker started again before its entry settles out of the parent", function()
+  local a = file({ "x" })
+  local parent = session({ { a, 1, "replace x with X" } })
+  local au, restarted = restart_after_first_end(parent, "slow", 100)
+  start(parent, { model = "m" })
+  wait_done(parent)
+  vim.api.nvim_del_autocmd(au)
+  assert.truthy(restarted())
+  assert.same({ "started", "finished" }, events_for(1))
+  assert.falsy(text_of(parent):find("subagent buffer " .. restarted(), 1, true), text_of(parent))
+  assert.is_nil(vim.b[restarted()].straps_spawn_claimed)
+end)
+
+it("reports a worker running again when the parent stops as cancelled", function()
+  local a = file({ "x" })
+  local parent = session({ { a, 1, "replace x with X" } })
+  local au, restarted = restart_after_first_end(parent, "hang")
+  start(parent, { model = "m" })
+  assert(vim.wait(5000, function() return restarted() and loop.running(restarted()) end, 10), "worker did not run again")
+  loop.stop(parent)
+  wait_done(parent)
+  vim.api.nvim_del_autocmd(au)
+  assert.same({ "started", "cancelled" }, events_for(1))
+  assert.is_nil(vim.b[restarted()].straps_spawn_claimed)
+end)
+
+it("stops a worker at its deadline when a message wakes the wait", function()
+  local a = file({ "x" })
+  local parent = session({ { a, 1, "hang forever" } })
+  start(parent, { model = "m", timeout_ms = 600 })
+  assert(vim.wait(5000, function() return #events_for(1) > 0 end, 10), "worker did not start")
+  loop.steer(parent, "note from the user")
+  wait_done(parent, 5000)
+  assert.same({ "started", "timed out (stopped)" }, events_for(1))
+end)
+
+it("stops a worker started again before its entry settles at its deadline", function()
+  local a = file({ "x" })
+  local parent = session({ { a, 1, "replace x with X" } })
+  local au, restarted = restart_after_first_end(parent, "hang", 100)
+  start(parent, { model = "m", timeout_ms = 500 })
+  wait_done(parent, 5000)
+  vim.api.nvim_del_autocmd(au)
+  assert.truthy(restarted())
+  assert.same({ "started", "timed out (stopped)" }, events_for(1))
+end)
+
+it("stops a worker started again after its deadline stopped it", function()
+  local a = file({ "x" })
+  local parent = session({ { a, 1, "hang forever" } })
+  local au, restarted = restart_after_first_end(parent, "hang", 0)
+  start(parent, { model = "m", timeout_ms = 300 })
+  wait_done(parent, 5000)
+  vim.api.nvim_del_autocmd(au)
+  assert.truthy(restarted())
+  assert.is_false(loop.running(restarted()))
+  assert.same({ "started", "timed out (stopped)" }, events_for(1))
+end)
+

@@ -70,20 +70,7 @@ end)
 
 after_each(function() vim.notify = original_notify end)
 
-it("ignore_messages waits past a queued steering entry and returns on the child's timeout", function()
-  local res
-  local parent = run(function(_, ctx)
-    local child = spawn(ctx, "HANG_FOREVER", { timeout_ms = 400 })
-    vim.defer_fn(function() loop.steer(ctx.bufnr, "a note", { quiet = true }) end, 50)
-    res = delegation.wait(ctx, { child }, { ignore_messages = true })
-    return "ok"
-  end)
-  wait_done(parent)
-  assert.is_false(res.early)
-  assert.equals("timed out (stopped)", res.children[1].status)
-end)
-
-it("returns early on a queued steering entry without ignore_messages", function()
+it("returns early on a queued steering entry", function()
   local res
   local parent = run(function(_, ctx)
     local child = spawn(ctx, "HANG_FOREVER", { timeout_ms = 2000 })

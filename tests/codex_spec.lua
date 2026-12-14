@@ -726,7 +726,7 @@ it("fn.list_models with a Codex login reads the Codex catalog and falls back to 
   reset_log()
   local models = registry.call("fn.list_models", "openai")
   local a = last_argv_with("codex/models")
-  assert(oauth.CODEX_CLIENT_VERSION == "0.159.0", oauth.CODEX_CLIENT_VERSION)
+  assert(oauth.CODEX_CLIENT_VERSION == "1.180.0", oauth.CODEX_CLIENT_VERSION)
   assert(a and a:find(oauth.CODEX_BASE_URL .. "/codex/models?client_version=" .. oauth.CODEX_CLIENT_VERSION .. " ", 1, true)
     and a:find("chatgpt-account-id: acct-1", 1, true) and a:find("originator: straps", 1, true), tostring(a))
   assert(#models == 2 and models[1].id == "gpt-live" and models[1].reasoning == true and models[1].context == 123,

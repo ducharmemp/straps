@@ -54,6 +54,8 @@ For accounts or models that login does not serve, sign in the way the Codex CLI 
 2. Sign in. Straps listens on `localhost:1455` and finishes the login, as above. If the page after sign-in fails to load or belongs to another program, copy its URL and run `:StrapsLogin openai <url>`.
 3. Pick a Codex model with `:StrapsModel`.
 
+Codex model discovery sends the pinned `client_version=1.180.0`, verified against the catalog endpoint. Straps does not update this version automatically.
+
 Straps stores this login in `$XDG_CONFIG_HOME/straps/openai_codex.json` (mode 600) and sends requests to `https://chatgpt.com/backend-api/codex/responses`. It replaces the ChatGPT login and the stored key, and each of those replaces it. Like the ChatGPT login, it does not work with a custom `openai_base_url`.
 
 Each provider has a default base URL: `https://api.anthropic.com`, `https://api.openai.com` and `http://127.0.0.1:8080` for llama.cpp. Set `base_url`, `openai_base_url` or `llamacpp_base_url` in `setup()` to change it. The URL must start with `http://` or `https://` and a host, and have no whitespace, query or fragment; a trailing `/` or `/v1` is dropped, the scheme and host are lowercased, and a default port (`:80` for http, `:443` for https) is dropped.

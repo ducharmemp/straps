@@ -1686,10 +1686,11 @@ provider slot is added.
   `minimal_client_version` does not predict the cutoff: on 2026-11-04
   gpt-6.1-sol and gpt-6.1-terra report `0.153.0` but first appear at
   `0.159.0`, while gpt-6-sol and gpt-6-luna report and appear at `0.155.0`.
-  `oauth.CODEX_CLIENT_VERSION` is `0.159.0`, the lowest version that returned
-  every listed model; a later model gated on a higher version drops out of
-  the list again and appears only if it is in the
-  static list. `oauth.CODEX_MODELS` carries the measured level lists:
+  `oauth.CODEX_CLIENT_VERSION` is `1.180.0`. An authenticated catalog request
+  on 2026-12-14 returned HTTP 200 and visible gpt-6.3-astra, gpt-6.2-sol and
+  gpt-6.2-astra entries with this version. This catalog probe does not verify
+  inference support or identify a published Codex release. The version is pinned;
+  Straps does not discover newer versions. `oauth.CODEX_MODELS` carries the measured level lists:
   `low` through `ultra` for the gpt-6.1, gpt-6-astra, gpt-6-sol and
   gpt-5.6-sol/terra models, `low` through `max` for the luna models. The
   lists come from the catalog, which does not decide acceptance: the

@@ -270,7 +270,7 @@ function M.read_buffer(path, cap)
     if vim.fn.filereadable(full) ~= 1 then return nil, "cannot open " .. path .. ": no such file" end
     buf = vim.fn.bufadd(full)
   end
-  local ok = pcall(vim.fn.bufload, buf)
+  local ok = pcall(registry().call, "fn.load_file_buf", buf)
   if not ok or not vim.api.nvim_buf_is_loaded(buf) then return nil, "could not load " .. path end
   pcall(registry().call, "fn.reconcile_buf", buf)
   local count = vim.api.nvim_buf_line_count(buf)

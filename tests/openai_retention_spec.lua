@@ -13,6 +13,7 @@ local system, confirm = vim.system, vim.fn.confirm
 local native_key = registry.get('fn.openai_api_key').source
 local output
 local logger = registry.get('fn.log').source
+local confirm_hook = registry.get('hook.confirm')
 local management = require('straps.context_management')
 local check = management.check
 local buf, bodies, wire_sizes, after_dispatch, buffers
@@ -67,6 +68,8 @@ after_each(function()
   straps.config.openai_base_url = nil
   vim.fn.confirm = confirm
   registry.define({ name = 'fn.openai_codex_request', kind = 'fn', source = codex_request })
+  registry.define({ name = 'hook.confirm', kind = 'hook', source = confirm_hook.source, doc = confirm_hook.doc })
+  for _, name in ipairs({ 'tool.plan_noop', 'tool.retention_ping' }) do pcall(registry.remove, name) end
   for _, b in ipairs(buffers) do if vim.api.nvim_buf_is_valid(b) then vim.api.nvim_buf_delete(b, { force = true }) end end
 end)
 
@@ -322,3 +325,59 @@ for _, undo in ipairs({ false, true }) do
     assert.matches('request invalidated before dispatch', table.concat(state.transcript_lines(buf), '\n'), 1, true)
   end)
 end
+
+for _, order in ipairs({ { 'reasoning', 'blank', 'call' }, { 'blank', 'reasoning', 'call' } }) do
+  it('retains reasoning before its function call when the output order is ' .. table.concat(order, ', '), function()
+    registry.define({ name = 'hook.confirm', kind = 'hook', source = 'return function() return true end' })
+    registry.define({ name = 'tool.plan_noop', kind = 'tool', capability = 'agent_tool', doc = 'noop',
+      source = [[return function() return 'ok' end]] })
+    local item = {
+      reasoning = { type = 'reasoning', id = 'rs_1', encrypted_content = 'opaque/1' },
+      blank = { type = 'message', role = 'assistant', phase = 'commentary', id = 'msg_ws', content = { { type = 'output_text',
+        text = ' ' } } },
+      call = { type = 'function_call', id = 'fc_1', call_id = 'call_1', name = 'plan_noop', arguments = '{}' },
+    }
+    output = function(n)
+      if n == 1 then return vim.tbl_map(function(name) return item[name] end, order) end
+      return items(n)
+    end
+    run('one', 2)
+    local third = run('two')
+    local text = table.concat(state.transcript_lines(buf), '\n')
+    assert.same({ 'rs_1', 'rs_2' }, private_ids(third), vim.inspect(third.input) .. '\n' .. text)
+    assert.same({ 'reasoning', 'function_call' }, { third.input[2].type, third.input[3].type })
+  end)
+end
+
+it('retains reasoning for an answer that ends with an evidence declaration', function()
+  output = function(n)
+    local turn = items(n)
+    if n == 1 then turn[2].content[1].text = 'answer 1\n[[straps-evidence]] {"claim":"answer 1","quote":"x"}' end
+    return turn
+  end
+  run('one')
+  local second = run('two')
+  assert.same({ 'rs_1' }, private_ids(second))
+end)
+
+it('retains reasoning after its function call when the output order is message, call, reasoning', function()
+  registry.define({ name = 'hook.confirm', kind = 'hook', source = 'return function() return true end' })
+  registry.define({ name = 'tool.plan_noop', kind = 'tool', capability = 'agent_tool', doc = 'noop',
+    source = [[return function() return 'ok' end]] })
+  output = function(n)
+    if n == 1 then
+      return {
+        { type = 'message', role = 'assistant', phase = 'commentary', id = 'msg_c', content = { { type = 'output_text',
+          text = 'Zq-note' } } },
+        { type = 'function_call', id = 'fc_1', call_id = 'call_1', name = 'plan_noop', arguments = '{}' },
+        { type = 'reasoning', id = 'rs_1', encrypted_content = 'opaque/1' },
+      }
+    end
+    return items(n)
+  end
+  run('one', 2)
+  local third = run('two')
+  local types = vim.tbl_map(function(entry) return entry.type or entry.role end, third.input)
+  assert.same({ 'rs_1', 'rs_2' }, private_ids(third))
+  assert.same({ 'assistant', 'function_call', 'reasoning' }, { types[2], types[3], types[4] }, vim.inspect(types))
+end)

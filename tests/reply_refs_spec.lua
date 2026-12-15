@@ -65,6 +65,27 @@ it("loads the reply's readable refs into the session loclist", function()
   assert.are.equal(items[1].text, items[2].text)
 end)
 
+it("reads a declaration that follows a tab on the marker line as prose, as the other readers do", function()
+  local b = session("")
+  local lines = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+  for i = #lines, 1, -1 do
+    if lines[i]:find("^%%%%%[straps:assistant") then
+      vim.api.nvim_buf_set_lines(b, i - 1, i, false, { lines[i] .. "\t[[straps-evidence]] lua/straps/loop.lua:10 and README.md:3" })
+      break
+    end
+  end
+  run(b, "ok")
+  assert.are.equal(2, #findings.get_locations(b))
+end)
+
+it("loads no refs from a reply before the latest user prompt", function()
+  local b = session(REPLY)
+  state.append(b, "user", nil, "now something else")
+  state.append(b, "assistant", nil, '[[straps-evidence]] {"claim":"x","quote":"y"}')
+  run(b, "ok")
+  assert.are.equal(0, #findings.get_locations(b))
+end)
+
 it("sets nothing when the run was cancelled", function()
   local b = session(REPLY)
   run(b, "cancelled")
@@ -165,5 +186,28 @@ end]]):format(REPLY),
   assert(vim.wait(10000, function() return not loop.running(b) end, 10), "run did not finish")
   vim.wait(100)
   assert.are.equal("straps: reply refs", title_of(b))
+  assert.are.equal(2, #findings.get_locations(b))
+end)
+
+it("ignores refs inside declarations and reads past a trailing declaration-only block", function()
+  local b = session(REPLY .. '\n[[straps-evidence]] {"claim":"x","quote":"lua/straps/state.lua:5"}')
+  state.append(b, "assistant", nil, '[[straps-evidence]] {"claim":"y","quote":"lua/straps/ui.lua:7"}')
+  run(b, "ok")
+  local items = findings.get_locations(b)
+  assert.are.equal(2, #items)
+  for _, item in ipairs(items) do
+    assert.is_nil(vim.api.nvim_buf_get_name(item.bufnr):find("state.lua", 1, true))
+  end
+end)
+
+it("reads refs on the marker line of a block whose body holds only declarations", function()
+  local b = session("placeholder")
+  local blocks = state.list_blocks(b)
+  local last = blocks[#blocks]
+  vim.api.nvim_buf_set_lines(b, last.marker_lnum - 1, last.last_lnum, false, {
+    "%%[straps:assistant]%% See lua/straps/loop.lua:10 and README.md:3 here.",
+    '[[straps-evidence]] {"claim":"x","quote":"y"}',
+  })
+  run(b, "ok")
   assert.are.equal(2, #findings.get_locations(b))
 end)

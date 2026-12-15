@@ -1607,7 +1607,23 @@ describe("set_findings diagnostics", function()
     end, 5000, { bufnr = b, cancelled = function() return cancelled end })
     assert(out:find("loaded 2 entries", 1, true), out)
     assert(out:find("; diagnostics stopped (cancelled)", 1, true), out)
+    assert.are.equal(2, #findings.get_locations(b))
     assert.are.equal(0, #vim.diagnostic.get(vim.fn.bufadd(vim.fn.fnamemodify(items[1].path, ":p"))))
+  end)
+
+  it("reports diagnostics stopped when the session closes while diagnostics are placed", function()
+    local b = session(true)
+    yield_every_step()
+    local set_diagnostics = findings.set_diagnostics
+    findings.set_diagnostics = function(...)
+      vim.schedule(function() vim.b[b].straps_session = nil end)
+      return set_diagnostics(...)
+    end
+    finally(function() findings.set_diagnostics = set_diagnostics end)
+    local out = drive(function(ctx)
+      return registry.call("tool.set_findings", { items = files(2), open = false }, ctx)
+    end, 5000, { bufnr = b })
+    assert(out:find("; diagnostics stopped (session closed)", 1, true), out)
   end)
 
   it("counts a file closed while diagnostics were set and skips it", function()
@@ -1617,7 +1633,9 @@ describe("set_findings diagnostics", function()
     local first = vim.fn.fnamemodify(items[1].path, ":p")
     local second = vim.fn.fnamemodify(items[2].path, ":p")
     local group = vim.api.nvim_create_augroup("set_findings_close_spec", {})
-    finally(function() vim.api.nvim_del_augroup_by_id(group) end)
+    local quiet_groups = require("straps").config.quiet_load_groups
+    require("straps").config.quiet_load_groups = { "set_findings_close_spec" }
+    finally(function() require("straps").config.quiet_load_groups = quiet_groups; vim.api.nvim_del_augroup_by_id(group) end)
     vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = second, once = true, callback = function()
       vim.schedule(function() vim.api.nvim_buf_delete(vim.fn.bufnr(first), { force = true }) end)
     end })
@@ -1631,6 +1649,34 @@ describe("set_findings diagnostics", function()
     end
     assert.are.equal(1, #list)
     assert.are.equal("finding 2", list[1].message)
+  end)
+
+  it("says cancelled when a run from a buffer that is not a session stops while files load", function()
+    yield_every_step()
+    local plain = vim.api.nvim_create_buf(false, true)
+    finally(function() vim.api.nvim_buf_delete(plain, { force = true }) end)
+    local cancelled = false
+    local out = drive(function(ctx)
+      vim.schedule(function() cancelled = true end)
+      return registry.call("tool.set_findings", { items = files(2), open = false }, ctx)
+    end, 5000, { bufnr = plain, cancelled = function() return cancelled end })
+    assert.are.equal("set_findings: the findings list was not set (cancelled while files loaded); the previous findings list"
+      .. " is unchanged; call set_findings again to set the new one", out)
+  end)
+
+  it("keeps the findings of two paths that name one file", function()
+    local b = session(true)
+    local real = vim.fn.tempname() .. ".lua"
+    write_file(real, "one\ntwo\nthree\n")
+    local link = vim.fn.tempname() .. ".lua"
+    assert(vim.uv.fs_symlink(real, link))
+    set(b, { { path = real, line = 1, text = "first" }, { path = link, line = 3, text = "second" } })
+    local messages = {}
+    for _, d in ipairs(vim.diagnostic.get(vim.fn.bufadd(real))) do
+      if vim.diagnostic.get_namespace(d.namespace).name == "straps.findings." .. b then messages[#messages + 1] = d.message end
+    end
+    table.sort(messages)
+    assert.are.same({ "first", "second" }, messages)
   end)
 
   it("wiping the session clears its diagnostics", function()

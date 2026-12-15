@@ -122,6 +122,20 @@ command("StrapsInspect", function()
   if not ok then vim.notify("straps: " .. reason, vim.log.levels.INFO) end
 end, { desc = "straps: inspect the pending edit from its transcript" })
 
+command("StrapsExport", function(opts)
+  local buf = resolve_session()
+  if not buf then return end
+  local ok, path = pcall(require("straps.transcript").export, buf, opts.args)
+  if not ok then return vim.notify("straps: " .. path, vim.log.levels.ERROR) end
+  vim.notify("straps: exported " .. path .. ". Check the saved transcript for secrets before sharing.")
+end, { nargs = "?", complete = "file", desc = "straps: export the saved session to a ZIP" })
+
+command("StrapsImport", function(opts)
+  local ok, path = pcall(require("straps.transcript").import, opts.args)
+  if not ok then return vim.notify("straps: " .. path, vim.log.levels.ERROR) end
+  return require("straps.ui").resume_session(path, split_cmd_of(opts.smods), { imported = true })
+end, { nargs = 1, complete = "file", desc = "straps: import a session ZIP" })
+
 command("StrapsResume", function(opts)
   local ui = require("straps.ui")
   local arg = opts.args

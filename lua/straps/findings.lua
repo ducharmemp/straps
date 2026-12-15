@@ -4,6 +4,8 @@ M.STORE_KIND = "session store"
 
 local store = {}
 local tracking_ns = vim.api.nvim_create_namespace("straps_findings_tracking")
+M.MARKS_GROUP = "StrapsFindingsMarks"
+local marks_group = vim.api.nvim_create_augroup(M.MARKS_GROUP, { clear = false })
 
 local function clear_marks(s)
   for _, m in pairs(s.marks) do
@@ -155,6 +157,7 @@ local function store_set(bufnr, title, items)
       callback = function() mirror(bufnr, M.session_win(bufnr)) end,
     })
     local loaded = vim.api.nvim_create_autocmd("BufReadPost", {
+      group = marks_group,
       callback = function(args)
         local s = store[bufnr]
         if s then place_marks(s, args.buf) end
@@ -225,32 +228,35 @@ function M.set_diagnostics(bufnr, items, pace)
     if not is_session(bufnr) then result.stopped = "session closed" return false end
     return true
   end
-  local by_name, names = {}, {}
+  local buf_of, by_buf, bufs = {}, {}, {}
   for _, it in ipairs(items) do
     local name = type(it.filename) == "string" and it.filename or ""
     if name ~= "" then
-      if not by_name[name] then
+      if buf_of[name] == nil then
         if not go_on() then return result end
         local b = vim.fn.bufadd(name)
         local backed = b > 0 and (vim.fn.filereadable(name) == 1 or (vim.api.nvim_buf_is_loaded(b) and vim.bo[b].modified))
-        if backed and pcall(vim.fn.bufload, b) and vim.api.nvim_buf_is_loaded(b) then
-          by_name[name] = {}
-          names[#names + 1] = name
+        if backed and (by_buf[b] or (pcall(require("straps.registry").call, "fn.load_file_buf", b) and vim.api.nvim_buf_is_loaded(b))) then
+          buf_of[name] = b
+          if not by_buf[b] then
+            by_buf[b] = {}
+            bufs[#bufs + 1] = b
+          end
         else
-          by_name[name] = false
+          buf_of[name] = false
         end
       end
-      if by_name[name] then table.insert(by_name[name], it) end
+      local b = buf_of[name]
+      if b then table.insert(by_buf[b], it) end
     end
   end
-  for _, name in ipairs(names) do
+  for _, b in ipairs(bufs) do
     if not go_on() then return result end
-    local b = vim.fn.bufadd(name)
     if closed(b) then
       result.closed = result.closed + 1
     else
       local list = {}
-      for _, it in ipairs(by_name[name]) do list[#list + 1] = diagnostic_for(b, it) end
+      for _, it in ipairs(by_buf[b]) do list[#list + 1] = diagnostic_for(b, it) end
       vim.diagnostic.set(ns, b, list)
     end
   end
@@ -381,7 +387,7 @@ function M.locations_do(bufnr, body)
   for _, e in ipairs(items) do
     local b = e.bufnr
     if type(b) == "number" and b > 0 and vim.api.nvim_buf_is_valid(b) and (e.lnum or 0) > 0 then
-      pcall(vim.fn.bufload, b)
+      pcall(require("straps.registry").call, "fn.load_file_buf", b)
       if e.lnum <= vim.api.nvim_buf_line_count(b) then
         marks[#marks + 1] = { buf = b, item = e, id = vim.api.nvim_buf_set_extmark(b, ns, e.lnum - 1, 0, { right_gravity = false }) }
       end

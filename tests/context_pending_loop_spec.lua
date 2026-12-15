@@ -153,8 +153,10 @@ it("consumes pending retrieval after appending response text without the legacy 
     return original.consume_pending(capture, ctx)
   end
   _G.pending_provider = function(_, ctx)
-    state.append_text(buf, "response tail")
-    return response(ctx)
+    ctx.emit({ type = "text_delta", text = "response tail" })
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    completions = completions + 1
+    return { stop_reason = "end_turn", complete = true, content = { { type = "text", text = "response tail" } } }
   end
   loop.start(buf); wait_done()
   check(completions == 1)
@@ -340,4 +342,64 @@ it("fails closed when new transaction callbacks raise", function()
   check(calls == 0)
   check(management.has_pending(buf))
   if vim.env.STRAPS_PENDING_TRACE then print("pending loop assertions", assertion) end
+end)
+
+it("answers a child whose streamed response hit a context transaction fault with the streamed text", function()
+  pending("captured")
+  vim.b[buf].straps_parent = state.new_session()
+  _G.pending_provider = function(_, ctx)
+    calls = calls + 1
+    ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Zq-streamed" })
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    return { stop_reason = "end_turn", complete = true, content = { { type = "text", text = "Zq-final" } } }
+  end
+  management.consume_pending = function()
+    return { status = "conflict", terminal = true, appended = false, error = "external edit" }
+  end
+  loop.start(buf)
+  wait_done()
+  check(vim.b[buf].straps_run_reason == "error")
+  check(require("straps.call_report").answer(buf) == "Zq-streamed")
+end)
+
+it("answers a child with its earlier prose when a later response that streamed nothing hits a context transaction fault", function()
+  vim.b[buf].straps_parent = state.new_session()
+  local consumed = 0
+  management.consume_pending = function(capture, ctx)
+    consumed = consumed + 1
+    if consumed >= 2 then return { status = "conflict", terminal = true, appended = false, error = "external edit" } end
+    return original.consume_pending(capture, ctx)
+  end
+  _G.pending_provider = function()
+    calls = calls + 1
+    if calls == 1 then
+      return { stop_reason = "tool_use", complete = true, content = { { type = "text", text = "Zq-earlier" }, tool("context_retrieve",
+        "r1") } }
+    end
+    return { stop_reason = "end_turn", complete = true, content = { { type = "text", text = "Zq-final" } } }
+  end
+  pending("captured")
+  loop.start(buf)
+  wait_done()
+  check(vim.b[buf].straps_run_reason == "error")
+  check(require("straps.call_report").answer(buf) == "Zq-earlier")
+end)
+
+it("answers a child with its streamed prose when a tool result after that turn hits a context transaction fault", function()
+  vim.b[buf].straps_parent = state.new_session()
+  management.append_result = function(b, attrs, body)
+    if attrs.id == "r1" then return { status = "conflict", terminal = true, appended = false, error = "external edit" } end
+    return original.append_result(b, attrs, body)
+  end
+  _G.pending_provider = function(_, ctx)
+    calls = calls + 1
+    ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Zq-earlier" })
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    return { stop_reason = "tool_use", complete = true, content = { { type = "text", text = "Zq-earlier" }, tool("context_retrieve",
+      "r1") } }
+  end
+  loop.start(buf)
+  wait_done()
+  check(vim.b[buf].straps_run_reason == "error")
+  check(require("straps.call_report").answer(buf) == "Zq-earlier")
 end)

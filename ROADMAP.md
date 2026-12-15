@@ -193,9 +193,9 @@ append with no yield between, so "between turns" is not a window a timer can
 reliably hit. This needs a real seam — `hook.before_turn(bufnr)` called before
 parse (operate on the BUFFER, not a message list — invariant 1), or explicit
 `agent_pause { handle }` / `agent_resume` at block boundaries, which is already
-the loop's natural rhythm. Never mid-stream: the provider is appending text
-deltas into the tail block via `ctx.emit`, and editing under that corrupts the
-transcript.
+the loop's natural rhythm. Never mid-stream: a block written during a stream
+lands below the text streamed so far and above the turn's `tool_use` blocks,
+so the next request holds it between the assistant's text and its tool calls.
 
 **Safety — non-negotiable if this ships.** This is prompt injection with root
 access as a designed feature, and the child has no tamper-evidence.

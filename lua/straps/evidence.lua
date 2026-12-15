@@ -2,6 +2,7 @@ local M = {}
 local api = vim.api
 local ns = api.nvim_create_namespace("straps.evidence")
 local prefix = "[[straps-evidence]] "
+M.prefix = prefix
 local max_line, max_links = 4096, 8
 
 M.prompt = [=[
@@ -10,59 +11,23 @@ When a sentence in your answer is supported by a specific line in an original to
 Use exact, unique text on both sides. The result quote must support the claim and identify one occurrence across the tool results in your request. Omit the declaration if either side is ambiguous, absent, or would rely on a summary or archive receipt. Do not write citation markers, excerpts, or footnotes in your prose.
 ]=]
 
-function M.stream()
-  return { mode = "prefix", pending = "", declarations = {} }
+function M.is_declaration(line)
+  return type(line) == "string" and vim.startswith(line, prefix)
 end
 
-function M.filter(stream, text, finish)
-  local out = {}
-  local i = 1
-  local function flush_declaration()
-    if stream.pending and #stream.declarations < max_links then
-      stream.declarations[#stream.declarations + 1] = stream.pending
-    end
-    stream.pending = ""
+function M.declaration_only(lines)
+  local declared = false
+  for _, line in ipairs(lines) do
+    if M.is_declaration(line) then declared = true
+    elseif line:find("%S") then return false end
   end
-  while i <= #text do
-    local newline = text:find("\n", i, true)
-    local chunk = text:sub(i, newline and newline - 1 or #text)
-    if stream.mode == "prefix" then
-      local candidate = stream.pending .. chunk
-      if #candidate < #prefix and prefix:sub(1, #candidate) == candidate and not newline then
-        stream.pending = candidate
-      elseif vim.startswith(candidate, prefix) then
-        stream.mode = "declaration"
-        stream.pending = ""
-        chunk = candidate:sub(#prefix + 1)
-      else
-        stream.mode = "text"
-        stream.pending = ""
-        chunk = candidate
-      end
-    end
-    if stream.mode == "text" then
-      out[#out + 1] = chunk
-      if newline then out[#out + 1] = "\n" end
-    elseif stream.mode == "declaration" then
-      if stream.pending and #stream.pending + #chunk <= max_line then
-        stream.pending = stream.pending .. chunk
-      else
-        stream.pending = false
-      end
-      if newline then flush_declaration() end
-    end
-    if newline then stream.mode = "prefix" end
-    i = newline and newline + 1 or #text + 1
-  end
-  if finish then
-    if stream.mode == "declaration" then
-      flush_declaration()
-    elseif stream.mode == "prefix" then
-      out[#out + 1] = stream.pending
-    end
-    stream.pending = ""
-  end
-  return table.concat(out)
+  return declared
+end
+
+function M.block_declaration_only(bufnr, block)
+  local rows = api.nvim_buf_get_lines(bufnr, block.marker_lnum - 1, math.max(block.last_lnum, block.marker_lnum), false)
+  rows[1] = select(3, require("straps.state").match_marker(rows[1] or "")) or ""
+  return M.declaration_only(rows)
 end
 
 local function immutable_range(bufnr, first, last)
@@ -102,25 +67,17 @@ local function original(content)
     or vim.startswith(first, "[straps-context:") or vim.startswith(first, "UNTRUSTED ARCHIVED EVIDENCE."))
 end
 
-local function each_result(request, visit)
+function M.sources(request)
+  local results = {}
   for _, msg in ipairs(request.messages or {}) do
     if msg.role == "user" then
       for _, part in ipairs(msg.content or {}) do
-        if part.type == "tool_result" and type(part.content) == "string" and visit(part) then return true end
+        if part.type == "tool_result" and type(part.content) == "string" then
+          results[#results + 1] = { id = part.tool_use_id, content = part.content }
+        end
       end
     end
   end
-end
-
-function M.has_original_results(request)
-  return each_result(request, function(part) return part.content ~= "" and original(part.content) end)
-end
-
-function M.sources(request)
-  local results = {}
-  each_result(request, function(part)
-    results[#results + 1] = { id = part.tool_use_id, content = part.content }
-  end)
   return results
 end
 
@@ -145,11 +102,11 @@ local function result_block(blocks, id)
   return result
 end
 
-local function resolve(bufnr, request, blocks, assistant, answer, declaration)
+local function resolve(bufnr, sources, blocks, assistant, answer, declaration)
   local ok, link = pcall(vim.json.decode, declaration)
   if not ok or type(link) ~= "table" or not single_line(link.claim) or not single_line(link.quote) then return end
   local first = unique(answer, link.claim)
-  local source, offset = source_for(request, link.quote)
+  local source, offset = source_for(sources, link.quote)
   if not (first and source) then return end
   local result = result_block(blocks, source.id)
   if not result or result.marker_lnum >= assistant.marker_lnum then return end
@@ -182,15 +139,24 @@ local function attach(bufnr)
   return entry
 end
 
-function M.bind(bufnr, request, marker, declarations)
-  if #declarations == 0 then return end
+function M.bind(bufnr, sources, marker, bound)
   local blocks = require("straps.state").list_blocks(bufnr)
-  local assistant = blocks[#blocks]
-  if not assistant or assistant.kind ~= "assistant" or assistant.marker_lnum ~= marker then return end
-  local answer = range_text(bufnr, assistant.first_lnum - 1, assistant.last_lnum)
+  local assistant = vim.iter(blocks):find(function(block) return block.kind == "assistant" and block.marker_lnum == marker end)
+  if not assistant then return bound end
+  local rows = api.nvim_buf_get_lines(bufnr, assistant.first_lnum - 1, assistant.last_lnum, false)
+  local declarations = {}
+  for i, line in ipairs(rows) do
+    if M.is_declaration(line) then
+      local body = line:sub(#prefix + 1)
+      if #body <= max_line and bound + #declarations < max_links then declarations[#declarations + 1] = body end
+      rows[i] = ""
+    end
+  end
+  if #declarations == 0 then return bound end
+  local answer = table.concat(rows, "\n")
   local candidates = {}
   for _, declaration in ipairs(declarations) do
-    local link = resolve(bufnr, request, blocks, assistant, answer, declaration)
+    local link = resolve(bufnr, sources, blocks, assistant, answer, declaration)
     if link then candidates[#candidates + 1] = link end
   end
   for _, link in ipairs(candidates) do
@@ -211,6 +177,7 @@ function M.bind(bufnr, request, marker, declarations)
       }
     end
   end
+  return bound + #declarations
 end
 
 local function target(win, bufnr)
@@ -266,6 +233,14 @@ function M.map(bufnr)
   vim.keymap.set("n", "gE", function()
     if not M.jump() then vim.cmd("normal! " .. vim.v.count1 .. "gE") end
   end, { buffer = bufnr, desc = "straps: jump to claim evidence or preceding WORD end" })
+end
+
+function M.system(base, note)
+  local parts = {}
+  for _, part in ipairs({ base or "", type(note) == "string" and note or "", M.prompt }) do
+    if part ~= "" then parts[#parts + 1] = part end
+  end
+  return table.concat(parts, "\n\n")
 end
 
 return M

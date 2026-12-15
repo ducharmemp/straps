@@ -21,7 +21,9 @@ $OPENAI_API_KEY	straps.txt	/*$OPENAI_API_KEY*
 :StrapsEffort	straps.txt	/*:StrapsEffort*
 :StrapsEgg	straps.txt	/*:StrapsEgg*
 :StrapsEval	straps.txt	/*:StrapsEval*
+:StrapsExport	straps.txt	/*:StrapsExport*
 :StrapsHelp	straps.txt	/*:StrapsHelp*
+:StrapsImport	straps.txt	/*:StrapsImport*
 :StrapsInspect	straps.txt	/*:StrapsInspect*
 :StrapsJumpUnread	straps.txt	/*:StrapsJumpUnread*
 :StrapsLogin	straps.txt	/*:StrapsLogin*
@@ -66,6 +68,7 @@ fn.agents_winbar	straps.txt	/*fn.agents_winbar*
 fn.anthropic_api_key	straps.txt	/*fn.anthropic_api_key*
 fn.anthropic_messages	straps.txt	/*fn.anthropic_messages*
 fn.api_key_store	straps.txt	/*fn.api_key_store*
+fn.arm_conflict	straps.txt	/*fn.arm_conflict*
 fn.autocmd_bridge	straps.txt	/*fn.autocmd_bridge*
 fn.build_tools	straps.txt	/*fn.build_tools*
 fn.capability	straps.txt	/*fn.capability*
@@ -79,6 +82,7 @@ fn.enclosing_symbols	straps.txt	/*fn.enclosing_symbols*
 fn.fanout_limit	straps.txt	/*fn.fanout_limit*
 fn.list_models	straps.txt	/*fn.list_models*
 fn.llamacpp_api_key	straps.txt	/*fn.llamacpp_api_key*
+fn.load_file_buf	straps.txt	/*fn.load_file_buf*
 fn.log	straps.txt	/*fn.log*
 fn.mark_seen	straps.txt	/*fn.mark_seen*
 fn.model_note	straps.txt	/*fn.model_note*
@@ -221,6 +225,8 @@ straps-config-openai_model	straps.txt	/*straps-config-openai_model*
 straps-config-openai_models	straps.txt	/*straps-config-openai_models*
 straps-config-permission_review	straps.txt	/*straps-config-permission_review*
 straps-config-provider	straps.txt	/*straps-config-provider*
+straps-config-quiet_load_groups	straps.txt	/*straps-config-quiet_load_groups*
+straps-config-quiet_tool_loads	straps.txt	/*straps-config-quiet_tool_loads*
 straps-config-render	straps.txt	/*straps-config-render*
 straps-config-request_timeout_ms	straps.txt	/*straps-config-request_timeout_ms*
 straps-config-session_dir	straps.txt	/*straps-config-session_dir*

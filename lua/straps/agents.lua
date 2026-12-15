@@ -262,6 +262,7 @@ function M.refresh()
 end
 
 local function preview(buf, st)
+  local evidence = require("straps.evidence")
   local tick = vim.api.nvim_buf_get_changedtick(buf)
   if st.preview[buf] and st.preview[buf].tick == tick then return st.preview[buf].lines end
   local count = vim.api.nvim_buf_line_count(buf)
@@ -273,7 +274,7 @@ local function preview(buf, st)
   for i = #tail, 1, -1 do
     local kind, _, inline = match_marker(tail[i])
     if kind or tail[i] == "%%[straps:draft]%%" then
-      if kind == "assistant" then
+      if kind == "assistant" and not evidence.declaration_only(vim.list_extend({ inline or "" }, vim.list_slice(tail, i + 1, ending))) then
         first, last = i + 1, ending
         if inline then first, tail[i] = i, inline end
         break
@@ -283,8 +284,9 @@ local function preview(buf, st)
   end
   local lines = {}
   if first then
-    for i = first, math.min(last, first + 11) do lines[#lines + 1] = fit(tail[i], 240) end
-    if last >= first + 12 then lines[#lines + 1] = "…" end
+    local shown = vim.tbl_filter(function(line) return not evidence.is_declaration(line) end, vim.list_slice(tail, first, last))
+    for i = 1, math.min(#shown, 12) do lines[#lines + 1] = fit(shown[i], 240) end
+    if #shown > 12 then lines[#lines + 1] = "…" end
   else lines = { start > 0 and "Assistant text is outside the last 256 lines; open the transcript." or "No assistant text yet." } end
   st.preview[buf] = { tick = tick, lines = lines }
   return lines

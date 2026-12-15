@@ -821,7 +821,9 @@ it("reports every entry cancelled once when the parent stops while entries are c
   local a, b = file({ "k1" }), file({ "k2" })
   local parent = session({ { a, 1, "replace k1 with K1" }, { b, 1, "replace k2 with K2" } })
   local group = vim.api.nvim_create_augroup("fanout_skip_cancel_spec", {})
-  finally(function() vim.api.nvim_del_augroup_by_id(group) end)
+  local quiet_groups = require("straps").config.quiet_load_groups
+  require("straps").config.quiet_load_groups = { "fanout_skip_cancel_spec" }
+  finally(function() require("straps").config.quiet_load_groups = quiet_groups; vim.api.nvim_del_augroup_by_id(group) end)
   vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = vim.fn.fnamemodify(a, ":p"), once = true,
     callback = function() vim.schedule(function() loop.stop(parent) end) end })
   start(parent, { model = "m" })
@@ -831,4 +833,23 @@ it("reports every entry cancelled once when the parent stops while entries are c
   assert.same({ "cancelled" }, events_for(2))
   assert.is_false(vim.api.nvim_buf_is_loaded(vim.fn.bufnr(b)), "checked an entry after the stop")
   assert.same({ "k1" }, vim.fn.readfile(a))
+end)
+
+it("keeps a skipped entry's status when the parent stops while entries are checked", function()
+  yield_every_step()
+  local a, b, c = file({ "j1" }), file({ "j2" }), file({ "j3" })
+  local parent = session({ { a, 1, "" }, { b, 1, "replace j2 with J2" }, { c, 1, "replace j3 with J3" } })
+  local group = vim.api.nvim_create_augroup("fanout_skip_kept_spec", {})
+  local quiet_groups = require("straps").config.quiet_load_groups
+  require("straps").config.quiet_load_groups = { "fanout_skip_kept_spec" }
+  finally(function() require("straps").config.quiet_load_groups = quiet_groups; vim.api.nvim_del_augroup_by_id(group) end)
+  vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = vim.fn.fnamemodify(b, ":p"), once = true,
+    callback = function() vim.schedule(function() loop.stop(parent) end) end })
+  start(parent, { model = "m" })
+  wait_done(parent)
+  assert.equals(0, #children_of(parent))
+  assert.same({ "skipped: empty text" }, events_for(1))
+  assert.same({ "cancelled" }, events_for(2))
+  assert.same({ "cancelled" }, events_for(3))
+  assert.is_false(vim.api.nvim_buf_is_loaded(vim.fn.bufnr(c)), "checked an entry after the stop")
 end)

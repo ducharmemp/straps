@@ -120,9 +120,9 @@ function M.ask(input, ctx)
     return w ~= -1 and w or nil
   end
   local function anchor_row()
+    local evidence = require("straps.evidence")
     local blocks = require("straps.state").list_blocks(bufnr)
-    local last_assistant
-    for _, b in ipairs(blocks) do if b.kind == "assistant" then last_assistant = b end end
+    local last_assistant = vim.iter(blocks):rev():find(function(b) return b.kind == "assistant" and not evidence.block_declaration_only(bufnr, b) end)
     local n = vim.api.nvim_buf_line_count(bufnr)
     if not last_assistant then return n - 1 end
     local next_marker = n + 1
@@ -131,7 +131,7 @@ function M.ask(input, ctx)
     end
     local lines = vim.api.nvim_buf_get_lines(bufnr, last_assistant.marker_lnum - 1, next_marker - 1, false)
     local i = #lines
-    while i > 1 and lines[i]:match("^%s*$") do i = i - 1 end
+    while i > 1 and (lines[i]:match("^%s*$") or evidence.is_declaration(lines[i])) do i = i - 1 end
     return last_assistant.marker_lnum - 1 + i - 1
   end
   if (type(input.content) == "string" and input.content ~= "") or #vim.split(question, "\n", { plain = true }) > 200 then

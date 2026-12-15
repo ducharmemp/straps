@@ -1,4 +1,5 @@
 local M = {}
+local state = require('straps.state')
 local Stream = {}
 Stream.__index = Stream
 
@@ -23,8 +24,9 @@ end
 
 function Stream:slot(i, id, kind)
   i = index(i)
-  local slot = self.items[i] or { parts = {} }
+  local slot = self.items[i] or { parts = {}, before_calls = not self.call_started }
   self.items[i] = slot
+  if kind == 'function_call' then self.call_started = true end
   if id ~= nil then
     assert(type(id) == 'string' and id ~= '')
     identify(self.ids, id, i)
@@ -104,7 +106,7 @@ function Stream:event(ev)
     local value = delta and ev.delta or kind == 'output_text' and ev.text or ev.refusal
     assert(type(value) == 'string')
     update(part(s, ev.content_index or 0, kind), value, delta, not delta)
-    if delta then return value, i end
+    if delta then return value, i, M.phase(s.phase), s.before_calls end
   elseif t:match('^response%.reasoning_') or t == 'response.output_text.annotation.added' then
     self:slot(i, ev.item_id, t == 'response.output_text.annotation.added' and 'message' or 'reasoning')
   elseif not (t == 'response.created' or t == 'response.queued' or t == 'response.in_progress'
@@ -119,7 +121,7 @@ end
 
 function Stream:visible()
   local blocks, safe, encrypted, tools, complete = {}, not self.unknown, false, 0, true
-  local snapshots, replay, calls = {}, not self.unknown, {}
+  local snapshots, replay, calls, produced = {}, not self.unknown, {}, {}
   for n, i in ipairs(ordered(self.items)) do
     local s = self.items[i]
     local recorded = i == n - 1 and s.done and s.snapshot ~= nil
@@ -136,6 +138,7 @@ function Stream:visible()
         assert(type(args) == 'table' and not vim.islist(args))
         calls[s.call_id], tools = true, tools + 1
         blocks[#blocks + 1] = { type = 'tool_use', id = s.call_id, name = s.name, input = args }
+        produced[n] = true
         replay = replay and s.snapshot.call_id == s.call_id and s.snapshot.name == s.name and s.snapshot.arguments == s.value
       end
     elseif s.type == 'message' then
@@ -153,15 +156,19 @@ function Stream:visible()
         else replay, safe = false, false end
       end
       local text = table.concat(texts)
-      if not text:find('%S') then safe = false end
-      if #texts > 0 then blocks[#blocks + 1] = { type = 'text', phase = M.phase(s.phase), text = text } end
+      if state.has_visible_text(text) then
+        blocks[#blocks + 1] = { type = 'text', phase = M.phase(s.phase), text = text, output_index = i }
+        produced[n] = true
+      else
+        safe = false
+      end
       replay = replay and #texts > 0 and (s.phase == nil or M.phase(s.phase) ~= nil)
     elseif s.type == 'reasoning' then
       replay = replay and type(s.snapshot.encrypted_content) == 'string' and s.snapshot.encrypted_content ~= ''
       encrypted = true
     else safe, replay = false, false end
   end
-  return blocks, safe and #blocks > 0, tools, complete, replay and snapshots, encrypted
+  return blocks, safe and #blocks > 0, tools, complete, replay and snapshots, encrypted, produced
 end
 
 function Stream:finish(reason, complete, output, private_request)
@@ -173,19 +180,20 @@ function Stream:finish(reason, complete, output, private_request)
     end
     for i in pairs(self.items) do assert(i < #output) end
   end
-  local blocks, safe, tools, closed, snapshots, encrypted = self:visible()
+  local blocks, safe, tools, closed, snapshots, encrypted, produced = self:visible()
   complete = complete == true and closed
   local insertions
   if complete and snapshots and encrypted and #blocks > 0 then
     insertions = {}
     local before = 1
-    for _, item in ipairs(snapshots) do
+    for n, item in ipairs(snapshots) do
       if item.type == 'reasoning' then insertions[#insertions + 1] = { before = before, item = item }
-      else before = before + 1 end
+      elseif produced[n] then before = before + 1 end
     end
   end
   return { ok = true, content = blocks, stop_reason = tools > 0 and 'tool_use' or reason, complete = complete, refused = self.refused, insertions = insertions,
-    commentary_only = complete and safe or nil, native = complete and (tools > 0 or safe) and (encrypted or private_request) and snapshots or nil }
+    progress_only = complete and safe or nil, native = complete and (tools > 0 or safe) and (encrypted or private_request) and snapshots
+      or nil }
 end
 
 return M

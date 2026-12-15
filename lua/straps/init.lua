@@ -151,6 +151,8 @@ M.config = {
   render = true,
   tools_expanded = false,
   findings_diagnostics = true,
+  quiet_tool_loads = true,
+  quiet_load_groups = { "nvim.editorconfig" },
 
   -- Session-window winbar: a window-local status line on each session window
   -- showing the active model (per-buffer override, else the provider's model

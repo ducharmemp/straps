@@ -756,3 +756,35 @@ it("grep enclosing covers only the first 50 files with matches and says so", fun
   assert.are.equal(50, annotated)
   assert.truthy(out:find("[enclosing symbols shown for at most the first 50 files with matches, starting none after 500 ms]", 1, true), out)
 end)
+
+it("grep says so when the run stops while it sets the findings list", function()
+  local findings = require("straps.findings")
+  local saved = findings.slice_ms
+  findings.slice_ms = 0
+  finally(function() findings.slice_ms = saved end)
+  local s = vim.api.nvim_create_buf(false, true)
+  vim.b[s].straps_session = true
+  finally(function() vim.api.nvim_buf_delete(s, { force = true }) end)
+  local dir = vim.fn.tempname(); vim.fn.mkdir(dir, "p")
+  write_file(dir .. "/old.txt", "OLDLIST\n")
+  write_file(dir .. "/new.txt", "STOPNEEDLE\n")
+  findings.set_locations(s, { title = "old", items = { { filename = dir .. "/old.txt", lnum = 1, text = "OLDLIST" } } })
+  local stopped = false
+  local pacer = findings.pacer
+  findings.pacer = function(...)
+    stopped = true
+    return pacer(...)
+  end
+  finally(function() findings.pacer = pacer end)
+  local out = drive(function(ctx)
+    ctx.bufnr = s
+    ctx.cancelled = function() return stopped end
+    return registry.call("tool.grep", { pattern = "STOPNEEDLE", path = dir }, ctx)
+  end)
+  assert(out:find("STOPNEEDLE", 1, true), out)
+  assert(out:find("[the findings list was not set: the run stopped or the session closed while it was set;"
+    .. " the previous list is unchanged]", 1, true), out)
+  local list = findings.get_locations(s)
+  assert.are.equal(1, #list)
+  assert.are.equal("OLDLIST", list[1].text)
+end)

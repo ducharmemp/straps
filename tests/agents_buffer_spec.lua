@@ -704,3 +704,57 @@ it("agents window gets list options and cursor on a row", function()
   assert(ui._agents_line(buf, cursor_lnum) ~= nil,
     "cursor did not land on a row resolving through the line map")
 end)
+
+local function details_text(target)
+  local buf = ui.open_agents("")
+  local lnum
+  for i = 1, #lines_of(buf) do
+    local e = ui._agents_line(buf, i)
+    if e and e.kind == "loaded" and e.bufnr == target then lnum = i break end
+  end
+  assert(lnum, "no loaded row for the session")
+  vim.api.nvim_win_set_cursor(0, { lnum, 0 })
+  ui._agents_key(buf, "p")
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    local b = vim.api.nvim_win_get_buf(w)
+    if vim.api.nvim_buf_get_name(b):match("^straps://agents%-detail/") then
+      return table.concat(vim.api.nvim_buf_get_lines(b, 0, -1, false), "\n")
+    end
+  end
+  error("details buffer not opened")
+end
+
+it("details preview skips declaration lines and a trailing declaration-only block", function()
+  state.append(loaded_buf, "assistant", nil, "Zq-preview\n[[straps-evidence]] {\"claim\":\"Zq-preview\",\"quote\":\"q\"}")
+  state.append(loaded_buf, "assistant", nil, "[[straps-evidence]] {\"claim\":\"x\",\"quote\":\"y\"}")
+  local text = details_text(loaded_buf)
+  assert(text:find("Zq-preview", 1, true), text)
+  assert(not text:find("straps-evidence", 1, true), text)
+end)
+
+it("details preview keeps an assistant block whose marker line holds its prose", function()
+  state.append(loaded_buf, "assistant", nil, "[[straps-evidence]] {\"claim\":\"x\",\"quote\":\"y\"}")
+  local lines = vim.api.nvim_buf_get_lines(loaded_buf, 0, -1, false)
+  for i = #lines, 1, -1 do
+    if lines[i] == "%%[straps:assistant]%%" then
+      vim.api.nvim_buf_set_lines(loaded_buf, i - 1, i, false, { "%%[straps:assistant]%% Zq-inline-prose" })
+      break
+    end
+  end
+  local text = details_text(loaded_buf)
+  assert(text:find("Zq-inline-prose", 1, true), text)
+end)
+
+for _, case in ipairs({ { 11, false }, { 12, false }, { 13, true } }) do
+  it(("details preview counts %d prose lines after removing declarations"):format(case[1]), function()
+    local body = {}
+    for i = 1, case[1] do body[#body + 1] = "Zq-line-" .. i end
+    body[#body + 1] = "[[straps-evidence]] {\"claim\":\"a\",\"quote\":\"b\"}"
+    body[#body + 1] = "[[straps-evidence]] {\"claim\":\"c\",\"quote\":\"d\"}"
+    state.append(loaded_buf, "assistant", nil, table.concat(body, "\n"))
+    local text = details_text(loaded_buf)
+    assert(text:find("Zq-line-" .. math.min(case[1], 12), 1, true), text)
+    if case[2] then assert(not text:find("Zq-line-13", 1, true), text) end
+    assert((text:find("\n…", 1, true) ~= nil) == case[2], text)
+  end)
+end

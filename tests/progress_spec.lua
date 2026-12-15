@@ -134,3 +134,31 @@ it("note_activity flips a stale 'silent' back to 'receiving'", function()
   ui.note_activity(other) -- must not error
   ui.progress(buf, { type = "done" })
 end)
+
+for _, case in ipairs({ { "concealed", 2 }, { "shown", 4 }, { "shown after their conceal marks were invalidated", 4 },
+  { "concealed prose", 4 } }) do
+  it(("progress sits %s trailing %s lines"):format(case[2] == 2 and "above" or "on", case[1] == "concealed prose" and "concealed prose"
+    or "declaration lines that are " .. case[1]), function()
+    local buf = vim.api.nvim_create_buf(false, true)
+    local line = case[1] == "concealed prose" and "Zq-prose-too" or '[[straps-evidence]] {"claim":"a","quote":"b"}'
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "%%[straps:assistant]%%", "Zq-prose", line, line })
+    for row = 2, 3 do
+      vim.api.nvim_buf_set_extmark(buf, vim.api.nvim_create_namespace("straps_render"), row, 0,
+        case[1] == "shown" and { hl_group = "Comment", end_col = 1 } or { conceal_lines = "", invalidate = true })
+    end
+    if case[1] == "shown after their conceal marks were invalidated" then
+      vim.api.nvim_buf_clear_namespace(buf, vim.api.nvim_create_namespace("straps_render"), 0, -1)
+      vim.api.nvim_buf_set_lines(buf, 3, 3, false, { "Zq-removed" })
+      vim.api.nvim_buf_set_extmark(buf, vim.api.nvim_create_namespace("straps_render"), 3, 0, { conceal_lines = "", invalidate = true })
+      vim.api.nvim_buf_set_lines(buf, 3, 4, false, {})
+      local marks = vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_create_namespace("straps_render"), { 3, 0 }, { 3, 0 },
+        { details = true })
+      assert.are.equal(1, #marks)
+      assert.is_true(marks[1][4].invalid)
+    end
+    ui.progress(buf, { type = "thinking", turn = 1, max = 8 })
+    local marks = vim.api.nvim_buf_get_extmarks(buf, progress_ns, 0, -1, {})
+    ui.progress(buf, { type = "done" })
+    assert.are.equal(case[2] - 1, marks[1][2])
+  end)
+end

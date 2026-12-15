@@ -1,5 +1,6 @@
 -- tests/bulk_replace_guard_spec.lua — bulk_replace never evaluates or reinterprets agent-supplied text,
--- and changes nothing when a findings-list file is closed, the list is replaced, or the run stops while files load.
+-- refuses a findings list with a wiped entry buffer, and changes nothing when a findings-list file is closed,
+-- the list's files or texts change, or the run stops while files load.
 -- Run from the repo root: busted tests/bulk_replace_guard_spec.lua
 
 local here = debug.getinfo(1, "S").source:sub(2)
@@ -226,7 +227,9 @@ end
 
 local function on_read(path, fn)
   local group = vim.api.nvim_create_augroup("bulk_replace_on_read", {})
-  finally(function() pcall(vim.api.nvim_del_augroup_by_id, group) end)
+  local quiet_groups = require("straps").config.quiet_load_groups
+  require("straps").config.quiet_load_groups = { "bulk_replace_on_read" }
+  finally(function() require("straps").config.quiet_load_groups = quiet_groups; pcall(vim.api.nvim_del_augroup_by_id, group) end)
   vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = path, once = true, callback = fn })
 end
 
@@ -240,6 +243,9 @@ it("refuses a findings list whose buffer was wiped before the call", function()
   local ok, err = pcall(registry.call, "tool.bulk_replace", { pattern = "FOO", replacement = "BAR" }, { bufnr = s })
   assert.is_false(ok)
   assert.are.equal("bulk_replace: " .. paths[2] .. " is no longer open; run grep again to refresh the findings list", err)
+  local dry_ok, dry_err = pcall(registry.call, "tool.bulk_replace", { pattern = "FOO", replacement = "BAR", dry_run = true }, { bufnr = s })
+  assert.is_false(dry_ok)
+  assert.are.equal(err, dry_err)
   untouched(paths)
 end)
 
@@ -265,9 +271,31 @@ it("refuses when the findings list is replaced while files load", function()
   local _, err = drive(function(ctx)
     return registry.call("tool.bulk_replace", { pattern = "FOO", replacement = "BAR" }, ctx)
   end, { bufnr = s })
-  assert.are.equal("bulk_replace: the findings list was replaced while files loaded; nothing changed", err)
+  assert.are.equal("bulk_replace: the findings list changed while files loaded; nothing changed; call bulk_replace again to act on the current list", err)
   untouched(paths)
 end)
+
+for _, change in ipairs({ "text", "file" }) do
+  it("refuses when the findings list keeps its length and changes only its " .. change .. " while files load", function()
+    yield_every_step()
+    local s, paths = session_with(2)
+    local extra = vim.fn.tempname() .. ".txt"
+    vim.fn.writefile({ "FOO" }, extra)
+    on_read(paths[1], function()
+      vim.schedule(function()
+        local second = change == "text" and { filename = paths[2], lnum = 1, col = 1, text = "other" }
+          or { filename = extra, lnum = 1, col = 1, text = "FOO" }
+        findings.set_locations(s, { title = "t", items = { { filename = paths[1], lnum = 1, col = 1, text = "FOO" }, second } })
+      end)
+    end)
+    local _, err = drive(function(ctx)
+      return registry.call("tool.bulk_replace", { pattern = "FOO", replacement = "BAR" }, ctx)
+    end, { bufnr = s })
+    assert.are.equal("bulk_replace: the findings list changed while files loaded; nothing changed; call bulk_replace again to act on the current list", err)
+    untouched(paths)
+    assert.same({ "FOO" }, lines_of(extra))
+  end)
+end
 
 it("refuses when a file is closed while files load", function()
   yield_every_step()
@@ -278,6 +306,31 @@ it("refuses when a file is closed while files load", function()
   local _, err = drive(function(ctx)
     return registry.call("tool.bulk_replace", { pattern = "FOO", replacement = "BAR" }, ctx)
   end, { bufnr = s })
-  assert.are.equal("bulk_replace: " .. paths[1] .. " was closed while files loaded; nothing changed", err)
+  assert.are.equal("bulk_replace: " .. paths[1] .. " was closed while files loaded; nothing changed; call bulk_replace again", err)
+  untouched(paths)
+end)
+
+it("stops before any change when cancelled while the last file loads", function()
+  local s, paths = session_with(2)
+  local cancelled = false
+  on_read(paths[2], function() cancelled = true end)
+  local _, err = drive(function(ctx)
+    return registry.call("tool.bulk_replace", { pattern = "FOO", replacement = "BAR" }, ctx)
+  end, { bufnr = s, cancelled = function() return cancelled end })
+  assert.are.equal("bulk_replace: cancelled before any change", err)
+  untouched(paths)
+  for _, p in ipairs(paths) do assert.same({ "FOO" }, vim.api.nvim_buf_get_lines(vim.fn.bufnr(p), 0, -1, false)) end
+end)
+
+it("names a file whose buffer is wiped before its own load as closed", function()
+  yield_every_step()
+  local s, paths = session_with(2)
+  on_read(paths[1], function()
+    vim.schedule(function() vim.cmd("bwipeout! " .. vim.fn.bufnr(paths[2])) end)
+  end)
+  local _, err = drive(function(ctx)
+    return registry.call("tool.bulk_replace", { pattern = "FOO", replacement = "BAR" }, ctx)
+  end, { bufnr = s })
+  assert.are.equal("bulk_replace: " .. paths[2] .. " was closed while files loaded; nothing changed; call bulk_replace again", err)
   untouched(paths)
 end)

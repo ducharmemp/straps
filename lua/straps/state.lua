@@ -27,6 +27,10 @@ local item_kinds = {
   assistant_null = { phase = vim.NIL },
 }
 
+function M.has_visible_text(text)
+  return type(text) == "string" and text:find("%S") ~= nil
+end
+
 function M.marker_kind(kind, attrs)
   if kind ~= "assistant" or not attrs then return kind end
   for name, item in pairs(item_kinds) do
@@ -1175,7 +1179,13 @@ function M.open_session_file(path)
   if not scoped and not vim.b[bufnr].straps_session then
     require("straps.session_tools").resumed(bufnr, abspath)
   end
-  if not vim.api.nvim_buf_is_loaded(bufnr) then vim.fn.bufload(bufnr) end
+  if not vim.api.nvim_buf_is_loaded(bufnr) then
+    local modelines = vim.o.modelines
+    vim.o.modelines = 0
+    local ok, err = pcall(vim.fn.bufload, bufnr)
+    vim.o.modelines = modelines
+    assert(ok, err)
+  end
   vim.bo[bufnr].buftype = ""
   vim.bo[bufnr].swapfile = false
   vim.bo[bufnr].filetype = "straps"
@@ -1259,6 +1269,17 @@ function M.append(bufnr, kind, attrs, text)
   M.persist(bufnr)
 end
 
+function M.holds_assistant_marker(bufnr, row, phase)
+  return vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] == MARKER_PREFIX .. M.marker_kind("assistant",
+    { phase = phase }) .. "]%%"
+end
+
+function M.set_marker_phase(bufnr, row, from, to)
+  local old, new = M.marker_kind("assistant", { phase = from }), M.marker_kind("assistant", { phase = to })
+  vim.api.nvim_buf_set_text(bufnr, row, #MARKER_PREFIX, row, #MARKER_PREFIX + #old, { new })
+  M.persist(bufnr)
+end
+
 local line_length_ns = vim.api.nvim_create_namespace("straps.line_length")
 
 local function line_length(bufnr, row)
@@ -1268,12 +1289,11 @@ local function line_length(bufnr, row)
   return col
 end
 
---- Append raw text at the buffer tail (streaming deltas into the current
---- block); text may contain "\n".
-function M.append_text(bufnr, text, output)
+local function write_text(bufnr, locate, text, output)
   local first_row
   with_pin(bufnr, function()
-    local row = M.transcript_end(bufnr) - 1
+    local row = locate()
+    if not row then return end
     local pieces = vim.split(text, "\n", { plain = true })
     local start, before, head
     if row < 0 then
@@ -1306,7 +1326,39 @@ function M.append_text(bufnr, text, output)
       end
     end
   end)
-  if output and text ~= "" then since_you_left.output(bufnr, first_row) end
+  if output and first_row and text ~= "" then since_you_left.output(bufnr, first_row) end
+  return first_row ~= nil
+end
+
+--- Append raw text at the buffer tail (streaming deltas into the current
+--- block); text may contain "\n".
+function M.append_text(bufnr, text, output)
+  write_text(bufnr, function() return M.transcript_end(bufnr) - 1 end, text, output)
+end
+
+local function block_end(bufnr, marker)
+  local last, at = M.transcript_end(bufnr), marker + 1
+  while at < last do
+    local lines = vim.api.nvim_buf_get_lines(bufnr, at, math.min(at + 256, last), false)
+    for i, line in ipairs(lines) do
+      if vim.startswith(line, MARKER_PREFIX) and match_marker(line) then return at + i - 2, true end
+    end
+    at = at + #lines
+  end
+  return last - 1, false
+end
+
+function M.append_block_text(bufnr, marker, written, text)
+  return write_text(bufnr, function()
+    if marker >= M.transcript_end(bufnr) then return nil end
+    local row, followed = block_end(bufnr, marker)
+    local blank = #written:match("\n*$") + 1
+    if followed and row - blank >= marker then
+      local tail = vim.api.nvim_buf_get_lines(bufnr, row - blank + 1, row + 1, false)
+      if vim.iter(tail):all(function(line) return line == "" end) then row = row - 1 end
+    end
+    return row
+  end, text, true)
 end
 
 --- Append an empty user marker unless the last block already is one.

@@ -722,15 +722,10 @@ end
 ]==]
 
 local ANTHROPIC_MESSAGES_SRC = [==[
--- (req, ctx, opts?) -> { content = blocks, stop_reason = s, usage?, model? }
--- model is the id sent, which fn.provider pins.
 -- The Anthropic Messages wire format, shared by fn.provider_anthropic (no
 -- opts) and fn.provider_llamacpp (opts). req = { system?, messages, tools }.
--- Streams SSE via curl; text deltas go out through ctx.emit; the curl
--- process is killed through ctx.on_cancel; retryable failures (429/529,
--- overloaded, curl-level, a stall) retry with backoff until a text delta has
--- streamed. opts (all optional) points the same wire format at another
--- server:
+-- Streams SSE via curl; the curl process is killed through ctx.on_cancel.
+-- opts (all optional) points the same wire format at another server:
 --   base_url      replaces provider.base_url("anthropic", config)
 --   model         replaces ctx.model and the provider.resolve_model fallback;
 --                 with base_url, opts.model or ctx.model is required
@@ -991,12 +986,6 @@ return function(req, ctx, opts, image)
     end
   end
 
-  -- One streaming request. resolve() gets either
-  --   { ok = true, content, stop_reason }            on message_stop
-  --   { ok = true, cancelled = true, ... }           when we were cancelled
-  --   { ok = false, status?, err?, body? }           on any failure
-  -- streamed_text records that a text delta reached the transcript; a retry
-  -- after that would write the same text again, so it ends the retries.
   local streamed_text = false
   local response_started = false
   local function start_request(resolve)
@@ -1066,6 +1055,7 @@ return function(req, ctx, opts, image)
     end
 
     local finish, emit = resolve, ctx.emit
+    local emitted_blocks, positions, tool_started = {}, {}, false
     local function dispatch(etype, msg)
       if etype == "content_block_start" then
         local cb = msg.content_block or {}
@@ -1073,8 +1063,17 @@ return function(req, ctx, opts, image)
           if msg.index ~= #native then replayable = false end
           native[#native + 1] = cb
           blocks[msg.index] = cb
-          if cb.type == "text" then cb.text = cb.text or ""
-          elseif cb.type == "tool_use" then cb.partial = ""
+          if cb.type == "text" then
+            cb.text = cb.text or ""
+            emitted_blocks[msg.index] = not tool_started
+            positions[cb] = #native - 1
+            if cb.text ~= "" then
+              streamed_text = true
+              if not tool_started then emit({ type = "text_delta", text = cb.text, output_index = positions[cb], content_index = 0 }) end
+            end
+          elseif cb.type == "tool_use" then
+            cb.partial = ""
+            tool_started = true
           else has_thinking = true end
         else
           replayable = false
@@ -1084,7 +1083,8 @@ return function(req, ctx, opts, image)
         if b and b.type == "text" and d.type == "text_delta" then
           b.text = b.text .. (d.text or "")
           if (d.text or "") ~= "" then streamed_text = true end
-          emit({ type = "text_delta", text = d.text or "" })
+          if emitted_blocks[msg.index] then emit({ type = "text_delta", text = d.text or "", output_index = positions[b],
+            content_index = 0 }) end
         elseif b and b.type == "tool_use" and d.type == "input_json_delta" then
           b.partial = b.partial .. (d.partial_json or "")
         elseif b and b.type == "thinking" and d.type == "thinking_delta" then
@@ -1124,14 +1124,17 @@ return function(req, ctx, opts, image)
         local terminal = stop_reason == "end_turn" or stop_reason == "tool_use"
           or stop_reason == "stop_sequence" or stop_reason == "refusal"
         local visible = {}
-        for i, b in ipairs(native) do
-          if blocks[i - 1] == nil then
-            if b.type == "text" then visible[#visible + 1] = { type = "text", text = b.text }
-            elseif b.type == "tool_use" then visible[#visible + 1] = { type = b.type, id = b.id, name = b.name, input = b.input } end
+        for _, b in ipairs(native) do
+          if b.type == "text" then
+            if require("straps.state").has_visible_text(b.text) then
+              visible[#visible + 1] = { type = "text", text = b.text, output_index = positions[b] }
+            end
+          elseif b.type == "tool_use" and b.partial == nil then
+            visible[#visible + 1] = { type = b.type, id = b.id, name = b.name, input = b.input }
           end
         end
         finish({ ok = true, content = visible, native = replayable and (has_thinking or body.messages ~= ordinary) and native or nil, stop_reason = stop_reason, usage = usage,
-          complete = terminal and next(blocks) == nil })
+          complete = terminal and next(blocks) == nil, refused = stop_reason == "refusal" or nil })
       elseif etype == "error" then
         finish({ ok = false, err = msg.error or msg })
       end
@@ -1288,6 +1291,7 @@ return function(req, ctx, opts, image)
     local sent = not replaying and calibration and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
+    if ctx.continue_guard then assert(ctx.continue_guard(route) == true, "progress continuation route changed") end
     if ctx.rollover_guard then ctx.rollover_guard(prepared) end
     local res = ctx.await(start_request)
     if image and not (res and (res.ok or res.cancelled)) then error("PNG request failed", 0) end
@@ -1316,7 +1320,7 @@ return function(req, ctx, opts, image)
         reasoning.save(ctx, req, route, res.content, res.native)
       end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
-      return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = body.model,
+      return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = body.model, refused = res.refused,
         complete = res.complete == true }
     end
 
@@ -1390,15 +1394,6 @@ end
 ]==]
 
 local PROVIDER_OPENAI_SRC = [==[
--- (req, ctx) -> { content = blocks, stop_reason = s, usage?, model? }
--- The OpenAI Responses backend. Same contract as fn.provider_anthropic
--- (returns { content = blocks, stop_reason, usage, model } and streams text via
--- ctx.emit), but speaks OpenAI's wire shape instead of Anthropic's:
---   auth      Authorization: Bearer <key>            (fn.openai_api_key: ChatGPT login, Codex login, stored key, env)
---   endpoint  {base_url}/v1/responses                (provider.base_url("openai", config); a Codex
---                                                    login uses fn.openai_codex_request's URL)
---   request   instructions + input items             (translated from req)
---   stream    typed events (response.*)              (translated back)
 -- fn.provider dispatches here when config.provider (or vim.b straps_provider)
 -- is "openai". HTTP 408/429/500/502/503, curl failures and stream errors coded
 -- rate_limit_exceeded/server_error retry with backoff.
@@ -1613,8 +1608,6 @@ return function(req, ctx, image)
     payload = require("straps.state").utf8_scrub(vim.json.encode(wire))
   end
 
-  -- streamed_text records that a text delta reached the transcript; a retry
-  -- after that would write the same text again, so it ends the retries.
   local streamed_text = false
   local response_started = false
   local function start_request(resolve)
@@ -1623,7 +1616,6 @@ return function(req, ctx, image)
     local auth_argv = require("straps.provider").auth_headers("openai", api_key)
     vim.list_extend(auth_argv, extra_headers)
     local output = require("straps.openai_output").new()
-    local text_index, emitted = nil, {}
     local usage = nil
     local finalized = false
     local private_response = false
@@ -1690,8 +1682,6 @@ return function(req, ctx, image)
       finish(result)
     end
 
-    -- Stream-level failures whose code means "try again" retry like HTTP 429/5xx,
-    -- unless text already streamed into the transcript (a retry would repeat it).
     local retry_codes = { rate_limit_exceeded = true, server_error = true }
     local function fail(err)
       finalized = true
@@ -1705,12 +1695,11 @@ return function(req, ctx, image)
       if finalized then return end
       local t = ev.type
       if (type(t) == "string" and t:find("reasoning", 1, true)) or (type(ev.item) == "table" and ev.item.type == "reasoning") then private_response = true end
-      local delta, idx = output:event(ev)
+      local delta, idx, phase, before_calls = output:event(ev)
       if delta and delta ~= "" then
-        if streamed_text and text_index ~= idx then delta = "\n\n" .. delta end
-        streamed_text, text_index = true, idx
-        emit({ type = "text_delta", text = delta, item_start = not emitted[idx], output_index = idx, content_index = ev.content_index or 0 })
-        emitted[idx] = true
+        streamed_text = true
+        if before_calls then emit({ type = "text_delta", text = delta, output_index = idx, content_index = ev.content_index or 0,
+          phase = phase }) end
       end
       if t == "response.done" and type(ev.response) == "table" and ev.response.status == "incomplete" then
         handle_event({ type = "response.incomplete", response = ev.response })
@@ -1855,7 +1844,7 @@ return function(req, ctx, image)
       if (tick and (not vim.api.nvim_buf_is_loaded(ctx.bufnr) or tick ~= vim.api.nvim_buf_get_changedtick(ctx.bufnr)))
         or managed ~= management.enabled(ctx.bufnr) then error("OpenAI request invalidated before dispatch", 0) end
     end
-    if ctx.phase_guard then assert(ctx.phase_guard(route) == true, "commentary continuation route changed") end
+    if ctx.continue_guard then assert(ctx.continue_guard(route) == true, "progress continuation route changed") end
     local sent = calibration and not private_request and vim.deepcopy(prepared) or nil
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
@@ -1884,12 +1873,12 @@ return function(req, ctx, image)
       if eligible and res.native then
         local last = #(req.messages or {})
         local prefix = last > 0 and req.messages[last].role == 'assistant' and (replacements[last] or vim.list_slice(input, starts[last])) or nil
-        reasoning.save(ctx, req, route, res.content, res.native, prefix, res.commentary_only)
+        reasoning.save(ctx, req, route, res.content, res.native, prefix, res.progress_only)
       end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = model_id,
-        complete = res.complete == true, ordered_output = true, commentary_only = res.commentary_only, refused = res.refused,
-        phase_route = res.commentary_only and route or nil }
+        complete = res.complete == true, progress_only = res.progress_only, refused = res.refused,
+        continue_route = res.progress_only and route or nil }
     end
 
     local redact = private_request or res.private_response or (res.body and (res.body:find("encrypted_content", 1, true) or res.body:find("reasoning", 1, true)))
@@ -4804,19 +4793,19 @@ function M.register()
   define({
     name = "fn.anthropic_messages",
     kind = "fn",
-    doc = "The Anthropic Messages wire format over streaming SSE via curl. (req, ctx, opts?) -> { content, stop_reason, usage?, model? } (model: the id sent, which fn.provider pins); opts { base_url, model, model_entry, auth_headers, gzip, label } points it at another Messages-compatible server.",
+    doc = "The Anthropic Messages wire format over streaming SSE via curl. (req, ctx, opts?) -> { content, stop_reason, usage?, model?, complete, refused? } (model: the id sent, which fn.provider pins); emits ctx.emit({ type = 'text_delta', text, output_index, content_index }), with the block's 0-based position among the response's text, tool_use and thinking blocks as output_index, only for a text block that starts before the response's first tool_use block (the non-empty text its content_block_start carries, then each text_delta), and returns the text of later blocks in content only; each content text block carries the same output_index; opts { base_url, model, model_entry, auth_headers, gzip, label } points it at another Messages-compatible server.",
     source = ANTHROPIC_MESSAGES_SRC,
   })
   define({
     name = "fn.provider_anthropic",
     kind = "fn",
-    doc = "Anthropic Messages API backend: fn.anthropic_messages with no opts. (req, ctx) -> { content, stop_reason, usage?, model? }.",
+    doc = "Anthropic Messages API backend: fn.anthropic_messages with no opts. (req, ctx) -> { content, stop_reason, usage?, model?, complete, refused? }.",
     source = PROVIDER_ANTHROPIC_SRC,
   })
   define({
     name = "fn.provider_llamacpp",
     kind = "fn",
-    doc = "llama.cpp llama-server (/v1/messages at provider.base_url('llamacpp')) through fn.anthropic_messages with opts; model from ctx.model (provider.resolve_model: vim.b straps_llamacpp_model, config.llamacpp_model, the model pref); raises when none is set. (req, ctx) -> { content, stop_reason, usage?, model? }.",
+    doc = "llama.cpp llama-server (/v1/messages at provider.base_url('llamacpp')) through fn.anthropic_messages with opts; model from ctx.model (provider.resolve_model: vim.b straps_llamacpp_model, config.llamacpp_model, the model pref); raises when none is set. (req, ctx) -> { content, stop_reason, usage?, model?, complete, refused? }.",
     source = PROVIDER_LLAMACPP_SRC,
   })
   -- layers.openai = false skips this openai-only entry; see the matching
@@ -4825,14 +4814,14 @@ function M.register()
     define({
       name = "fn.provider_openai",
       kind = "fn",
-      doc = "OpenAI Responses API (/v1/responses) over streaming SSE via curl. (req, ctx) -> { content, stop_reason, usage?, model? }.",
+      doc = "OpenAI Responses API (/v1/responses) over streaming SSE via curl. (req, ctx) -> { content, stop_reason, usage?, model?, complete, refused?, progress_only?, continue_route? }; emits ctx.emit({ type = 'text_delta', text, output_index, content_index, phase }) only for a message item whose first event arrives before the response's first function_call item, and returns the text of later items in content only; phase is the item's phase when an earlier event carried the item, and each content text block carries its item's output index as output_index.",
       source = PROVIDER_OPENAI_SRC,
     })
   end
   define({
     name = "fn.provider",
     kind = "fn",
-    doc = "Dispatch to fn.provider_anthropic, fn.provider_openai or fn.provider_llamacpp by vim.b straps_provider, else config.provider, else fn.provider_pref, else \"anthropic\"; raises on an unknown name. Resolves the model once (provider.resolve_model) and passes ctx.provider, ctx.model and ctx.model_entry to the backend. After a successful, uncancelled request it pins the session's provider, the model sent (result.model, else ctx.model) and its list entry (state.set_session_pin), unless the session's provider or model variable changed during the request. (req, ctx) -> { content, stop_reason, model? }.",
+    doc = "Dispatch to fn.provider_anthropic, fn.provider_openai or fn.provider_llamacpp by vim.b straps_provider, else config.provider, else fn.provider_pref, else \"anthropic\"; raises on an unknown name. Resolves the model once (provider.resolve_model) and passes ctx.provider, ctx.model and ctx.model_entry to the backend. After a successful, uncancelled request it pins the session's provider, the model sent (result.model, else ctx.model) and its list entry (state.set_session_pin), unless the session's provider or model variable changed during the request. (req, ctx) -> { content, stop_reason, usage?, model?, complete?, refused?, progress_only?, continue_route? }; a missing complete counts as complete, except that progress continuation and rollover require complete = true. The loop acts on progress_only and continue_route only while fn.provider and the selected backend are the defaults and, for a backend other than OpenAI, fn.anthropic_messages is the default; a continuation also requires that the buffer changed during the request only through the loop's writes, that every streamed item is matched by a content text block with the same text (a rest the loop inserted into the item's block counts as the same), and that the matched items come in content in the order in which they opened, with no other block written before one of them. A backend streams text with ctx.emit({ type = 'text_delta', text, output_index, content_index, phase }): each output_index names one item, a missing one counts as 0, the loop does not read content_index, and phase ('commentary' or 'final_answer') is optional; the loop keeps the first string phase that an item's deltas carry and ignores a later, different one, and when that phase arrives after the item's block opened it corrects the block's marker line in place. Streamed text is transcript text: at an item's first non-space text the loop appends an assistant block under the marker of its phase, with the whitespace received before it, and writes the item's later deltas at the end of that block, also for an earlier item after a later item opened; it finds a block by its marker line, and when that line is not found (it was edited or deleted, or the buffer was reloaded) it opens a new assistant block at the transcript end for the newest item and drops a delta for an earlier item; it drops deltas still queued when the run is stopped. A backend emits only the text blocks that start before the response's first tool_use block and returns later text in content only. The result must be a table, and content must be nil or a list of tables and holds every text and tool_use block in response order. A text block can carry output_index, the index its deltas were emitted under; the built-in backends set it. After the request the loop walks the text blocks that hold a non-space character: a block with output_index matches the streamed item of that index, a block without one matches, in order, the next streamed item that no indexed block names, and a block whose item was not streamed, or was already matched, is appended at the transcript end. For a matched block, equal text adds nothing, a block that starts with the streamed text has its rest inserted at the end of the item's block, any other difference leaves the streamed text and the block's text is not written, and a phase that differs is corrected on the item's marker line in place; the loop appends each tool_use block where the walk reaches it. The loop deletes no transcript line, and a failed or cancelled request leaves its streamed text in the transcript.",
     source = PROVIDER_SRC,
   })
 end

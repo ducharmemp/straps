@@ -17,6 +17,10 @@ local M = {}
 local PRELUDE = [==[
 local uv = vim.uv or vim.loop
 
+local function load_file_buf(buf)
+  return require("straps.registry").call("fn.load_file_buf", buf)
+end
+
 -- Load `path` into a buffer and resolve its filetype (so a linter/LSP can
 -- attach and tree-sitter can pick a language). Returns bufnr, filetype.
 local function load_buf(path, tool)
@@ -26,7 +30,7 @@ local function load_buf(path, tool)
     error(tool .. ": no such file: " .. path, 0)
   end
   local buf = vim.fn.bufadd(path)
-  vim.fn.bufload(buf)
+  load_file_buf(buf)
   local name = vim.api.nvim_buf_get_name(buf)
   local ft = vim.bo[buf].filetype
   if ft == nil or ft == "" then
@@ -35,12 +39,12 @@ local function load_buf(path, tool)
     if m and m ~= "" then
       ft = m
       pcall(function() vim.bo[buf].filetype = ft end)
+    elseif require("straps.quiet_load").detection_on() then
+      pcall(function()
+        vim.api.nvim_buf_call(buf, function() vim.cmd("silent! filetype detect") end)
+      end)
     end
   end
-  -- Best-effort filetype-detect autocmd too (some setups attach linters on it).
-  pcall(function()
-    vim.api.nvim_buf_call(buf, function() vim.cmd("silent! filetype detect") end)
-  end)
   return buf, vim.bo[buf].filetype or ft or ""
 end
 
@@ -73,7 +77,7 @@ local function lsp_char_to_byte_col(uri, line0, char0, encoding)
   local ok, col = pcall(function()
     local fname = vim.uri_to_fname(uri)
     local buf = vim.fn.bufadd(fname)
-    if not vim.api.nvim_buf_is_loaded(buf) then vim.fn.bufload(buf) end
+    if not vim.api.nvim_buf_is_loaded(buf) then load_file_buf(buf) end
     local text = vim.api.nvim_buf_get_lines(buf, line0, line0 + 1, false)[1]
     if not text then return char0 + 1 end
     -- str_byteindex(text, encoding, index, strict?) on 0.11+; older signature
@@ -256,12 +260,6 @@ local function result_of(r)
   return r
 end
 
-local function first_valid_buf(entries)
-  for _, e in ipairs(entries) do
-    if vim.api.nvim_buf_is_valid(e.buf) then return e.buf end
-  end
-end
-
 -- One request against a SPECIFIC client (resolve/executeCommand must not fan
 -- out). Compat: nvim 0.11 method-call style with a plain-call fallback.
 local function client_request(ctx, client, method, params, buf, timeout_ms)
@@ -424,7 +422,7 @@ local function validate_workspace_edits(ctx, tool, pending, versions)
       if vim.api.nvim_buf_is_loaded(buf) and vim.api.nvim_buf_get_changedtick(buf) ~= versions[buf] then
         error(tool .. ": reference buffer changed while awaiting server responses — retry", 0)
       end
-      vim.fn.bufload(buf)
+      load_file_buf(buf)
       check_target_buf(ctx, tool, buf)
       versions[buf] = vim.api.nvim_buf_get_changedtick(buf)
     end
@@ -494,7 +492,7 @@ local function apply_workspace_edit(ctx, tool, edit, enc)
     local buf = vim.uri_to_bufnr(uri)
     if not seen[buf] then
       seen[buf] = true
-      pcall(vim.fn.bufload, buf)
+      pcall(load_file_buf, buf)
       bufs[#bufs + 1] = buf
     end
   end
@@ -1438,8 +1436,8 @@ end
       .. " file merge, so several hits in one function print it once. Reads through Neovim buffers, like"
       .. " read_file; grep reads the files on disk, so a header that says the buffer has unsaved changes means"
       .. " a grep line number can point at a different line. Use it after grep instead of a read_file per hit."
-      .. " Files load a few at a time between editor updates; if the run stops, the result holds what was read"
-      .. " and lists the files not read."
+      .. " Files load a few at a time between editor updates; if the run stops while it is the only call running,"
+      .. " the result holds what was read and lists the files not read."
       .. " Parameters: locations (optional) — list of 'path:line' strings; default: this session's findings list"
       .. " (set by the last grep, run_quickfix, set_findings, tool called with quickfix=true, or reply_refs hook);"
       .. " max_lines (optional, default 600, max 2000) — total lines returned; the tool cuts the range that"
@@ -1582,7 +1580,7 @@ return function(input, ctx)
   if #skipped > 0 then out[#out + 1] = "[skipped: " .. table.concat(skipped, "; ") .. "]" end
   if stopped_at then
     local rest = {}
-    for i = stopped_at, #order do rest[#rest + 1] = files[order[i]].path end
+    for i = stopped_at, #order do rest[#rest + 1] = relname(files[order[i]].path) end
     out[#out + 1] = string.format("[read stopped (cancelled); not read: %s]", table.concat(rest, ", "))
   end
   if #omitted > 0 then
@@ -2054,8 +2052,9 @@ end
       .. " destination is free, no path used as both a source and a"
       .. " destination) and nothing moves if any entry is invalid — a typo"
       .. " in entry 5 of 20 never leaves a partial move. The files load a few at"
-      .. " a time between editor updates; a stop before the first change ends the"
-      .. " call with nothing moved. For files with an"
+      .. " a time between editor updates; a stop before the first change, or a"
+      .. " source removed or a destination created meanwhile, ends the call with"
+      .. " nothing moved. For files with an"
       .. " attached LSP client that supports workspace/willRenameFiles, ALL"
       .. " of that client's files are sent in ONE batched request (not one"
       .. " request per file) and the returned WorkspaceEdit(s) — e.g. import"
@@ -2135,6 +2134,9 @@ return function(input, ctx)
   local pace = require("straps.findings").pacer(ctx)
   for _, e in ipairs(entries) do
     if not pace() then error("move_files: cancelled before any change", 0) end
+    if vim.fn.filereadable(e.from) ~= 1 then
+      error(("move_files: %s was removed while files loaded; nothing moved; check the batch and call move_files again"):format(relname(e.from)), 0)
+    end
     e.buf = load_buf(e.from, "move_files")
     local ft = vim.bo[e.buf].filetype or ""
     if ft_clients[ft] == nil then
@@ -2172,13 +2174,8 @@ return function(input, ctx)
       files_param[#files_param + 1] =
         { oldUri = vim.uri_from_fname(e.from), newUri = vim.uri_from_fname(e.to) }
     end
-    local result, err
-    local request_buf = first_valid_buf(bucket.entries)
-    if request_buf then
-      result, err = client_request(ctx, bucket.client, "workspace/willRenameFiles", { files = files_param }, request_buf, 8000)
-    else
-      err = "request failed: every file's buffer was closed"
-    end
+    local result, err = client_request(ctx, bucket.client, "workspace/willRenameFiles",
+      { files = files_param }, bucket.entries[1].buf, 8000)
     if result and type(result) == "table" and (result.changes or result.documentChanges) then
       pending[#pending + 1] = { edit = result, encoding = bucket.client.offset_encoding }
     elseif err then
@@ -2187,6 +2184,14 @@ return function(input, ctx)
   end
 
   if ctx.cancelled and ctx.cancelled() then error("move_files: cancelled before any change", 0) end
+  for _, e in ipairs(entries) do
+    if vim.fn.filereadable(e.from) ~= 1 then
+      error(("move_files: %s was removed while files loaded; nothing moved; check the batch and call move_files again"):format(relname(e.from)), 0)
+    end
+    if vim.fn.filereadable(e.to) == 1 then
+      error(("move_files: %s was created while files loaded; nothing moved; check the batch and call move_files again"):format(relname(e.to)), 0)
+    end
+  end
   validate_workspace_edits(ctx, "move_files", pending, versions)
   for _, p in ipairs(pending) do
     local okap, applied = pcall(apply_workspace_edit, ctx, "move_files", p.edit, p.encoding)
@@ -2382,8 +2387,8 @@ end
       .. " exists, no duplicates, no unsaved buffer changes on any of them)"
       .. " and nothing is deleted if any entry is invalid. The files load a few at"
       .. " a time between editor updates; a stop before the first change, or a"
-      .. " file whose buffer was closed meanwhile, ends the call with nothing"
-      .. " deleted. For files with an"
+      .. " file removed or whose buffer was closed meanwhile, ends the call with"
+      .. " nothing deleted. For files with an"
       .. " attached LSP client that supports workspace/willDeleteFiles, ALL"
       .. " of that client's files are sent in ONE batched request (not one"
       .. " per file) and the returned WorkspaceEdit(s) are applied through"
@@ -2450,6 +2455,9 @@ return function(input, ctx)
   local pace = require("straps.findings").pacer(ctx)
   for _, e in ipairs(entries) do
     if not pace() then error("delete_files: cancelled before any change", 0) end
+    if vim.fn.filereadable(e.path) ~= 1 then
+      error(("delete_files: %s was removed while files loaded; nothing deleted; check the paths and call delete_files again"):format(relname(e.path)), 0)
+    end
     e.buf = load_buf(e.path, "delete_files")
     e.tick = vim.api.nvim_buf_get_changedtick(e.buf)
     local ft = vim.bo[e.buf].filetype or ""
@@ -2487,13 +2495,8 @@ return function(input, ctx)
     for _, e in ipairs(bucket.entries) do
       files_param[#files_param + 1] = { uri = vim.uri_from_fname(e.path) }
     end
-    local result, err
-    local request_buf = first_valid_buf(bucket.entries)
-    if request_buf then
-      result, err = client_request(ctx, bucket.client, "workspace/willDeleteFiles", { files = files_param }, request_buf, 8000)
-    else
-      err = "request failed: every file's buffer was closed"
-    end
+    local result, err = client_request(ctx, bucket.client, "workspace/willDeleteFiles",
+      { files = files_param }, bucket.entries[1].buf, 8000)
     if result and type(result) == "table" and (result.changes or result.documentChanges) then
       pending[#pending + 1] = { edit = result, encoding = bucket.client.offset_encoding }
     elseif err then
@@ -2504,7 +2507,7 @@ return function(input, ctx)
   if ctx.cancelled and ctx.cancelled() then error("delete_files: cancelled before any change", 0) end
   for _, e in ipairs(entries) do
     if require("straps.findings").closed(e.buf) then
-      error(("delete_files: %s was closed before the change; nothing changed"):format(relname(e.path)), 0)
+      error(("delete_files: %s was closed before the change; nothing deleted; call delete_files again"):format(relname(e.path)), 0)
     end
   end
   validate_workspace_edits(ctx, "delete_files", pending, versions)
@@ -3046,27 +3049,27 @@ end
     kind = "tool",
     capability = "read",
     doc = "Ask the user a question INLINE in the session transcript: the"
-      .. " question and numbered options render as virtual lines under the"
-      .. " last assistant block, so the conversation above stays visible. Use"
-      .. " it to propose concrete options — approaches, fixes, names — instead"
-      .. " of guessing or asking in prose. Keys in the session window while"
-      .. " the question is up: j/k move, <CR> chooses, 1-9 choose by number,"
-      .. " o types a free-text answer (vim.ui.input), <Esc> dismisses. An"
-      .. " option is a plain string, or a { label, preview, filetype } object"
-      .. " when the choice is between competing implementations: put a sketch"
-      .. " of what that option's code or outcome looks like in preview, so the"
-      .. " user picks between things they can see; the selected option's"
-      .. " preview renders live in a split beside the session window. Without"
-      .. " options: a free-text vim.ui.input prompt. content (optional) is"
-      .. " displayed in a scratch split while the question is up — one"
-      .. " proposal shared by the whole question — with optional filetype for"
-      .. " highlighting; it closes when the user answers. The run blocks until"
-      .. " the user responds; a dismissal is reported as such (do not re-ask"
-      .. " the identical question)."
-      .. " Parameters: question (required); options (optional array of"
-      .. " strings or { label, preview, filetype } objects); content"
-      .. " (optional); filetype (optional — highlights content, and is the"
-      .. " default filetype for option previews).",
+      .. " question and numbered options render as virtual lines under the last"
+      .. " assistant block that holds prose, so the conversation above stays"
+      .. " visible. Use it to propose concrete options — approaches, fixes,"
+      .. " names — instead of guessing or asking in prose. Keys in the session"
+      .. " window while the question is up: j/k move, <CR> chooses, 1-9 choose"
+      .. " by number, o types a free-text answer (vim.ui.input), <Esc>"
+      .. " dismisses. An option is a plain string, or a { label, preview,"
+      .. " filetype } object when the choice is between competing"
+      .. " implementations: put a sketch of what that option's code or outcome"
+      .. " looks like in preview, so the user picks between things they can"
+      .. " see; the selected option's preview renders live in a split beside"
+      .. " the session window. Without options: a free-text vim.ui.input"
+      .. " prompt. content (optional) is displayed in a scratch split while the"
+      .. " question is up — one proposal shared by the whole question — with"
+      .. " optional filetype for highlighting; it closes when the user answers."
+      .. " The run blocks until the user responds; a dismissal is reported as"
+      .. " such (do not re-ask the identical question). Parameters: question"
+      .. " (required); options (optional array of strings or { label, preview,"
+      .. " filetype } objects); content (optional); filetype (optional —"
+      .. " highlights content, and is the default filetype for option"
+      .. " previews).",
     input_schema = {
       type = "object",
       properties = {
@@ -3435,7 +3438,7 @@ return function(input, ctx)
     -- Proposed-vs-current: current contents (buffer if loaded, else disk).
     local full = vim.fn.fnamemodify(input.path, ":p")
     local buf = vim.fn.bufadd(full)
-    pcall(vim.fn.bufload, buf)
+    pcall(load_file_buf, buf)
     left = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     right = (type(input.content) == "string" and input.content or ""):gsub("\n$", "")
     ft = vim.bo[buf].filetype
@@ -3595,9 +3598,10 @@ end
       .. " analysis) — grep already fills the findings list for searches, and"
       .. " run_quickfix does it for build/lint output, so reach for those first"
       .. " when they apply. Read-only with respect to files (sets the findings"
-      .. " list and, for an on-screen session, its diagnostics). Files load a few at a time between editor"
-      .. " updates: if the session closes or the run stops while they load, the list is not set; if that"
-      .. " happens while diagnostics are placed, the list stays set and the result says the diagnostics stopped."
+      .. " list and, for an on-screen session, its diagnostics). It first clears this session's previous finding"
+      .. " diagnostics. Files load a few at a time between editor updates: a stop while they load leaves the"
+      .. " previous list in place; a stop while diagnostics are placed keeps the new list and the result says"
+      .. " the diagnostics stopped. Closing the session clears its list and diagnostics."
       .. " Parameters: items (required) — an array of"
       .. " {path, line?, col?, text?}; title (optional) — the list title; open"
       .. " (optional, default true) — open the findings list window.",
@@ -3654,9 +3658,11 @@ return function(input, ctx)
   local was_session = findings.is_session(bufnr)
   local list_kind = findings.set_locations(bufnr, { title = title, items = qf }, open, ctx, { pace = pace, yields = yields })
   if not list_kind then
-    return ("set_findings: the findings list was not set (%s while files loaded)%s")
-      :format(findings.is_session(bufnr) and "cancelled" or "session closed",
-        was_session and "; this session's previous finding diagnostics were cleared" or "")
+    local stopped = ctx and ctx.cancelled and ctx.cancelled()
+    return ("set_findings: the findings list was not set (%s while files loaded)%s%s")
+      :format(stopped and "cancelled" or "session closed",
+        was_session and "; this session's previous finding diagnostics were cleared" or "",
+        stopped and "; the previous findings list is unchanged; call set_findings again to set the new one" or "")
   end
   local diag
   if findings.is_session(bufnr) then

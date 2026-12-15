@@ -36,7 +36,7 @@ local HL_LINKS = {
   StrapsWinbar = "WinBar",         -- session-window winbar (model/effort/status)
   StrapsWinbarNC = "WinBarNC",     -- the same winbar in a non-current window
   StrapsPermit = "DiagnosticWarn",
-  StrapsProgress = "Comment",      -- the run-progress virtual text on the last line
+  StrapsProgress = "Comment",
   StrapsFileRef = "Underlined",    -- path:line[:col] under treesitter (apply_file_ref_match)
   -- Treesitter captures (queries/straps/highlights.scm). The targets must
   -- stay in lockstep with the `hi def link straps*Marker` block in
@@ -208,19 +208,15 @@ end
 -- and the `]]`/`[[` motions land on.
 local TURN_KIND = { user = true, assistant = true }
 
--- First content line of a block, trimmed and truncated to `max` display cells —
--- the human-readable gist of a turn, for the outline and the closed-fold text.
--- Text typed on the marker line itself is content (see state.match_marker), so
--- it wins; otherwise the first non-blank body line that is not scaffolding
--- (marker-like or %%[[esc]]-escaped) is used. "" when the block is empty.
 local function block_headline(bufnr, blk, max)
   max = max or 60
   local mline = vim.api.nvim_buf_get_lines(bufnr, blk.marker_lnum - 1, blk.marker_lnum, false)[1] or ""
-  local text = blk.attrs and blk.attrs.submitted_human and "" or vim.trim(mline:match("^%%%%%[straps:[a-z_]+%]%%%% ?(.*)$") or "")
+  local inline = blk.attrs and blk.attrs.submitted_human and "" or mline:match("^%%%%%[straps:[a-z_]+%]%%%% ?(.*)$") or ""
+  local text = blk.kind == "assistant" and require("straps.evidence").is_declaration(inline) and "" or vim.trim(inline)
   if text == "" and blk.first_lnum <= blk.last_lnum then
     for _, l in ipairs(vim.api.nvim_buf_get_lines(bufnr, blk.first_lnum - 1, blk.last_lnum, false)) do
       local t = vim.trim(l)
-      if t ~= "" and not t:match("^%%%%%[") then
+      if t ~= "" and not t:match("^%%%%%[") and not (blk.kind == "assistant" and require("straps.evidence").is_declaration(l)) then
         text = t
         break
       end
@@ -591,6 +587,8 @@ local function render_block(bufnr, blocks, idx, key_counts)
   end
 end
 
+local progress_draw
+
 function M._render(bufnr)
   if not (bufnr and vim.api.nvim_buf_is_valid(bufnr)) then
     return
@@ -599,7 +597,7 @@ function M._render(bufnr)
   vim.api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1)
   local ok, straps = pcall(require, "straps")
   if ok and type(straps) == "table" and straps.config and straps.config.render == false then
-    return
+    return progress_draw(bufnr)
   end
   local state = require("straps.state")
   local blocks = state.list_blocks(bufnr)
@@ -623,6 +621,17 @@ function M._render(bufnr)
   for i, blk in ipairs(blocks) do
     if blk ~= placeholder then render_block(bufnr, blocks, i, key_counts) end
   end
+  local last_row = state.transcript_end(bufnr)
+  if last_row > 0 then
+    local index = 1
+    for _, match in ipairs(vim.fn.matchbufline(bufnr, "\\C\\V\\^" .. require("straps.evidence").prefix, 1, last_row)) do
+      while blocks[index] and blocks[index].last_lnum < match.lnum do index = index + 1 end
+      local blk = blocks[index]
+      if blk and blk.kind == "assistant" and blk.first_lnum <= match.lnum then
+        vim.api.nvim_buf_set_extmark(bufnr, render_ns, match.lnum - 1, 0, { conceal_lines = "", invalidate = true })
+      end
+    end
+  end
   if draft then
     conceal_marker(bufnr, draft, vim.api.nvim_buf_get_lines(bufnr, draft, draft + 1, false)[1])
     decorations.header(bufnr, render_ns, draft, nil, ROLE.user, {
@@ -631,6 +640,7 @@ function M._render(bufnr)
       hl_mode = "combine",
     })
   end
+  progress_draw(bufnr)
 end
 
 -- Debounced render trigger: a per-buffer trailing uv timer coalesces a
@@ -712,6 +722,7 @@ function M.detach_render(bufnr)
   cancel_render_timer(bufnr)
   render_attached[bufnr] = nil
   if vim.api.nvim_buf_is_valid(bufnr) then vim.api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1) end
+  progress_draw(bufnr)
 end
 
 local render_failed = false
@@ -1100,7 +1111,7 @@ end
 --- notify and fall through to a fresh session.
 --- @param split_cmd string? split command to open the window with (see
 ---   M.show_session); nil/"" → horizontal "split".
-function M.resume_session(path, split_cmd)
+function M.resume_session(path, split_cmd, opts)
   local state = require("straps.state")
   if not path then
     local sessions = state.list_sessions()
@@ -1114,7 +1125,7 @@ function M.resume_session(path, split_cmd)
   if human then human.resume(bufnr) end
   -- A session whose Neovim died mid-tool is on disk with an unpaired tool_use,
   -- which the API rejects; pair it up so the resumed transcript can be sent.
-  local healed = state.heal_interrupted(bufnr)
+  local healed = opts and opts.imported and 0 or state.heal_interrupted(bufnr)
   if healed > 0 then
     vim.notify(("straps: this session was interrupted mid-run; marked %d unfinished"
       .. " tool call(s) as interrupted (:StrapsContinue to pick up)"):format(healed))
@@ -1786,9 +1797,6 @@ function M.eval_buffer()
   end
 end
 
--- Progress mechanism (policy is the redefinable hook.on_progress; this is
--- just the default display): a virt_text extmark on the session buffer's
--- last line plus a 500 ms timer refreshing the elapsed seconds.
 local progress_ns = vim.api.nvim_create_namespace("straps_progress")
 local progress_runs = {} -- bufnr -> { start = hrtime, label, timer }
 
@@ -1843,7 +1851,7 @@ function M.progress_info(bufnr)
   }
 end
 
-local function progress_draw(bufnr)
+function progress_draw(bufnr)
   local st = progress_runs[bufnr]
   if not st then
     return
@@ -1861,6 +1869,12 @@ local function progress_draw(bufnr)
   if not visible then return end
   local tail = require("straps.state").transcript_end(bufnr)
   if tail == 0 then return end
+  local function concealed(row)
+    return require("straps.evidence").is_declaration(vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1])
+      and vim.iter(vim.api.nvim_buf_get_extmarks(bufnr, render_ns, { row - 1, 0 }, { row - 1, 0 }, { details = true }))
+        :any(function(mark) return mark[4].conceal_lines ~= nil and not mark[4].invalid end)
+  end
+  while tail > 1 and concealed(tail) do tail = tail - 1 end
   local on_header = marker_len(vim.api.nvim_buf_get_lines(bufnr, tail - 1, tail, false)[1]) ~= nil
   local chunks = { { text, "StrapsProgress" } }
   if on_header then
@@ -2788,7 +2802,7 @@ function M.goto_turn_end(dir, count)
       local last = b.marker_lnum
       local lines = vim.api.nvim_buf_get_lines(bufnr, b.first_lnum - 1, math.max(b.last_lnum, b.first_lnum - 1), false)
       for i = #lines, 1, -1 do
-        if vim.trim(lines[i]) ~= "" then
+        if vim.trim(lines[i]) ~= "" and not (b.kind == "assistant" and require("straps.evidence").is_declaration(lines[i])) then
           last = b.first_lnum + i - 1
           break
         end
@@ -2850,6 +2864,7 @@ local COMMAND_GROUPS = { "Session", "Permissions", "Navigation", "Context", "Con
 M.COMMAND_GROUP = {
   Straps = "Session", StrapsAsk = "Session", StrapsAttachImage = "Session", StrapsSend = "Session", StrapsSendNow = "Session",
   StrapsSteer = "Session", StrapsStop = "Session", StrapsContinue = "Session", StrapsResume = "Session",
+  StrapsExport = "Session", StrapsImport = "Session",
   StrapsRename = "Session", StrapsCompact = "Session", StrapsAgents = "Session", StrapsEgg = "Session",
   StrapsPermission = "Permissions", StrapsInspect = "Permissions", StrapsAuto = "Permissions",
   StrapsAdopt = "Permissions", StrapsAuthorization = "Permissions", StrapsTaskReset = "Permissions",

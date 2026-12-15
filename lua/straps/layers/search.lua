@@ -363,9 +363,11 @@ return function(input, ctx)
   -- on-screen, its private store when windowless, else the global quickfix list).
   local findings = require("straps.findings")
   local set_kind = "quickfix"
+  local list_kept = false
   local function set_qf(items)
     local ok, kind = pcall(findings.set_locations, ctx and ctx.bufnr, { title = title, items = items }, input.open == true, ctx)
     if ok and kind then set_kind = kind end
+    if ok and not kind then list_kept = true end
   end
   local function parse_items(text)
     local items = {}
@@ -390,6 +392,7 @@ return function(input, ctx)
     if res.code == 1 or res.code == 0 then
       -- A genuine zero-match search: reflect it by clearing the findings list.
       set_qf({})
+      if list_kept then return "no matches [the findings list was not cleared: the run stopped or the session closed while it was set]" end
       return "no matches"
     end
     -- A real failure: leave any existing findings list untouched.
@@ -450,6 +453,10 @@ return function(input, ctx)
   if #items > 0 and set_kind == findings.STORE_KIND then
     out = out .. "\n[" .. findings.nav_hint(set_kind) .. "]"
   end
+  if list_kept then
+    out = out .. "\n[the findings list was not set: the run stopped or the session closed while it was set;"
+      .. " the previous list is unchanged]"
+  end
   return out
 end
 ]==],
@@ -473,8 +480,10 @@ end
       .. " that buffer). Populate the list with the grep tool first; an"
       .. " empty list returns a message. (Each session has its OWN findings list:"
       .. " a private store mirrored to its window's location list when visible.)"
-      .. " The files load a few at a time between editor updates; a stop during loading, a file closed"
-      .. " meanwhile, or a change to the files or entry texts of the findings list meanwhile refuses the call with nothing changed."
+      .. " It refuses a findings list in which an entry's file buffer was wiped before the call (run grep again). The files load"
+      .. " a few at a time between editor updates; a stop during loading, a file that fails to load or is closed"
+      .. " meanwhile, or a change to the files or entry texts of the findings list meanwhile refuses the call with"
+      .. " nothing changed."
       .. " This is a WRITE tool and prompts for"
       .. " confirmation. Parameters: pattern (required) — a Vim :s search pattern"
       .. " (Vim regex, NOT rg/PCRE); replacement (required) — the replacement"
@@ -575,16 +584,16 @@ return function(input, ctx)
     end
   end
 
-  if input.dry_run then
-    return string.format(
-      "dry_run: would substitute over %d %s entr%s across %d file%s (no changes made)",
-      #qf, list_kind, #qf == 1 and "y" or "ies", #bufs, #bufs == 1 and "" or "s")
-  end
-
   for _, b in ipairs(bufs) do
     if b > 0 and not vim.api.nvim_buf_is_valid(b) then
       error(("bulk_replace: %s is no longer open; run grep again to refresh the findings list"):format(paths[b]), 0)
     end
+  end
+
+  if input.dry_run then
+    return string.format(
+      "dry_run: would substitute over %d %s entr%s across %d file%s (no changes made)",
+      #qf, list_kind, #qf == 1 and "y" or "ies", #bufs, #bufs == 1 and "" or "s")
   end
 
   local function identity(list)
@@ -596,16 +605,19 @@ return function(input, ctx)
   local pace = findings.pacer(ctx)
   for _, b in ipairs(bufs) do
     if not pace() then error("bulk_replace: cancelled before any change", 0) end
-    pcall(vim.fn.bufload, b)
-    if findings.closed(b) then error(("bulk_replace: could not load %s; nothing changed"):format(paths[b]), 0) end
+    if not vim.api.nvim_buf_is_valid(b) then
+      error(("bulk_replace: %s was closed while files loaded; nothing changed; call bulk_replace again"):format(paths[b]), 0)
+    end
+    pcall(require("straps.registry").call, "fn.load_file_buf", b)
+    if findings.closed(b) then error(("bulk_replace: could not load %s; nothing changed; call bulk_replace again"):format(paths[b]), 0) end
   end
   if ctx and ctx.cancelled and ctx.cancelled() then error("bulk_replace: cancelled before any change", 0) end
   if identity(findings.get_locations(ctx and ctx.bufnr) or {}) ~= before then
-    error("bulk_replace: the findings list was replaced while files loaded; nothing changed", 0)
+    error("bulk_replace: the findings list changed while files loaded; nothing changed; call bulk_replace again to act on the current list", 0)
   end
   for _, b in ipairs(bufs) do
     if findings.closed(b) then
-      error(("bulk_replace: %s was closed while files loaded; nothing changed"):format(paths[b]), 0)
+      error(("bulk_replace: %s was closed while files loaded; nothing changed; call bulk_replace again"):format(paths[b]), 0)
     end
   end
 

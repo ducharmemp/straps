@@ -44,7 +44,7 @@ local function route(p)
 end
 
 local function handoff(response)
-  assert(type(response) == "table" and response.complete == true and not response.truncated and not response.commentary_only and not response.refused
+  assert(type(response) == "table" and response.complete == true and not response.truncated and not response.progress_only and not response.refused
     and (response.stop_reason == "end_turn" or response.stop_reason == "stop") and type(response.content) == "table"
     and vim.islist(response.content) and (not response.tool_calls or not next(response.tool_calls)), "rollover: incomplete summary")
   local parts = {}

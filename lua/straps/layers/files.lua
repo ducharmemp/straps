@@ -51,7 +51,8 @@ return function(input, ctx)
   if not buf or buf == 0 then
     error("read_file: could not create a buffer for " .. tostring(path), 0)
   end
-  local ok_load, load_err = pcall(vim.fn.bufload, buf)
+  local registry = require("straps.registry")
+  local ok_load, load_err = pcall(registry.call, "fn.load_file_buf", buf)
   if not ok_load then
     error("read_file: could not load " .. tostring(path) .. " (is it a directory?): " .. tostring(load_err), 0)
   end
@@ -59,7 +60,6 @@ return function(input, ctx)
   -- Concurrent-editor checks: reads surface a competing editor as a NOTE,
   -- not an error — a safe reload refreshes the content below; a modified
   -- buffer stays the source of truth and is returned as-is.
-  local registry = require("straps.registry")
   local notes = {}
   local st, rerr = registry.call("fn.reconcile_buf", buf)
   if st == nil then
@@ -142,12 +142,12 @@ return function(input, ctx)
 
   -- Get (or create) the file's buffer and load it, WITHOUT wiping an already
   -- open buffer: bufadd returns the existing bufnr if the file is open, and
-  -- bufload is a no-op when it is already loaded (unsaved user changes stay).
+  -- fn.load_file_buf is a no-op when it is already loaded (unsaved user changes stay).
   local bok, buf = pcall(vim.fn.bufadd, full)
   if not bok or not buf or buf == 0 then
     error("write_file: could not create a buffer for " .. tostring(path) .. ": " .. tostring(buf), 0)
   end
-  local lok, lerr = pcall(vim.fn.bufload, buf)
+  local lok, lerr = pcall(registry.call, "fn.load_file_buf", buf)
   if not lok then
     error("write_file: could not load " .. tostring(path) .. " (is it a directory?): " .. tostring(lerr), 0)
   end
@@ -185,6 +185,7 @@ return function(input, ctx)
   local ok, err = pcall(function()
     vim.bo[buf].fixendofline = false
     vim.bo[buf].endofline = eol
+    if vim.b[buf].straps_quiet_load then vim.b[buf].straps_tool_nofixeol = true end
     vim.api.nvim_buf_call(buf, function()
       -- Break the undo sequence so this write is its OWN undo block (does not
       -- coalesce with an earlier programmatic change to the same buffer), then
@@ -275,7 +276,7 @@ return function(input, ctx)
   if not bok or not buf or buf == 0 then
     error("edit_file: could not create a buffer for " .. tostring(path) .. ": " .. tostring(buf), 0)
   end
-  local lok, lerr = pcall(vim.fn.bufload, buf)
+  local lok, lerr = pcall(registry.call, "fn.load_file_buf", buf)
   if not lok then
     error("edit_file: could not load " .. tostring(path) .. " (is it a directory?): " .. tostring(lerr), 0)
   end
@@ -436,7 +437,7 @@ return function(input, ctx)
   if not bok or not buf or buf == 0 then
     error("patch_file: could not create a buffer for " .. tostring(path) .. ": " .. tostring(buf), 0)
   end
-  local lok, lerr = pcall(vim.fn.bufload, buf)
+  local lok, lerr = pcall(registry.call, "fn.load_file_buf", buf)
   if not lok then
     error("patch_file: could not load " .. tostring(path) .. " (is it a directory?): " .. tostring(lerr), 0)
   end
@@ -545,6 +546,58 @@ end
 ]==],
   })
 
+  -- --------------------------------------------------------- fn.load_file_buf
+
+  define({
+    name = "fn.load_file_buf",
+    kind = "fn",
+    doc = "Load a file buffer for a tool. Called as (buf) -> loaded_now; raises what bufload raises."
+      .. " An already loaded buffer is returned untouched (false). Otherwise the buffer is loaded with"
+      .. " OptionSet, BufReadPre, BufRead/BufReadPost, BufNewFile, BufEnter, BufWinEnter, BufLeave and"
+      .. " BufWinLeave ignored, so plugins that attach on those events (gitsigns, for one) skip files an"
+      .. " agent only reads. Then :filetype detect runs (when detection is on, so FileType, LSP and"
+      .. " tree-sitter attach as usual), then BufReadPost runs inside the buffer for each augroup in"
+      .. " config.quiet_load_groups (default { 'nvim.editorconfig' }; false runs none) and for"
+      .. " StrapsFindingsMarks, with modelines applied after each; an error in one group is reported with"
+      .. " vim.notify at WARN and does not stop the others. The buffer is marked b:straps_quiet_load;"
+      .. " the first time it appears in a window (floats included), BufReadPost runs for every group."
+      .. " BufReadPre never runs for it. A file whose name matches a BufReadPre or BufReadCmd autocmd"
+      .. " pattern other than * (gzip's *.gz, oil://*, zipfile:*) loads with every event, because those"
+      .. " plugins produce the buffer contents. While a one-shot (once) BufReadPre, BufRead, BufReadPost or"
+      .. " BufNewFile autocmd with pattern * exists, the load fires every event, so plugins that set"
+      .. " themselves up on the first read (snacks bigfile) still do. config.quiet_tool_loads = false loads every file with"
+      .. " every event. A redefined tool that calls vim.fn.bufload directly fires every event.",
+    source = [==[
+return function(buf)
+  return require("straps.quiet_load").load(buf)
+end
+]==],
+  })
+
+  -- ---------------------------------------------------------- fn.arm_conflict
+
+  define({
+    name = "fn.arm_conflict",
+    kind = "fn",
+    doc = "Called as (buf). Creates the buffer-local straps_reconcile_<buf> augroup that clears"
+      .. " b:straps_conflict on the buffer's next BufReadPost or BufWritePost, then deletes itself."
+      .. " fn.reconcile_buf calls it when it records a conflict; the first-display BufReadPost of a"
+      .. " quietly loaded buffer calls it again after restoring the flag.",
+    source = [==[
+return function(buf)
+  local grp = vim.api.nvim_create_augroup("straps_reconcile_" .. buf, { clear = true })
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost" }, {
+    group = grp,
+    buffer = buf,
+    callback = function()
+      vim.b[buf].straps_conflict = nil
+      pcall(vim.api.nvim_del_augroup_by_name, "straps_reconcile_" .. buf)
+    end,
+  })
+end
+]==],
+  })
+
   -- --------------------------------------------------------- fn.reconcile_buf
 
   -- Detection primitive for out-of-band DISK changes under a loaded file
@@ -562,7 +615,9 @@ end
       .. " nothing to do), 'reloaded' (disk changed, buffer was unmodified,"
       .. " buffer re-read from disk so subsequent reads see reality), or"
       .. " nil + error message (conflict: modified buffer, deleted file, or"
-      .. " opts.no_reload suppressing the reload — buffer kept as-is).",
+      .. " opts.no_reload suppressing the reload — buffer kept as-is). It reloads a buffer marked"
+      .. " b:straps_quiet_load (see fn.load_file_buf) with the same events ignored."
+      .. " On a conflict it calls fn.arm_conflict.",
     source = [==[
 return function(buf, opts)
   -- Unmodified + changed on disk: reload so later reads see reality, return
@@ -587,8 +642,8 @@ return function(buf, opts)
   -- Sticky conflict: Vim CONSUMES the staleness once FileChangedShell has
   -- handled it — a second :checktime reports nothing — so a detected
   -- conflict is remembered on the buffer and only cleared when the buffer
-  -- actually re-syncs with disk (re-read or written, via the autocmds
-  -- below, or the safe reload here once the buffer is no longer modified).
+  -- actually re-syncs with disk (re-read or written, via the autocmd
+  -- fn.arm_conflict creates, or the safe reload here once the buffer is no longer modified).
   if vim.b[buf].straps_conflict then
     local name = vim.api.nvim_buf_get_name(buf)
     local gone = name == "" or vim.fn.filereadable(name) == 0
@@ -603,6 +658,7 @@ return function(buf, opts)
     end)
     if not okr then return conflict_err(false) end
     vim.b[buf].straps_conflict = nil
+    vim.b[buf].straps_tool_nofixeol = nil
     pcall(vim.api.nvim_del_augroup_by_name, "straps_reconcile_" .. buf)
     return "reloaded"
   end
@@ -639,7 +695,12 @@ return function(buf, opts)
     vim.cmd("setlocal noautoread")
     -- checktime with a buffer argument: bare :checktime scans ALL buffers
     -- and would fire FileChangedShell for buffers we do not own.
-    pcall(vim.cmd, "checktime " .. buf)
+    if vim.b[buf].straps_quiet_load then
+      local quiet = require("straps.quiet_load")
+      pcall(quiet.with_ignored, quiet.IGNORED_EVENTS, function() vim.cmd("checktime " .. buf) end)
+    else
+      pcall(vim.cmd, "checktime " .. buf)
+    end
     vim.cmd("setlocal autoread<")
   end)
   pcall(vim.api.nvim_del_autocmd, au)
@@ -647,18 +708,11 @@ return function(buf, opts)
     -- Remember the (now consumed) conflict; clear it when the buffer truly
     -- re-syncs with disk: re-read (user :e/:e!) or written (user :w!).
     vim.b[buf].straps_conflict = true
-    local grp = vim.api.nvim_create_augroup("straps_reconcile_" .. buf, { clear = true })
-    vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost" }, {
-      group = grp,
-      buffer = buf,
-      callback = function()
-        vim.b[buf].straps_conflict = nil
-        pcall(vim.api.nvim_del_augroup_by_name, "straps_reconcile_" .. buf)
-      end,
-    })
+    require("straps.registry").call("fn.arm_conflict", buf)
     return conflict_err(deleted)
   end
   if benign then return "clean" end
+  if reloaded then vim.b[buf].straps_tool_nofixeol = nil end
   return reloaded and "reloaded" or "clean"
 end
 ]==],

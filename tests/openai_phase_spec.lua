@@ -55,12 +55,13 @@ describe('Responses phase', function()
     local tool = call('fc', '{"x":3}')
     local ok, res, emitted = invoke({ delta(2, 'do'), delta(0, 'check'), delta(0, 'ing'), item(0, first), item(1, tool), done({ first, tool, last }) })
     assert.is_true(ok)
-    assert.same({ { type = 'text', text = 'checking', phase = 'commentary' }, { type = 'tool_use', id = 'fc-call', name = 'test', input = { x = 3 } },
-      { type = 'text', text = 'done', phase = 'final_answer' } }, res.content)
-    assert.same({ { type = 'text_delta', text = 'do', item_start = true, output_index = 2, content_index = 0 },
-      { type = 'text_delta', text = '\n\ncheck', item_start = true, output_index = 0, content_index = 0 },
-      { type = 'text_delta', text = 'ing', item_start = false, output_index = 0, content_index = 0 } }, emitted)
-    assert.is_nil(res.commentary_only)
+    assert.same({ { type = 'text', text = 'checking', phase = 'commentary', output_index = 0 }, { type = 'tool_use', id = 'fc-call',
+      name = 'test', input = { x = 3 } },
+      { type = 'text', text = 'done', phase = 'final_answer', output_index = 2 } }, res.content)
+    assert.same({ { type = 'text_delta', text = 'do', output_index = 2, content_index = 0 },
+      { type = 'text_delta', text = 'check', output_index = 0, content_index = 0 },
+      { type = 'text_delta', text = 'ing', output_index = 0, content_index = 0 } }, emitted)
+    assert.is_nil(res.progress_only)
   end)
 
   it('emits the content index and defaults a missing index to zero', function()
@@ -92,7 +93,7 @@ describe('Responses phase', function()
     it('sets continuation for ' .. case[1], function()
       local ok, res = invoke(case[2])
       assert.is_true(ok)
-      assert.equals(case[3], res.commentary_only)
+      assert.equals(case[3], res.progress_only)
     end)
   end
 
@@ -129,8 +130,9 @@ describe('Responses phase', function()
       local user = { role = 'user', content = 'inspect' }
       local secret, comment, tool = { type = 'reasoning', encrypted_content = 'ciphertext' }, msg('commentary', 'working'), call('fc', '{}')
       local _, res = invoke({ done({ secret, comment }) }, ctx, { messages = { user } }, nil, run)
-      local messages = { user, { role = 'assistant', content = res.content } }
-      if mode ~= 'no guard' then ctx.phase_guard = function(route) return vim.deep_equal(route, res.phase_route) end end
+      local parsed = vim.tbl_map(function(part) return { type = part.type, text = part.text, phase = part.phase } end, res.content)
+      local messages = { user, { role = 'assistant', content = parsed } }
+      if mode ~= 'no guard' then ctx.continue_guard = function(route) return vim.deep_equal(route, res.continue_route) end end
       if mode == 'restart' then run = {} end
       if mode == 'steering' then messages[3] = { role = 'user', content = 'change direction' } end
       if mode == 'edited prefix' then user.content = 'edited' end
@@ -145,8 +147,8 @@ describe('Responses phase', function()
         assert.is_nil(body)
       elseif mode == 'guarded' then
         assert.same({ user, secret, comment }, body.input)
-        ctx.phase_guard = nil
-        messages[2].content = { res.content[1], second.content[1] }
+        ctx.continue_guard = nil
+        messages[2].content = { parsed[1], second.content[1] }
         messages[3] = { role = 'user', content = { { type = 'tool_result', tool_use_id = 'fc-call', content = 'ok' } } }
         local _, _, _, third = invoke({ done({ msg('final_answer', 'finished') }) }, ctx, { messages = messages }, nil, run)
         assert.same({ user, secret, comment, tool, { type = 'function_call_output', call_id = 'fc-call', output = 'ok' } }, third.input)
@@ -182,12 +184,349 @@ describe('Responses phase', function()
     assert.equals('commentary', req.messages[2].content[1].phase)
   end)
 
-  it('checks a commentary route before sending', function()
+  it('checks a progress continuation route before sending', function()
     local _, first = invoke({ done({ msg('commentary', 'still working') }) })
     local checked
-    local ok, _, _, body = invoke({}, { phase_guard = function(route) checked = route; return false end })
+    local ok, _, _, body = invoke({}, { continue_guard = function(route) checked = route; return false end })
     assert.is_false(ok)
-    assert.same(first.phase_route, checked)
+    assert.same(first.continue_route, checked)
     assert.is_nil(body)
+  end)
+end)
+describe('provider-neutral output', function()
+  it('drops a blank message item and indexes insertions by produced blocks', function()
+    local out = require('straps.openai_output').new()
+    local r1 = { type = 'reasoning', id = 'r1', encrypted_content = 'c1' }
+    local r2 = { type = 'reasoning', id = 'r2', encrypted_content = 'c2' }
+    local items = { msg('commentary', 'Zq-first'), r1, msg('commentary', ' '), r2, call('fc', '{}') }
+    for i, entry in ipairs(items) do out:event(item(i - 1, entry)) end
+    local res = out:finish('end_turn', true, items)
+    assert.same({ 'text', 'tool_use' }, vim.tbl_map(function(b) return b.type end, res.content))
+    assert.equals('Zq-first', res.content[1].text)
+    assert.same({ 2, 2 }, vim.tbl_map(function(x) return x.before end, res.insertions))
+    assert.equals('tool_use', res.content[res.insertions[2].before].type)
+  end)
+
+  it('emits two items without an inserted separator', function()
+    local ok, _, emitted = invoke({ delta(0, 'Zq-a'), delta(1, 'Zq-b'), done({ msg('commentary', 'Zq-a'), msg('final_answer', 'Zq-b') }) })
+    assert.is_true(ok)
+    assert.same({ 'Zq-a', 'Zq-b' }, vim.tbl_map(function(e) return e.text end, emitted))
+  end)
+
+  it('marks an Anthropic refusal', function()
+    local events = {
+      { type = 'message_start', message = { usage = { input_tokens = 1 } } },
+      { type = 'content_block_start', index = 0, content_block = { type = 'text', text = '' } },
+      { type = 'content_block_delta', index = 0, delta = { type = 'text_delta', text = 'no' } },
+      { type = 'content_block_stop', index = 0 },
+      { type = 'message_delta', delta = { stop_reason = 'refusal' } },
+      { type = 'message_stop' },
+    }
+    local ok, res = invoke(events, nil, { messages = { { role = 'user', content = 'x' } } }, 'anthropic')
+    assert.is_true(ok, tostring(res))
+    assert.equals('refusal', res.stop_reason)
+    assert.is_true(res.refused)
+  end)
+end)
+
+describe('Anthropic stream indexes', function()
+  it('emits the content block index as the output index', function()
+    local events = {
+      { type = 'message_start', message = { usage = { input_tokens = 1 } } },
+      { type = 'content_block_start', index = 0, content_block = { type = 'text', text = '' } },
+      { type = 'content_block_delta', index = 0, delta = { type = 'text_delta', text = 'one' } },
+      { type = 'content_block_stop', index = 0 },
+      { type = 'content_block_start', index = 1, content_block = { type = 'text', text = '' } },
+      { type = 'content_block_delta', index = 1, delta = { type = 'text_delta', text = 'two' } },
+      { type = 'content_block_stop', index = 1 },
+      { type = 'message_delta', delta = { stop_reason = 'end_turn' } },
+      { type = 'message_stop' },
+    }
+    local ok, res, emitted = invoke(events, nil, { messages = { { role = 'user', content = 'x' } } }, 'anthropic')
+    assert.is_true(ok, tostring(res))
+    assert.same({ { 0, 0 }, { 1, 0 } }, vim.tbl_map(function(e) return { e.output_index, e.content_index } end, emitted))
+  end)
+end)
+
+describe('progress continuation guard', function()
+  it('checks the Anthropic route before sending', function()
+    local checked
+    local ok, err, _, body = invoke({}, { continue_guard = function(route) checked = route; return false end },
+      { messages = { { role = 'user', content = 'x' } } }, 'anthropic')
+    assert.is_false(ok)
+    assert.matches('progress continuation route changed', tostring(err), 1, true)
+    assert.equals('anthropic', checked.provider)
+    assert.is_nil(body)
+  end)
+end)
+
+describe('a retryable stream error', function()
+  local function requests(events, backend)
+    local count, deltas = 0, {}
+    local ctx = { emit = function(ev) deltas[#deltas + 1] = ev end, on_cancel = function() end, cancelled = function() return false end }
+    ctx.await = function(start)
+      local response
+      start(function(r) response = response or { r } end)
+      assert(vim.wait(3000, function() return response ~= nil end))
+      return response[1]
+    end
+    local original = vim.system
+    vim.system = function(_, opts, finish)
+      count = count + 1
+      vim.schedule(function()
+        for _, e in ipairs(count == 1 and events or {}) do opts.stdout(nil,
+          'event: ' .. e.type .. '\ndata: ' .. vim.json.encode(e) .. '\n\n') end
+        finish({ code = 0, stderr = 'STRAPS_HTTP_STATUS:200\n' })
+      end)
+      return { kill = function() end }
+    end
+    local ok = pcall(registry.call, 'fn.provider_' .. backend, { messages = { { role = 'user', content = 'x' } } }, ctx)
+    vim.system = original
+    return count, ok, deltas
+  end
+  local overloaded = { type = 'error', error = { type = 'overloaded_error', message = 'Overloaded' } }
+  local start = { type = 'message_start', message = { usage = { input_tokens = 1 } } }
+
+  it('is not retried after text that an Anthropic content_block_start carried', function()
+    local count, ok, deltas = requests({ start, { type = 'content_block_start', index = 0, content_block = { type = 'text',
+      text = 'Carried' } }, overloaded }, 'anthropic')
+    assert.is_false(ok)
+    assert.equals(1, count)
+    assert.same({ { type = 'text_delta', text = 'Carried', output_index = 0, content_index = 0 } }, deltas)
+  end)
+
+  it('is not retried after Anthropic text that followed a tool_use and was not emitted', function()
+    local count, ok, deltas = requests({ start,
+      { type = 'content_block_start', index = 0, content_block = { type = 'tool_use', id = 't', name = 'test', input = {} } },
+      { type = 'content_block_stop', index = 0 },
+      { type = 'content_block_start', index = 1, content_block = { type = 'text', text = '' } },
+      { type = 'content_block_delta', index = 1, delta = { type = 'text_delta', text = 'after' } }, overloaded }, 'anthropic')
+    assert.is_false(ok)
+    assert.equals(1, count)
+    assert.same({}, deltas)
+  end)
+
+  it('is not retried after OpenAI text that followed a function_call and was not emitted', function()
+    local count, ok, deltas = requests({
+      { type = 'response.output_item.added', output_index = 0, item = { type = 'function_call', id = 'fc', call_id = 'fc-call',
+        name = 'test', arguments = '' } },
+      delta(1, 'after'), { type = 'error', error = { code = 'server_error', message = 'failed' } } }, 'openai')
+    assert.is_false(ok)
+    assert.equals(1, count)
+    assert.same({}, deltas)
+  end)
+
+  it('is retried when no text arrived', function()
+    assert.equals(2, (requests({ start, overloaded }, 'anthropic')))
+    assert.equals(2, (requests({ { type = 'error', error = { code = 'server_error', message = 'failed' } } }, 'openai')))
+  end)
+end)
+
+describe('Responses content', function()
+  it('leaves progress_only unset when a whitespace-only commentary item comes with a visible one', function()
+    local ok, res = invoke({ done({ msg('commentary', ' \n'), msg('commentary', 'working') }) })
+    assert.is_true(ok)
+    assert.same({ { type = 'text', text = 'working', phase = 'commentary', output_index = 1 } }, res.content)
+    assert.is_nil(res.progress_only)
+    local _, visible = invoke({ done({ msg('commentary', 'working') }) })
+    assert.is_true(visible.progress_only)
+  end)
+end)
+
+describe('Anthropic content', function()
+  it('emits two blocks that share a wire index under their positions and returns those positions', function()
+    local events = { { type = 'message_start', message = { usage = { input_tokens = 1 } } } }
+    for _, value in ipairs({ 'Alpha', 'Beta' }) do
+      events[#events + 1] = { type = 'content_block_start', index = 1, content_block = { type = 'text', text = '' } }
+      events[#events + 1] = { type = 'content_block_delta', index = 1, delta = { type = 'text_delta', text = value } }
+      events[#events + 1] = { type = 'content_block_stop', index = 1 }
+    end
+    events[#events + 1] = { type = 'message_delta', delta = { stop_reason = 'end_turn' } }
+    events[#events + 1] = { type = 'message_stop' }
+    local ok, res, emitted = invoke(events, nil, { messages = { { role = 'user', content = 'x' } } }, 'anthropic')
+    assert.is_true(ok, tostring(res))
+    assert.same({ { type = 'text', text = 'Alpha', output_index = 0 }, { type = 'text', text = 'Beta', output_index = 1 } }, res.content)
+    assert.same({ { type = 'text_delta', text = 'Alpha', output_index = 0, content_index = 0 }, { type = 'text_delta', text = 'Beta',
+      output_index = 1, content_index = 0 } }, emitted)
+  end)
+
+  it('omits empty and whitespace-only text blocks', function()
+    local events = { { type = 'message_start', message = { usage = { input_tokens = 1 } } } }
+    for i, value in ipairs({ '', '\n\n', 'kept' }) do
+      events[#events + 1] = { type = 'content_block_start', index = i - 1, content_block = { type = 'text', text = '' } }
+      if value ~= '' then events[#events + 1] = { type = 'content_block_delta', index = i - 1, delta = { type = 'text_delta',
+        text = value } } end
+      events[#events + 1] = { type = 'content_block_stop', index = i - 1 }
+    end
+    events[#events + 1] = { type = 'message_delta', delta = { stop_reason = 'end_turn' } }
+    events[#events + 1] = { type = 'message_stop' }
+    local ok, res = invoke(events, nil, { messages = { { role = 'user', content = 'x' } } }, 'anthropic')
+    assert.is_true(ok, tostring(res))
+    assert.same({ { type = 'text', text = 'kept', output_index = 2 } }, res.content)
+  end)
+end)
+
+local function streamed_texts(emitted)
+  local order, texts = {}, {}
+  for _, e in ipairs(emitted) do
+    if not texts[e.output_index] then order[#order + 1] = e.output_index end
+    texts[e.output_index] = (texts[e.output_index] or '') .. e.text
+  end
+  return vim.tbl_map(function(i) return texts[i] end, order), order
+end
+local function visible(texts)
+  return vim.tbl_filter(function(t) return t:find('%S') ~= nil end, texts)
+end
+local sample = { '\n\n  Zq-lead \n', ' \n\t', 'Zq-two\n\n', '  Zq-after\n' }
+local function pieces(text)
+  local cut = math.floor(#text / 2)
+  return { text:sub(1, cut), text:sub(cut + 1) }
+end
+
+describe('Responses text deltas', function()
+  local function added(i, value)
+    return { type = 'response.output_item.added', output_index = i, item = vim.tbl_extend('force', value, { content = {} }) }
+  end
+  local function stream()
+    local items = { msg('commentary', sample[1]), msg('commentary', sample[2]), msg('final_answer', sample[3]), call('fc', '{}'),
+      msg('final_answer', sample[4]) }
+    local events = {}
+    for n, entry in ipairs(items) do
+      if entry.type == 'message' then
+        events[#events + 1] = added(n - 1, entry)
+        for _, piece in ipairs(pieces(entry.content[1].text)) do events[#events + 1] = delta(n - 1, piece) end
+      end
+      events[#events + 1] = item(n - 1, entry)
+    end
+    events[#events + 1] = done(items)
+    return invoke(events)
+  end
+
+  it('streams each item with the bytes of its content block', function()
+    local ok, res, emitted = stream()
+    assert.is_true(ok, tostring(res))
+    local texts = streamed_texts(emitted)
+    assert.same({ sample[1], sample[2], sample[3] }, texts)
+    assert.same({ 'text', 'text', 'tool_use', 'text' }, vim.tbl_map(function(b) return b.type end, res.content))
+    assert.same(visible(texts), { res.content[1].text, res.content[2].text })
+  end)
+
+  it('emits no delta for a message item that starts after a function call', function()
+    local ok, res, emitted = stream()
+    assert.is_true(ok, tostring(res))
+    local _, order = streamed_texts(emitted)
+    assert.same({ 0, 1, 2 }, order)
+    assert.equals(sample[4], res.content[4].text)
+  end)
+
+  it('emits no delta for a message item that starts after function call arguments', function()
+    local tool = call('fc', '{}')
+    local ok, res, emitted = invoke({ { type = 'response.function_call_arguments.delta', output_index = 0, delta = '{}' }, delta(1,
+      'Zq-late'),
+      done({ tool, msg('final_answer', 'Zq-late') }) })
+    assert.is_true(ok, tostring(res))
+    assert.same({}, emitted)
+    assert.equals('Zq-late', res.content[2].text)
+  end)
+
+  it('keeps emitting an item that started before a function call', function()
+    local first, tool = msg('commentary', 'Zq-early'), call('fc', '{}')
+    local ok, res, emitted = invoke({ added(0, first), delta(0, 'Zq-'), added(1, tool), delta(0, 'early'), done({ first, tool }) })
+    assert.is_true(ok, tostring(res))
+    assert.same({ 'Zq-early' }, (streamed_texts(emitted)))
+  end)
+
+  it('puts the item phase on each delta', function()
+    local _, _, emitted = stream()
+    assert.same({ 'commentary', 'commentary', 'commentary', 'commentary', 'final_answer', 'final_answer' },
+      vim.tbl_map(function(e) return e.phase end, emitted))
+  end)
+
+  it('emits a delta without a phase when no earlier event carried the item', function()
+    local explicit, unknown = msg(vim.NIL, 'Zq-null'), msg('planning', 'Zq-unknown')
+    local ok, res, emitted = invoke({ delta(0, 'Zq-first'), added(1, explicit), delta(1, 'Zq-null'), added(2, unknown), delta(2,
+      'Zq-unknown'),
+      done({ msg('final_answer', 'Zq-first'), explicit, unknown }) })
+    assert.is_true(ok, tostring(res))
+    assert.same({ 'absent', vim.NIL, 'absent' }, vim.tbl_map(function(e) return e.phase or 'absent' end, emitted))
+    assert.equals('final_answer', res.content[1].phase)
+  end)
+end)
+
+describe('Anthropic text deltas', function()
+  local function block(events, i, start)
+    events[#events + 1] = { type = 'content_block_start', index = i, content_block = start }
+    return function(d)
+      if d then events[#events + 1] = { type = 'content_block_delta', index = i, delta = d }
+      else events[#events + 1] = { type = 'content_block_stop', index = i } end
+    end
+  end
+  local function run(build, stop)
+    local events = { { type = 'message_start', message = { usage = { input_tokens = 1 } } } }
+    build(events)
+    events[#events + 1] = { type = 'message_delta', delta = { stop_reason = stop } }
+    events[#events + 1] = { type = 'message_stop' }
+    return invoke(events, nil, { messages = { { role = 'user', content = 'x' } } }, 'anthropic')
+  end
+  local function text_block(events, i, text)
+    local push = block(events, i, { type = 'text', text = '' })
+    for _, piece in ipairs(pieces(text)) do push({ type = 'text_delta', text = piece }) end
+    push()
+  end
+  local function tool_block(events, i)
+    local push = block(events, i, { type = 'tool_use', id = 'tu', name = 'test' })
+    push({ type = 'input_json_delta', partial_json = '{}' })
+    push()
+  end
+  local function stream()
+    return run(function(events)
+      for i = 1, 3 do text_block(events, i - 1, sample[i]) end
+      tool_block(events, 3)
+      text_block(events, 4, sample[4])
+    end, 'tool_use')
+  end
+
+  it('streams each block with the bytes of its content block', function()
+    local ok, res, emitted = stream()
+    assert.is_true(ok, tostring(res))
+    local texts = streamed_texts(emitted)
+    assert.same({ sample[1], sample[2], sample[3] }, texts)
+    assert.same({ 'text', 'text', 'tool_use', 'text' }, vim.tbl_map(function(b) return b.type end, res.content))
+    assert.same(visible(texts), { res.content[1].text, res.content[2].text })
+  end)
+
+  it('emits no delta for a text block that starts after a tool_use block', function()
+    local ok, res, emitted = stream()
+    assert.is_true(ok, tostring(res))
+    local _, order = streamed_texts(emitted)
+    assert.same({ 0, 1, 2 }, order)
+    assert.same({ 0 }, vim.fn.uniq(vim.tbl_map(function(e) return e.content_index end, emitted)))
+    assert.equals(sample[4], res.content[4].text)
+  end)
+
+  it('keeps emitting a text block that started before a tool_use block', function()
+    local ok, res, emitted = run(function(events)
+      local push = block(events, 0, { type = 'text', text = '' })
+      push({ type = 'text_delta', text = 'Zq-' })
+      tool_block(events, 1)
+      push({ type = 'text_delta', text = 'early' })
+      push()
+    end, 'tool_use')
+    assert.is_true(ok, tostring(res))
+    assert.same({ 'Zq-early' }, (streamed_texts(emitted)))
+    assert.equals('Zq-early', res.content[1].text)
+  end)
+
+  it('emits the text a content_block_start carries', function()
+    local ok, res, emitted = run(function(events)
+      local push = block(events, 0, { type = 'text', text = '\nZq-head' })
+      push({ type = 'text_delta', text = '-tail' })
+      push()
+      tool_block(events, 1)
+      block(events, 2, { type = 'text', text = 'Zq-after' })()
+    end, 'tool_use')
+    assert.is_true(ok, tostring(res))
+    assert.same({ '\nZq-head-tail' }, (streamed_texts(emitted)))
+    assert.same({ '\nZq-head-tail', 'Zq-after' }, { res.content[1].text, res.content[3].text })
   end)
 end)

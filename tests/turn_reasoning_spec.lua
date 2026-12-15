@@ -25,7 +25,7 @@ describe('turn reasoning', function()
     reasoning.save(ctx, initial, route, visible, native)
     reasoning.release(initial)
     req = { messages = { copy(initial.messages[1]),
-      { role = 'assistant', content = { { type = 'text', text = 'read both' }, use('a'), use('b') } },
+      { role = 'assistant', content = { { type = 'text', text = '\nread ' }, { type = 'text', text = 'both\n' }, use('a'), use('b') } },
       { role = 'user', content = { result('a'), result('b') } } } }
     initial.messages[1].content, visible[3].input.path, native.signature = 'changed', 'changed', 'changed'
     reasoning.bind(run, ctx, req)
@@ -84,7 +84,7 @@ describe('turn reasoning', function()
   end
 
   rejects('an edit to the prompt', function(messages) messages[1].content = 'edited' end)
-  rejects('an edit to tool arguments', function(messages) messages[2].content[2].input.path = 'edited' end)
+  rejects('an edit to tool arguments', function(messages) messages[2].content[3].input.path = 'edited' end)
   rejects('steering after tool results', function(messages) messages[4] = { role = 'user', content = 'stop' } end)
   rejects('steering mixed with tool results', function(messages) messages[3].content[3] = { type = 'text', text = 'stop' } end)
   rejects('reordered results', function(messages) messages[3].content = { result('b'), result('a') } end)

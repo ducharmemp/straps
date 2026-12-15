@@ -231,6 +231,9 @@ it("skill.self_extension catalogs exactly the User autocmds lua/ fires", functio
   local fired, calls, matches = {}, 0, 0
   for _, text in pairs(lua_sources()) do
     for _ in text:gmatch("nvim_exec_autocmds") do calls = calls + 1 end
+    for event in text:gmatch("nvim_exec_autocmds[,(]%s*[\"'](%w+)[\"']") do
+      if event:lower() ~= "user" then calls = calls - 1 end
+    end
     for name in text:gmatch('nvim_exec_autocmds,%s*"User",%s*{%s*pattern%s*=%s*"(Straps%a+)"') do
       fired[name] = true
       matches = matches + 1

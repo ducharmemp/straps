@@ -422,16 +422,16 @@ JSON attrs for tool blocks) followed by content; KIND is one of
 assistant_final_answer assistant_null tool_use tool_result`. The composer
 starts at the `%%[straps:draft]%%` separator after the last block; the draft
 below it is excluded from requests until you send it. The four `assistant_`
-kinds record a Responses item with absent, commentary, final_answer or null
-phase. Each keeps its own text and surrounding whitespace. `fn.render`
-(|straps-fn|) draws a display-only layer of conceal + extmarks + folds over
-the raw markers; nothing mutates the buffer text. A `*.straps` file opened
-with |:edit| or |:buffer| gets the same layer the first time a window shows
-it. `:setlocal conceallevel=0` reveals the raw markers in that window until
-the buffer is reloaded (|:edit!|, or 'autoread' after another program writes
-the file) and shown again. |straps-config| `render = false` turns conceal and
-extmarks off (folds stay), and changing 'filetype' away from `straps` removes
-the layer and stops re-rendering.
+kinds record a response text item with absent, commentary, final_answer or
+null phase, for every provider. Each keeps its own text and surrounding
+whitespace. `fn.render` (|straps-fn|) draws a display-only layer of conceal +
+extmarks + folds over the raw markers; nothing mutates the buffer text. A
+`*.straps` file opened with |:edit| or |:buffer| gets the same layer the
+first time a window shows it. `:setlocal conceallevel=0` reveals the raw
+markers in that window until the buffer is reloaded (|:edit!|, or 'autoread'
+after another program writes the file) and shown again. |straps-config|
+`render = false` turns conceal and extmarks off (folds stay), and changing
+'filetype' away from `straps` removes the layer and stops re-rendering.
 
 Straps renders the transcript as a conversation and folds tool calls, harness
 notices and agent messages by default. Switching buffers or splits sets up
@@ -455,10 +455,11 @@ output. The bracket uses `StrapsCardBorder` and does not enter yanked text.
 Prose and tool inputs have no bracket prefix.
 
 The `── since you left ──` divider marks the first line affected by output
-while the transcript is unfocused, including when the draft has focus. Use
-|:StrapsJumpUnread| to go to the divider. Move the cursor or scroll the top of
-the view past it in a transcript reading window to clear it in all views.
-Editing in the composer leaves it in place. `render = false` disables it.
+while the transcript is unfocused, including when the draft has focus. Later
+output leaves it in place. Use |:StrapsJumpUnread| to go to the divider. Move
+the cursor or scroll the top of the view past it in a transcript reading
+window to clear it in all views. Editing in the composer leaves it in place.
+`render = false` disables it.
 
 							*straps-steering*
 Edit below the `you · draft` header at the end of the transcript. The muted
@@ -470,7 +471,13 @@ separator.
 Press normal-mode <CR> to queue it for the next turn boundary during a run
 or start a turn when idle. Normal-mode <S-CR> (|:StrapsSendNow|) submits the
 text captured at the keypress after the active run ends. Edits made while
-waiting stay in the draft. This does not undo tools that ran.
+waiting stay in the draft. This does not undo tools that ran. Streamed text
+is transcript text, and Straps deletes no transcript line during a run. Text
+typed inside the response that is streaming stays, and later streamed text
+goes to the end of that assistant block. A block added below it during the
+stream stays below it. When you change the block's marker line, Straps cannot
+find the block, and the rest of the response goes into a new assistant block
+at the end of the transcript.
 
 The harness steers through |fn.session_notify|: a subagent completion notice
 reaches a busy parent this way, without the
@@ -490,20 +497,26 @@ release its items. Saved transcripts and forks contain only visible history.
 Anthropic thinking replay ends with the user turn. Image submissions,
 contextual mode and context-managed requests omit private reasoning history.
 
-OpenAI and Codex distinguish assistant progress messages (`commentary`) from
-final messages (`final_answer`). Straps saves each public phase with its text.
-During a run, a completed commentary-only response can continue within the
-turn limit. Reopening a transcript does not start a request.
+OpenAI and Codex distinguish assistant progress messages (`commentary`)
+from final messages (`final_answer`). Straps saves each public phase with
+its text. During a run, a completed commentary-only response can continue
+within the turn limit. The loop continues any default adapter's response
+that sets `progress_only` and `continue_route`; only the OpenAI adapter sets
+them today. It does not continue when the buffer changed during the request
+other than through its own writes, which includes typing in the draft, or
+when the streamed text differs from the response's final text; the run then
+ends. Reopening a transcript does not start a request.
 
 
-Progress. During a run, the last transcript line shows the phase, elapsed
-time, stream liveness and the stop/steer hints. If the line is a header,
-Straps puts progress to its right. If any window lacks room for the phase,
-all windows show progress below the header. The policy is the redefinable
-|hook.on_progress|. To show progress elsewhere, pass
-`{ inline = function() return false end }` as the third argument of
-`ui.progress()` and read `ui.progress_info(bufnr)`: `phase`, `turn`, `max`,
-`seconds` and `silent` (seconds without provider output), or nil when idle.
+Progress. During a run, the last transcript line above any trailing concealed
+evidence declaration lines shows the phase, elapsed time, stream liveness and
+the stop/steer hints. If the line is a header, Straps puts progress to its
+right. If any window lacks room for the phase, all windows show progress below
+the header. The policy is the redefinable |hook.on_progress|. To show progress
+elsewhere, pass `{ inline = function() return false end }` as the third
+argument of `ui.progress()` and read `ui.progress_info(bufnr)`: `phase`,
+`turn`, `max`, `seconds` and `silent` (seconds without provider output), or
+nil when idle.
 
 Winbar. Session windows get a window-local winbar showing the effective model,
 effort and run status, plus live token usage once the first response arrives —
@@ -556,12 +569,15 @@ every rule).
 Claim evidence. When the assistant attaches a specific original tool-result
 quote to a claim, the session winbar shows `↳ gE evidence` while the cursor is
 on the claim. Press `gE` to open any enclosing fold and jump to the quote in
-the transcript, and |CTRL-O| to return. The reply contains no citation
+the transcript, and |CTRL-O| to return. The rendered reply shows no citation
 numbers, appended excerpts or footnotes. Straps omits links without an
 explicit declaration and a unique text match. A link identifies the tool
 output the model cited; it does not certify that the output supports the
 claim. Links are local to the loaded buffer and do not survive reopening or
-forking it. Replaced or edited source text can invalidate a link.
+forking it. Replaced or edited source text can invalidate a link. The
+declaration lines (`[[straps-evidence]] {...}`) stay in the transcript and
+the session file, and later requests send them; the rendered view conceals
+them. With `render = false` or 'conceallevel' 0 they show.
 
 						*straps-permission-review*
 PERMISSION REVIEW~
@@ -711,6 +727,8 @@ Session~
 	|:StrapsStop|             Stop the active run.
 	|:StrapsContinue|         Continue a stopped run.
 	|:StrapsResume|           Resume a saved session.
+	|:StrapsExport|           Save a session ZIP.
+	|:StrapsImport|           Open a copy of a session ZIP.
 	|:StrapsRename|           Give a session a durable title.
 	|:StrapsCompact|          Shrink old tool blocks.
 	|:StrapsAgents|           Open the agent dashboard.
@@ -901,6 +919,22 @@ SESSION COMMANDS~
 			|:StrapsResume|, which reopens a saved transcript from
 			disk.
 
+							*:StrapsExport*
+:StrapsExport [file]	Write the session files on disk to a new ZIP (64 MiB
+			maximum). Save edits first. The default path is
+			straps-YYYYMMDD-HHMMSS.zip in the current directory.
+			Straps adds a number if the default name exists.
+			Check the transcript for secrets before sharing. The ZIP
+			includes the system prompt and any saved draft. Export
+			removes the top-level codex_session_id from the
+			archived .meta copy.
+
+							*:StrapsImport*
+:StrapsImport {file}	Restore a |:StrapsExport| ZIP to |straps-config|
+			session_dir and open it without starting a run. Straps
+			adds a number to avoid overwriting a session. Import
+			keeps both files unchanged. Review the sender's system
+			prompt and provider settings before sending a message.
 							*:StrapsResume*
 :StrapsResume [{name}]	Resume a saved session. No argument resumes the most
 			recent; an argument is a session basename (completed
@@ -1421,6 +1455,39 @@ findings_diagnostics	(boolean) true. `set_findings` from a session with a
 			them. The files load a few at a time between editor
 			updates; a file closed meanwhile gets no
 			diagnostics, and the result counts it.
+                                              *straps-config-quiet_tool_loads*
+quiet_tool_loads	(boolean) true. A tool that loads a file you do not
+			already have loaded skips `OptionSet`, `BufReadPre`,
+			`BufRead`, `BufReadPost`, `BufNewFile`, `BufEnter`,
+			`BufWinEnter`, `BufLeave` and `BufWinLeave`. Plugins
+			that attach on those events, such as gitsigns, do not
+			attach to files that agents only read. When filetype
+			detection is on, `FileType` still fires, so LSP and
+			tree-sitter attach. Modelines apply. The first time
+			the buffer appears in a window or float, `BufReadPost`
+			runs for every group, after `BufEnter` and
+			`BufWinEnter`, and `FileType` fires a second time; an
+			error there raises from the command that showed the
+			buffer. `BufReadPre` never runs for it. Files a tool
+			writes still fire `BufWritePost`. A file whose name
+			matches a `BufReadPre` or `BufReadCmd` pattern other
+			than `*`, such as gzip's `*.gz` or `zipfile:*`, loads
+			with every event. So does every load while a one-shot
+			`BufReadPre`, `BufRead`, `BufReadPost` or `BufNewFile`
+			autocmd with pattern `*` exists, so plugins that set
+			themselves up on the first read, such as snacks.nvim's
+			bigfile, still do. false loads every file with every
+			event.
+                                             *straps-config-quiet_load_groups*
+quiet_load_groups	(list|false) { "nvim.editorconfig" }. Augroups whose
+			`BufReadPost` autocmds run on a quiet tool load. They
+			run inside the buffer, with modelines applied after
+			each. Your list replaces the default, so include
+			"nvim.editorconfig" if you still want it. false runs
+			none. Straps' own findings group always runs. Add
+			groups whose read-time work tools need, for example
+			"sleuth" for the indent options `format` sends to the
+			language server.
                                                 *straps-config-session_winbar*
 session_winbar		(boolean) true. Window-local model/status winbar on
 			session windows. The dock retains its identity and
@@ -2131,9 +2198,8 @@ notice lands" is the default shape, and `spawn_wait` in the same turn as
 child that already finished returns at once. The notice never carries the
 child's answer text: the point of a subagent is that its context stays its
 own. An active `spawn_wait` silences the child's notice, and so does `fanout`
-for its workers. Collecting a frozen call report
-preserves queued notices. A child the user stopped is silent, and
-`spawn_notify = false` turns the whole thing off.
+for its workers. Collecting a frozen call report preserves queued notices. A
+stopped child is silent, and `spawn_notify = false` turns the whole thing off.
 
 A child is a full session: its transcript is a real buffer the user can open
 (`show = true`), watch and steer. It inherits the parent's registry view but
@@ -2223,8 +2289,10 @@ Entries are skipped when the entry has no buffer, an invalid or unnamed
 buffer, empty text, a straps session buffer, no line, or a line past the end
 of the buffer. An entry whose buffer is not loaded is loaded and runs. The
 entries are checked a few at a time between editor updates; if the session
-stops meanwhile, no worker starts and every entry is reported `cancelled`.
-After the first worker, workers start one per editor update. If the findings
+stops meanwhile, no worker starts and every entry not already skipped is
+reported `cancelled`. After the first worker, workers start in batches: once
+about 20 ms have passed since the first start of a batch, the next start
+waits for an editor update and begins a new batch. If the findings
 list is replaced while `fanout` runs, an entry
 whose buffer or text no longer matches is reported as `findings list replaced`
 and starts no worker.
@@ -2650,7 +2718,7 @@ follow your colorscheme; a user `hi link` wins and survives a re-apply.
                                                              *hl-StrapsPermit*
 	StrapsPermit		DiagnosticWarn	pending approval
                                                            *hl-StrapsProgress*
-	StrapsProgress		Comment		run-progress text, last line
+	StrapsProgress		Comment		progress, last transcript line
                                                             *hl-StrapsFileRef*
 	StrapsFileRef		Underlined	path:line references
 
@@ -2940,13 +3008,26 @@ Self-extension & orchestration:
 Tools that load many files (`set_findings`, `read_findings`, `bulk_replace`,
 `move_files`, `delete_files`) load them a few at a time and let the editor
 handle input between batches, so a long list does not freeze the editor. A
-stop during loading ends the call: `read_findings` returns what it read and
-names the files it did not read; the others change nothing. `set_findings`
-does not set the list when the session closes or the run stops while files
-load. `bulk_replace` refuses when a file in the findings list was closed, or
-the list's files or entry texts changed, while files loaded. `delete_files`
-refuses when a target's buffer was closed before the change. The changes themselves (the
-substitutions, renames and deletions) run in one step.
+stop during loading ends the call, and each tool also refuses when its input
+changes while files load:
+
+- `read_findings` returns what it read and names the files it did not read.
+  When it runs alongside other read calls in one batch, a stop records it as
+  cancelled, like the other calls of that batch.
+- `set_findings` clears the session's previous finding diagnostics first. A
+  stop while files load leaves the previous list in place; a stop while it
+  places diagnostics keeps the new list and the diagnostics placed so far.
+  Closing the session clears its list and diagnostics.
+- `bulk_replace` changes nothing. It refuses when an entry's file buffer was
+  wiped before the call, and when a file fails to load, a file in the list is
+  closed, or the list's files or entry texts change while files load.
+- `move_files` moves nothing. It refuses when a source is removed or a
+  destination created while files load.
+- `delete_files` deletes nothing. It refuses when a target is removed, or its
+  buffer closed, before the change.
+
+The changes themselves (the substitutions, renames and deletions) run in one
+step.
 
 `transcript_excise` is context surgery: with no arguments it lists the
 transcript's blocks; with `blocks`/`range` and a required `note` it replaces
@@ -2956,15 +3037,16 @@ cannot write text other than the receipt, and never touches the system block
 or the turn in flight. `session` targets a subagent's transcript instead.
 
 `ask_user` renders the question and its numbered options as virtual lines
-under the last assistant block of the session transcript, so the agent's
-reasoning stays visible above the question. While it is up, the session
-buffer takes over these normal-mode keys: `j`/`k`/<Down>/<Up> move, <CR>
-chooses, `1`-`9` choose by number, `o` types a free-text answer, <Esc>
-dismisses. Any prior buffer-local map on those keys (the session's own <CR>
-send/steer map included) is restored when the question is answered. Options
-with a preview share one split beside the session window, swapped as the
-selection moves; `content` opens a bottom scratch split. Focus returns to
-the window the user was in before the question.
+under the last assistant block that holds prose (a block of evidence
+declarations alone is passed over), so the agent's reasoning stays visible
+above the question. While it is up, the session buffer takes over these
+normal-mode keys: `j`/`k`/<Down>/<Up> move, <CR> chooses, `1`-`9` choose by
+number, `o` types a free-text answer, <Esc> dismisses. Any prior buffer-local
+map on those keys (the session's own <CR> send/steer map included) is restored
+when the question is answered. Options with a preview share one split beside
+the session window, swapped as the selection moves; `content` opens a bottom
+scratch split. Focus returns to the window the user was in before the
+question.
 
 `bash` runs `bash -lc` in Neovim's global working directory
 (`getcwd(-1, -1)`); prefix `cd <dir> &&` only when the project is in
@@ -3215,20 +3297,23 @@ hook.on_run_end.notify_parent(ctx, reason)
 		Builtin subscriber: when a SUBAGENT's run ends, deliver a
 		one-line notice to its parent session, so the parent can keep
 		working instead of blocking in `spawn_wait`. See
-		|straps-subagents|. Silent for an ordinary run, a child the
-		user stopped, a child a running `spawn_wait` holds (the
-		claim ends when the wait returns, so later runs notify), a
-		fanout worker whose entry has no final status yet, and when
-		`spawn_notify` is false. Text comes from |fn.spawn_notice|.
+		|straps-subagents|. Silent for an ordinary run, a stopped
+		child (|:StrapsStop|, its parent's stop, a `spawn_wait`
+		timeout), a child a running `spawn_wait` holds (the claim ends
+		when the wait returns, so later runs notify), a fanout worker
+		whose entry has no final status yet, and when `spawn_notify`
+		is false. Text comes from |fn.spawn_notice|.
 
 					*hook.on_run_end.reply_refs*
 					*hook.on_run_start.reply_refs*
 					*b:straps_refs_list_at_start*
 hook.on_run_end.reply_refs(ctx, reason)
 		Builtin subscriber: when a run ends "ok" and the session has a
-		window, collect the `path:line[:col]` references in the final
-		assistant block that resolve to readable files, deduped on
-		path and line. With two or more, load them into the session
+		window, collect the `path:line[:col]` references that resolve
+		to readable files in the last assistant block that holds prose
+		since the latest user block (a harness or agent notice counts
+		as a user block), evidence declaration lines skipped, deduped
+		on path and line. With two or more, load them into the session
 		window's location list titled "straps: reply refs", without
 		opening it. Each entry's text is the reply line it came from.
 		A windowless session (every subagent) is skipped, so the
@@ -3292,7 +3377,8 @@ hook.on_define(entry)
 The machinery itself, exposed as redefinable entries.
 
 						*fn.provider*
-fn.provider(req, ctx) -> { content, stop_reason, usage }
+fn.provider(req, ctx) -> { content, stop_reason, usage?, model?,
+		complete?, refused?, progress_only?, continue_route? }
 		A DISPATCHER: selects a backend (b:straps_provider ->
 		config `provider` -> |fn.provider_pref| file -> "anthropic")
 		and delegates to |fn.provider_anthropic|,
@@ -3301,6 +3387,65 @@ fn.provider(req, ctx) -> { content, stop_reason, usage }
 		`PROVIDERS` table of lua/straps/provider.lua, which the
 		pickers, `spawn` and health read, so a fourth backend needs
 		an entry there as well as a redefined |fn.provider|.
+		A backend streams text with `ctx.emit({ type = "text_delta",
+		text, output_index, content_index, phase })`. Each
+		`output_index` names one item; a missing one counts as 0, and
+		the loop does not read `content_index`. `phase` is optional
+		("commentary" or "final_answer"). The loop keeps the first
+		string `phase` that an item's deltas carry and ignores a
+		later, different one; when that phase arrives after the item's
+		block opened, the loop corrects the block's marker line in
+		place. Streamed text is transcript text. At an item's first
+		non-space text the loop appends an assistant block under the
+		marker of its phase, with the whitespace received before it,
+		and it writes the item's later deltas at the end of that
+		block. Before the first delta the loop writes nothing for
+		the turn. A delta for an earlier item that arrives after a
+		later item opened goes to the end of the earlier item's own
+		block. The loop finds a block by its marker line. When that
+		line is not found, because it was edited or deleted or the
+		buffer was reloaded, the loop opens a new assistant block at
+		the transcript end for the newest item and drops a delta for
+		an earlier item. Deltas still queued when the run is stopped
+		are dropped. A backend emits only the text blocks that start
+		before the response's first `tool_use` block, because streamed
+		text precedes every `tool_use` marker of the turn; it returns
+		later text in `content` only. The result must be a table, and
+		`content` must be nil or a list of tables; any other value
+		fails the run. `content` holds every text and `tool_use` block
+		in response order. A text block can carry `output_index`, the
+		index its deltas were emitted under; the built-in backends set
+		it. After the request the loop walks the text blocks that hold
+		a non-space character. A block with `output_index` matches the
+		streamed item of that index. A block without one matches, in
+		order, the next streamed item that no indexed block names. A
+		block whose item was not streamed, or was already matched,
+		is appended at the transcript end. For a matched block,
+		equal text adds nothing. When the block starts with the
+		streamed text, the loop inserts the rest at the end of the
+		item's block. Any other difference leaves the streamed text,
+		and the block's text is not written. A `phase` that differs
+		is corrected on the item's marker line in place. The loop
+		appends each `tool_use` block where the walk reaches it, with
+		an empty assistant marker first when nothing was streamed and
+		no text block comes first. It deletes no transcript line, so
+		text typed during the request stays. When the request fails
+		or is cancelled, the streamed text stays, and a child agent's
+		answer can include it. A `stop_reason` of "cancelled" ends
+		the run "cancelled" with the note `[straps] run cancelled
+		by the provider` unless |:StrapsStop| caused it. The loop
+		writes none of that result's `content`: a text block that
+		was not streamed, a rest of a streamed item and a `tool_use`
+		block are left out. The loop acts on `progress_only` and
+		`continue_route` only while |fn.provider| and the backend
+		are the defaults, and, for a backend other than OpenAI, while
+		|fn.anthropic_messages| is the default. It also requires that
+		the buffer changed during the request only through its own
+		writes, that every streamed item is matched by a `content`
+		text block with the same text (a rest the loop inserted into
+		the item's block counts as the same), and that the matched
+		items come in `content` in the order in which they opened,
+		with no other block written before one of them.
 						*fn.provider_anthropic*
 fn.provider_anthropic(req, ctx)	The Anthropic backend: calls
 		|fn.anthropic_messages| with no `opts`, so endpoint, key and
@@ -3311,12 +3456,15 @@ fn.provider_anthropic(req, ctx)	The Anthropic backend: calls
 fn.anthropic_messages(req, ctx, opts?)
 		The Anthropic Messages wire format over streaming SSE via
 		curl. Prompt caching, extended thinking, idle watchdog,
-		429/529 retry with backoff. `opts` points it at another
+		429/529 retry with backoff. It emits text (|fn.provider|)
+		only for a text block that starts before the response's
+		first `tool_use` block; the text of later blocks is
+		returned in `content` only. `opts` points it at another
 		server: `base_url`, `model` (replaces b:straps_model /
 		config `model`), `models` (replaces config `models`),
 		`auth_headers` (argv list replacing the x-api-key header;
-		|fn.anthropic_api_key| is not called; with `base_url` set and
-		`auth_headers` omitted, no auth header is sent), `gzip`
+		|fn.anthropic_api_key| is not called; with `base_url` set
+		and `auth_headers` omitted, no auth header is sent), `gzip`
 		(false disables compression) and `label` (names the backend
 		in errors). |fn.provider_llamacpp| routes through it, so a
 		redefinition must accept and honor `opts`.
@@ -3336,10 +3484,13 @@ fn.llamacpp_api_key(opts?) -> key?, source
 		per server.
 						*fn.provider_openai*
 fn.provider_openai(req, ctx)	The OpenAI Responses API over streaming
-		SSE via curl. Translates the request/response to and from the
-		same block shape; Bearer auth via |fn.openai_api_key|,
+		SSE via curl. Translates the request/response to and from
+		the same block shape; Bearer auth via |fn.openai_api_key|,
 		endpoint `provider.base_url("openai")`, and model config
-		`openai_model`.
+		`openai_model`. It emits text (|fn.provider|), with the
+		item's `phase`, only for a message item that starts before
+		the response's first function call; the text of later items is
+		returned in `content` only.
 						*fn.provider_pref*
 fn.provider_pref(value?)	Read (no arg) or write (a string) the
 		persisted provider choice at $XDG_CONFIG_HOME/straps/provider.
@@ -3654,7 +3805,24 @@ fn.reconcile_buf(buf, opts?) -> status, err
 		changed while the buffer has unsaved changes or while
 		`opts.no_reload` is set, or the file was deleted. read_file
 		reports a nil or "reloaded" result as a note; write_file,
-		edit_file and patch_file stop with an error.
+		edit_file and patch_file stop with an error. It reloads a
+		buffer that a tool loaded quietly with the same events
+		ignored (|straps-config-quiet_tool_loads|). On a conflict it
+		calls |fn.arm_conflict|.
+						*fn.load_file_buf*
+fn.load_file_buf(buf) -> loaded_now
+		Loads a file buffer for a tool, following
+		|straps-config-quiet_tool_loads| and
+		|straps-config-quiet_load_groups|. Returns false and changes
+		nothing when the buffer is already loaded. Raises what
+		`bufload` raises. A redefined tool that loads files must
+		call it to get this behavior; a plain `vim.fn.bufload` fires
+		every event.
+						*fn.arm_conflict*
+fn.arm_conflict(buf)
+		Creates the buffer-local `straps_reconcile_<buf>` augroup
+		that clears `b:straps_conflict` on the buffer's next
+		`BufReadPost` or `BufWritePost`.
 						*fn.check_writer*
 fn.check_writer(ctx_bufnr, buf) -> ok, err
 		Returns nil and a "modified by another agent" message naming

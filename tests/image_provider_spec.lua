@@ -122,9 +122,8 @@ describe("one-shot native PNG transport", function()
       assert.are.same({ 0, 0 }, before_http)
       assert.equals(1, resolved)
       assert.equals(1, timer_arms)
-      assert.are.same({ { type = "text_delta", text = "visible reply", item_start = route ~= "anthropic" or nil, output_index = route ~= "anthropic" and 0 or nil,
-        content_index = route ~= "anthropic" and 0 or nil } }, emitted)
-      assert.are.same({ { type = "text", text = "visible reply" } }, result.content)
+      assert.are.same({ { type = "text_delta", text = "visible reply", output_index = 0, content_index = 0 } }, emitted)
+      assert.are.same({ { type = "text", text = "visible reply", output_index = 0 } }, result.content)
       assert.is_true(result.complete)
       local item = route == "anthropic" and seen.body.messages[1].content[2] or seen.body.input[1].content[2]
       check((item.image_url or item.source.data) == (route == "anthropic" and "" or "data:image/png;base64,") .. vim.base64.encode(png))

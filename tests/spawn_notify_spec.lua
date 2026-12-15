@@ -4,7 +4,7 @@
 -- reason argument, fn.session_notify's two delivery paths (steering while a
 -- run is active, an appended user block when idle), fn.spawn_notice's outcome
 -- wording, every suppression rule of hook.on_run_end.notify_parent (claimed /
--- stopped / cancelled / non-subagent / config off), spawn_wait's claim and
+-- stopped / non-subagent / config off), spawn_wait's claim and
 -- steering-queue dedupe, and fn.autocmd_bridge still delivering through the
 -- shared notify entry.
 
@@ -51,9 +51,6 @@ local function provider(src)
   define("fn.provider", "fn", "test provider", src)
 end
 
--- Final text must be STREAMED via ctx.emit, exactly as the real SSE provider
--- does: the loop never copies a returned text block into the transcript, so a
--- provider that only returns one leaves an empty assistant block behind.
 local ANSWER = [[
 return function(req, ctx)
   ctx.await(function(resolve)
@@ -108,7 +105,7 @@ return function(ctx, reason) error("subscriber boom") end
   assert(vim.b[b].straps_status == "idle",
     "status must be stamped idle despite the raising subscriber, got "
       .. tostring(vim.b[b].straps_status))
-  assert(text_of(b):match("%%%%%[straps:user%]%%%%%s*$"),
+  assert(text_of(b):gsub("%%%%%[straps:draft%]%%%%%s*$", ""):match("%%%%%[straps:user%]%%%%%s*$"),
     "trailing user block must be restored despite the raising subscriber")
 
   local log = table.concat(vim.fn.readfile(logfile), "\n")
@@ -239,6 +236,9 @@ it("fn.spawn_notice words each outcome honestly and names the child", function()
     assert(b:find("stopped without producing an answer", 1, true), r .. " wording: " .. b)
     assert(not b:find("finished", 1, true), r .. " must not read as finished")
   end
+  local c = registry.call("fn.spawn_notice", child, "cancelled")
+  assert(c:find("was cancelled by its provider", 1, true), "cancelled wording: " .. c)
+  assert(not c:find("without an answer", 1, true), "a provider cancel can follow earlier prose: " .. c)
 end)
 
 -- ------------------------------------------- notify_parent: the delivery path
@@ -300,6 +300,46 @@ it("a child spawn_wait already claimed produces no notice", function()
   vim.wait(300)
   assert(not text_of(parent):find("subagent buffer " .. child, 1, true),
     "a claimed child must be reported by spawn_wait's result, not by a notice")
+end)
+
+it("a child whose provider cancels the request notifies its idle parent", function()
+  provider([[
+return function(req, ctx)
+  return { content = {}, stop_reason = "cancelled", complete = false }
+end]])
+  local parent = state.new_session()
+  state.append(parent, "user", nil, "earlier prompt")
+  local child = child_of(parent, "CHILD-TASK-CANCEL")
+  loop.start(child)
+  wait_idle(child)
+  assert(vim.wait(2000, function()
+    return text_of(parent):find("subagent buffer " .. child, 1, true) ~= nil
+  end, 20), "a provider-cancelled child never notified its parent")
+  assert(text_of(parent):find("was cancelled by its provider", 1, true), text_of(parent):sub(-300))
+end)
+
+it("a child stopped while its provider waits ends cancelled and stays silent", function()
+  provider([[
+return function(req, ctx)
+  ctx.await(function(resolve) end)
+  return { content = {}, stop_reason = "end_turn" }
+end]])
+  local parent = state.new_session()
+  state.append(parent, "user", nil, "earlier prompt")
+  local child = child_of(parent, "CHILD-TASK-STOPC")
+  _G.stop_reason = nil
+  define("hook.on_run_end.test_capture", "hook", "test: capture reason", [[
+return function(ctx, reason)
+  if vim.b[ctx.bufnr].straps_task == "CHILD-TASK-STOPC" then _G.stop_reason = tostring(reason) end
+end]])
+  finally(function() registry.remove("hook.on_run_end.test_capture") end)
+  loop.start(child)
+  vim.wait(150)
+  loop.stop(child)
+  wait_idle(child)
+  vim.wait(300)
+  assert(_G.stop_reason == "cancelled", "reason " .. tostring(_G.stop_reason))
+  assert(not text_of(parent):find("subagent buffer " .. child, 1, true), "a stopped child notified: " .. text_of(parent):sub(-200))
 end)
 
 it("a stopped child is silent even when its run ends with reason error", function()

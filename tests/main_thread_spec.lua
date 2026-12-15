@@ -6,8 +6,9 @@
 -- it yielded; glob runs glob() in a child Neovim through ctx.await and returns
 -- what vim.fn.glob returns; fn.system_prompt_env serves cached git values
 -- without waiting after the first call for a working directory; findings.pacer
--- yields after a slice and reports a cancel; findings.wait_turn lets one waiter
--- through per tick and reports a cancel.
+-- yields after a slice and reports a cancel; findings.wait_turn makes a waiter
+-- yield once a slice has passed, lets one of several yielding waiters claim per
+-- tick, lets a waiter inside the slice through, and reports a cancel.
 
 local here = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(here, ":p"), ":h:h")
@@ -435,4 +436,57 @@ it("findings.wait_turn returns false when the run is cancelled while it waits", 
   assert(coroutine.resume(co))
   assert(coroutine.resume(co))
   assert.is_false(result)
+end)
+
+it("findings.pacer reports a cancel that arrives during its yield", function()
+  local saved = findings.slice_ms
+  finally(function() findings.slice_ms = saved end)
+  findings.slice_ms = 0
+  local cancelled = false
+  local ctx = { await = function(start)
+    start(function() end)
+    cancelled = true
+    return coroutine.yield()
+  end, cancelled = function() return cancelled end }
+  local result
+  local co = coroutine.create(function() result = findings.pacer(ctx)() end)
+  assert(coroutine.resume(co))
+  assert(coroutine.resume(co))
+  assert.is_false(result)
+end)
+
+it("findings.wait_turn lets a waiter that lost the claim through without yielding again inside the slice", function()
+  local saved = findings.slice_ms
+  finally(function() findings.slice_ms = saved end)
+  findings.slice_ms = 1000
+  local clock = findings.shared_clock()
+  clock.last = vim.uv.hrtime() - 2000 * 1e6
+  local order = {}
+  local function waiter(name)
+    local co = coroutine.create(function()
+      assert.is_true(findings.wait_turn(clock, fake_ctx(false)))
+      order[#order + 1] = name
+    end)
+    assert(coroutine.resume(co))
+    return co
+  end
+  local a, b = waiter("a"), waiter("b")
+  assert(coroutine.resume(a))
+  assert(coroutine.resume(b))
+  assert.are.same({ "a", "b" }, order)
+  assert.are.equal("dead", coroutine.status(b))
+end)
+
+it("findings.wait_turn lets a waiter through without yielding inside the slice, and outside a coroutine", function()
+  local saved = findings.slice_ms
+  finally(function() findings.slice_ms = saved end)
+  findings.slice_ms = 1000
+  local clock = findings.shared_clock()
+  local result
+  local co = coroutine.create(function() result = findings.wait_turn(clock, fake_ctx(false)) end)
+  assert(coroutine.resume(co))
+  assert.are.equal("dead", coroutine.status(co))
+  assert.is_true(result)
+  findings.slice_ms = 0
+  assert.is_true(findings.wait_turn(clock, fake_ctx(false)))
 end)

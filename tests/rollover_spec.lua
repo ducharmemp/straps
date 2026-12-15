@@ -140,7 +140,7 @@ describe("whole transcript rollover", function()
     refuse("route changed", 1)
   end)
   for _, case in ipairs({ { "incomplete", { complete = false } }, { "truncated", { truncated = true } },
-    { "continuing", { stop_reason = "tool_use" } }, { "commentary", { commentary_only = true } },
+    { "continuing", { stop_reason = "tool_use" } }, { "progress-only", { progress_only = true } },
     { "empty", { content = { { type = "text", text = " \n" } } } }, { "tool", { content = { { type = "tool_use" } } } } }) do
     it("refuses " .. case[1] .. " output", function()
       response = vim.tbl_extend("force", response, case[2])

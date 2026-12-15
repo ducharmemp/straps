@@ -2,6 +2,23 @@ local M = {}
 local records = {}
 local answer_ns = vim.api.nvim_create_namespace("straps.child_answer")
 
+local function without_declarations(text)
+  local evidence, kept, removed = require("straps.evidence"), {}, false
+  for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
+    local blank = not line:find("%S")
+    if evidence.is_declaration(line) then
+      removed = true
+    elseif removed and blank and #kept > 0 and not kept[#kept]:find("%S") then
+      removed = false
+    else
+      kept[#kept + 1], removed = line, false
+    end
+  end
+  while #kept > 0 and not kept[#kept]:find("%S") do kept[#kept] = nil end
+  while #kept > 0 and not kept[1]:find("%S") do table.remove(kept, 1) end
+  return table.concat(kept, "\n")
+end
+
 function M.answer(child)
   if not vim.api.nvim_buf_is_loaded(child) then return "" end
   local mark = vim.api.nvim_buf_get_extmark_by_id(child, answer_ns, 1, {})
@@ -13,16 +30,25 @@ function M.answer(child)
   end
   if not first then return "" end
   local messages = state.messages(child, first)
-  for i = #messages, 1, -1 do
+  local last = #messages
+  while last > 0 and messages[last].role ~= "assistant" do last = last - 1 end
+  for i = last, 1, -1 do
     if messages[i].role == "assistant" then
-      local finals, legacy = {}, {}
+      local finals, legacy, after, prose = {}, {}, {}, false
       for _, part in ipairs(messages[i].content) do
-        if part.type == "text" then
-          if part.phase == "final_answer" then finals[#finals + 1] = part.text
-          elseif part.phase ~= "commentary" then legacy[#legacy + 1] = part.text end
+        local text = part.type == "text" and without_declarations(part.text) or ""
+        if state.has_visible_text(text) then
+          prose = true
+          if part.phase == "final_answer" then
+            finals[#finals + 1], after = text, {}
+          elseif part.phase ~= "commentary" then
+            legacy[#legacy + 1], after[#after + 1] = text, text
+          end
         end
       end
-      return table.concat(#finals > 0 and finals or legacy, "\n")
+      if prose then return table.concat(#finals > 0 and vim.list_extend(finals, after) or legacy, "\n") end
+    elseif vim.iter(messages[i].content):any(function(part) return part.type ~= "tool_result" end) then
+      return ""
     end
   end
   return ""
@@ -72,14 +98,6 @@ end
 local function answer_after_transcript(child)
   local row = math.max(0, require("straps.state").transcript_end(child) - 1)
   vim.api.nvim_buf_set_extmark(child, answer_ns, row, 0, { id = 1, right_gravity = false })
-end
-
-function M.skip_preview(child, ended)
-  if ended then
-    vim.api.nvim_buf_del_extmark(child, answer_ns, 1)
-  elseif vim.api.nvim_buf_get_extmark_by_id(child, answer_ns, 1, {})[1] then
-    answer_after_transcript(child)
-  end
 end
 
 function M.start(child, run, record)

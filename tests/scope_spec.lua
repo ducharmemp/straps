@@ -349,8 +349,7 @@ return function(req, ctx)
     end
   end
   local is_child = first_user and first_user:find("CHILD-TASK", 1, true)
-  -- Final text must be STREAMED via ctx.emit (like the real SSE provider);
-  -- the loop never copies returned text blocks into the buffer.
+
   ctx.await(function(resolve)
     vim.defer_fn(function()
       if is_child then
@@ -1251,7 +1250,7 @@ end
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local last_marker
   for i = #lines, 1, -1 do
-    if lines[i]:find("%%[straps:", 1, true) == 1 then last_marker = lines[i]; break end
+    if lines[i]:find("%%[straps:", 1, true) == 1 and lines[i] ~= "%%[straps:draft]%%" then last_marker = lines[i]; break end
   end
   assert(last_marker and last_marker:find("user", 1, true),
     "no trailing user block after the failure")

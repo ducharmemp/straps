@@ -1165,12 +1165,6 @@ end
   -- a running session hears it as steering, an idle one as an ordinary user
   -- block. fn.autocmd_bridge and hook.on_run_end.notify_parent both route
   -- through here, so redefining delivery changes every channel at once.
-  --
-  -- Why loop.steer's RETURN is the running test rather than loop.running: the
-  -- two must not be separable. state.append into a session whose provider is
-  -- mid-stream lands the block inside the streaming assistant block and glues
-  -- the following deltas onto it — a corrupted transcript. steer returns false
-  -- only when no run is active, with no window in between.
   define({
     name = "fn.session_notify",
     kind = "fn",
@@ -1194,11 +1188,6 @@ return function(bufnr, text, opts)
   local quiet = { quiet = opts and opts.quiet or nil, source = source }
   if source == "user" then loop.note_user_activity(bufnr) end
   if loop.steer(bufnr, text, quiet) then return "steer" end
-  -- Idle: append directly. Scheduled so any already-scheduled streaming delta
-  -- from the run that just ended lands first (ctx.emit schedules its appends
-  -- and vim.schedule is FIFO), and re-tested because a new run may have
-  -- started in the meantime — exactly one steer attempt, so a queued message
-  -- is never also appended.
   vim.schedule(function()
     pcall(function()
       if not vim.api.nvim_buf_is_valid(bufnr) then return end
@@ -1235,6 +1224,7 @@ return function(child, reason)
     max_turns = "hit its turn limit",
     stalled = "stopped without producing an answer",
     blank = "stopped without producing an answer",
+    cancelled = "was cancelled by its provider",
   })[tostring(reason)] or ("ended (" .. tostring(reason) .. ")")
   local task
   pcall(function() task = vim.b[child].straps_task end)
@@ -1260,14 +1250,6 @@ end
   -- A SUBSCRIBER (hook.on_run_end.<suffix>), not a redefinition of the base
   -- entry: the no-op default and any user redefinition of hook.on_run_end both
   -- keep working, and this can be silenced on its own.
-  --
-  -- Suppression is deliberately two-part. reason == "cancelled" covers the
-  -- ordinary stop; ctx.cancelled() covers the case reason cannot — a stopped
-  -- run whose forced resume raises inside the provider ends "error" seconds
-  -- after the stop, and reporting a user-killed child as "crashed" would be a
-  -- lie. straps_spawn_claimed covers the other half: while spawn_wait or fanout holds a
-  -- child's claim, its tool result is the report and the push is redundant.
-  -- An early-returning spawn_wait releases the claim of a still-running child.
   define({
     name = "hook.on_run_end.notify_parent",
     kind = "hook",
@@ -1277,9 +1259,10 @@ end
       .. " parent's run), so the parent can keep working instead of blocking in"
       .. " spawn_wait. The notice names the child buffer and how to collect it,"
       .. " never its answer text — the child's context stays isolated. Silent"
-      .. " for a non-subagent run, a stopped/cancelled child, a child spawn_wait"
-      .. " or fanout already claimed, and when config.spawn_notify = false (or redefine"
-      .. " this entry). Text comes from fn.spawn_notice.",
+      .. " for a non-subagent run, a stopped child (:StrapsStop, its parent's"
+      .. " stop, a spawn_wait timeout), a child spawn_wait or fanout already"
+      .. " claimed, and when config.spawn_notify = false (or redefine this"
+      .. " entry). Text comes from fn.spawn_notice.",
     source = [==[
 return function(ctx, reason)
   local child = ctx and ctx.bufnr
@@ -1301,7 +1284,6 @@ return function(ctx, reason)
   end)
   if not enabled then return end
 
-  if reason == "cancelled" then return end
   local stopped = false
   pcall(function()
     if ctx.cancelled and ctx.cancelled() then stopped = true end
@@ -1491,8 +1473,9 @@ end
       .. " shared instruction, the entry's path:line and the entry's text. Entries in one file run one after"
       .. " another, each worker seeing the line where its entry is now; different files run at the same time"
       .. " (up to fn.fanout_limit files). The first entry's worker starts alone; if it cannot start, no worker"
-      .. " runs and this call fails. Later workers start one per editor update. If the run stops while the"
-      .. " entries are checked, no worker starts and every entry is reported cancelled. Workers are gated: with the default allow they read, edit files and"
+      .. " runs and this call fails. Entries are checked and later workers started a few at a time between"
+      .. " editor updates; if the run stops while the entries are checked, no worker starts and every entry"
+      .. " not already skipped is reported cancelled. Workers are gated: with the default allow they read, edit files and"
       .. " message the parent, and other calls are denied. A message"
       .. " for this session waits until fanout returns. The result lists each entry's status and its worker's"
       .. " final answer, then the indices of unfinished entries (skipped and replaced ones excluded) to pass as"
@@ -1566,7 +1549,7 @@ return function(input, ctx)
     if type(e.text) ~= "string" or e.text == "" then return "empty text" end
     if vim.api.nvim_buf_get_name(b) == "" then return "buffer has no name" end
     if vim.b[b].straps_session then return "straps session buffer" end
-    pcall(vim.fn.bufload, b)
+    pcall(require("straps.registry").call, "fn.load_file_buf", b)
     local lnum = tonumber(e.lnum) or 0
     if lnum < 1 then return "no line" end
     if lnum > vim.api.nvim_buf_line_count(b) then return "line past the end of the buffer" end
@@ -1736,11 +1719,10 @@ return function(input, ctx)
     for i = 2, #files do queue[#queue + 1] = files[i] end
     local function run_file(c, list, first_started)
       for k, entry in ipairs(list) do
+        local later = not (k == 1 and first_started)
+        if later and not require("straps.findings").wait_turn(clock, c) then return end
         local ok, err = pcall(function()
-          if not (k == 1 and first_started) then
-            if not require("straps.findings").wait_turn(clock, c) then return end
-            start(entry, c)
-          end
+          if later then start(entry, c) end
           if entry.child then collect(entry, c) end
         end)
         if not ok then settle(entry, "error", tostring(err)) end

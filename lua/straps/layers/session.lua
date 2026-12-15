@@ -502,12 +502,11 @@ end
   define({
     name = "hook.on_run_end.reply_refs",
     kind = "hook",
-    doc = "Subscriber to hook.on_run_end: after a run that ends \"ok\", load the"
-      .. " readable path:line references in the final assistant block into the"
-      .. " session window's location list, titled \"straps: reply refs\", without"
-      .. " opening it. Skipped when the session has no window (so a subagent never"
-      .. " touches the global quickfix list), when the reply has fewer than 2"
-      .. " distinct refs, or when the list changed during the run (the agent set"
+    doc = "Subscriber to hook.on_run_end: after a run that ends \"ok\", load the readable path:line references in the"
+      .. " last assistant block that holds prose since the last user block (a harness or agent notice counts as one),"
+      .. " skipping evidence declaration lines, into the session window's location list, titled \"straps: reply refs\","
+      .. " without opening it. Skipped when the session has no window (so a subagent never touches the global quickfix"
+      .. " list), when the reply has fewer than 2 distinct refs, or when the list changed during the run (the agent set"
       .. " its own). Disable by removing or redefining this entry.",
     source = [==[
 return function(ctx, reason)
@@ -518,10 +517,12 @@ return function(ctx, reason)
     local state = require("straps.state")
     local findings = require("straps.findings")
 
+    local evidence = require("straps.evidence")
     local blocks = state.list_blocks(bufnr)
     local last
     for i = #blocks, 1, -1 do
-      if blocks[i].kind == "assistant" then
+      if blocks[i].kind == "user" then break end
+      if blocks[i].kind == "assistant" and not evidence.block_declaration_only(bufnr, blocks[i]) then
         last = blocks[i]
         break
       end
@@ -531,11 +532,12 @@ return function(ctx, reason)
     local lines = vim.api.nvim_buf_get_lines(bufnr, last.marker_lnum - 1,
       math.max(last.last_lnum, last.marker_lnum), false)
     if lines[1] then
-      lines[1] = lines[1]:gsub("^%%%%%[straps:[a-z_]+%]%%%%%s?", "")
+      lines[1] = lines[1]:gsub("^%%%%%[straps:[a-z_]+%]%%%% ?", "")
     end
 
     local items, seen = {}, {}
     for i, line in ipairs(lines) do
+      if evidence.is_declaration(line) then line = "" end
       if i > 1 then line = line:gsub("^%%%%%[%[esc%]%]", "") end
       local text = vim.trim(line):sub(1, 120)
       for path, lnum, col in line:gmatch("([%w_%.%/~%-]+):(%d+):?(%d*)") do

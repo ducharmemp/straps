@@ -29,7 +29,7 @@ end
 local function last_marker(bufnr)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   for i = #lines, 1, -1 do
-    if lines[i]:find("%%[straps:", 1, true) == 1 then
+    if lines[i]:find("%%[straps:", 1, true) == 1 and lines[i] ~= "%%[straps:draft]%%" then
       return lines[i]
     end
   end
@@ -1495,4 +1495,1024 @@ it("heal is a no-op on a well-formed transcript", function()
   local before = buf_text(bufnr)
   assert(state.heal_interrupted(bufnr) == 0, "well-formed transcript should need no healing")
   assert(buf_text(bufnr) == before, "heal modified a well-formed transcript")
+end)
+
+describe("writing a response to the transcript", function()
+  local confirm_hook = registry.get("hook.confirm")
+  local syl = require("straps.since_you_left")
+  local syl_ns = vim.api.nvim_create_namespace("straps.since_you_left")
+  local item_ns = vim.api.nvim_create_namespace("straps.stream_item")
+  after_each(function()
+    _G.plan_handler, _G.plan_calls = nil, nil
+    pcall(registry.remove, "tool.plan_noop")
+    registry.define({ name = "hook.confirm", kind = "hook", source = confirm_hook.source, doc = confirm_hook.doc })
+  end)
+  local function run_with(handler, prepare)
+    _G.plan_handler, _G.plan_calls = handler, 0
+    define("fn.provider", "fn", "plan stub", [[return function(req, ctx)
+      _G.plan_calls = _G.plan_calls + 1
+      return _G.plan_handler(req, ctx, _G.plan_calls)
+    end]])
+    define("tool.plan_noop", "tool", "noop", [[return function() return "ok" end]])
+    local bufnr = new_session_with_prompt("Zq-question")
+    if prepare then prepare(bufnr) end
+    loop.start(bufnr)
+    wait_done(bufnr)
+    return bufnr
+  end
+  local function drafted(bufnr) state.open_draft(bufnr) end
+  local function child(bufnr) vim.b[bufnr].straps_parent = state.new_session() end
+  local function shown(bufnr)
+    vim.api.nvim_set_current_buf(bufnr)
+    state.open_draft(bufnr)
+  end
+  local function tail(bufnr)
+    local all = buf_text(bufnr)
+    return all:sub((assert(all:find("Zq-question", 1, true))))
+  end
+  local function turn_lines(bufnr)
+    local lines = state.transcript_lines(bufnr)
+    local last = #lines
+    if lines[last] == "%%[straps:user]%%" and lines[last - 1] == "" then last = last - 2 end
+    return vim.list_slice(lines, vim.fn.index(lines, "Zq-question") + 3, last)
+  end
+  local function row_of(bufnr, line)
+    return vim.fn.index(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), line)
+  end
+  local function delta(ctx, text, output_index, extra)
+    ctx.emit(vim.tbl_extend("force", { type = "text_delta", output_index = output_index or 0, content_index = 0, text = text }, extra
+      or {}))
+  end
+  local function flush(ctx) ctx.await(function(resolve) vim.schedule(resolve) end) end
+  local function marker_before_tool(bufnr)
+    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    local q
+    for i, l in ipairs(lines) do if l:find("Zq-question", 1, true) then q = i end end
+    for i = q, #lines do
+      if lines[i]:find("%%[straps:tool_use]", 1, true) == 1 then
+        for j = i - 1, q, -1 do
+          if lines[j]:find("%%[straps:", 1, true) == 1 then return lines[j] end
+        end
+        return nil
+      end
+    end
+  end
+  local tool = { type = "tool_use", id = "pn1", name = "plan_noop", input = vim.empty_dict() }
+  local tool_marker = "%%[straps:tool_use]%% " .. vim.json.encode({ id = "pn1", name = "plan_noop" })
+  local function text_block(text, phase) return { type = "text", text = text, phase = phase } end
+  local function finished(content, stop_reason) return { complete = true, stop_reason = stop_reason or "end_turn", content = content } end
+  local function finish_text() return finished({ text_block("Zq-end") }) end
+
+  it("writes nothing for the turn before the provider emits", function()
+    local before, seen
+    local bufnr = run_with(function(_, ctx)
+      seen = vim.api.nvim_buf_get_lines(ctx.bufnr, 0, -1, false)
+      return finish_text()
+    end, function(b) before = vim.api.nvim_buf_get_lines(b, 0, -1, false) end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same(before, seen)
+  end)
+
+  it("opens an item at its first non-space text and writes the held whitespace with it", function()
+    local held, opened
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "\n")
+      delta(ctx, " \n")
+      flush(ctx)
+      held = turn_lines(ctx.bufnr)
+      delta(ctx, "Zq-real")
+      flush(ctx)
+      opened = turn_lines(ctx.bufnr)
+      return finished({ text_block("\n \nZq-real") })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({}, held)
+    assert.are.same({ "%%[straps:assistant_message]%%", "", " ", "Zq-real" }, opened)
+    assert.are.same(opened, turn_lines(bufnr))
+  end)
+
+  it("writes no block for a whitespace-only item and matches the next item to the first visible text block", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "\n\n", 0)
+      delta(ctx, "Zq-real", 1)
+      flush(ctx)
+      return finished({ text_block("Zq-real more") })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-real more" }, turn_lines(bufnr))
+  end)
+
+  it("writes two streamed items as two blocks in order and adds nothing when the content equals them", function()
+    local streamed
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-item-one", 0, { phase = "commentary" })
+      delta(ctx, "Zq-item-two", 1, { phase = "final_answer" })
+      flush(ctx)
+      streamed = turn_lines(ctx.bufnr)
+      return finished({ text_block("Zq-item-one", "commentary"), text_block("Zq-item-two", "final_answer") })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_commentary]%%", "Zq-item-one", "", "%%[straps:assistant_final_answer]%%", "Zq-item-two" },
+      streamed)
+    assert.are.same(streamed, turn_lines(bufnr))
+    assert.are.same({}, vim.api.nvim_buf_get_extmarks(bufnr, item_ns, 0, -1, {}))
+  end)
+
+  it("writes the parts of one output item to one block in arrival order", function()
+    local bufnr = run_with(function(_, ctx)
+      ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Zq-zero. " })
+      ctx.emit({ type = "text_delta", output_index = 0, content_index = 1, text = "Zq-one." })
+      flush(ctx)
+      return finished({ text_block("Zq-zero. Zq-one.") })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-zero. Zq-one." }, turn_lines(bufnr))
+  end)
+
+  it("appends a block whose output_index was not streamed after a later item that was streamed", function()
+    allow_all()
+    local bufnr = run_with(function(_, ctx, n)
+      if n > 1 then return finish_text() end
+      delta(ctx, "Zq-beta", 2)
+      flush(ctx)
+      return finished({ { type = "text", text = "Zq-alpha", output_index = 1 }, { type = "text", text = "Zq-beta", output_index = 2 },
+        tool }, "tool_use")
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-beta", "", "%%[straps:assistant_message]%%", "Zq-alpha", "", tool_marker,
+      "{}" },
+      vim.list_slice(turn_lines(bufnr), 1, 8))
+    local _, betas = buf_text(bufnr):gsub("Zq%-beta", "")
+    assert.are.equal(1, betas)
+  end)
+
+  it("matches items streamed out of index order to the blocks with their output_index", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-beta", 2)
+      delta(ctx, "Zq-al", 0)
+      flush(ctx)
+      return finished({ { type = "text", text = "Zq-alpha", output_index = 0 }, { type = "text", text = "Zq-beta", output_index = 2 } })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-beta", "", "%%[straps:assistant_message]%%", "Zq-alpha" }, turn_lines(bufnr))
+  end)
+
+  it("matches a block without output_index to the first streamed item that no indexed block names", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-one", 5)
+      delta(ctx, "Zq-tw", 7)
+      flush(ctx)
+      return finished({ text_block("Zq-two"), { type = "text", text = "Zq-one", output_index = 5 } })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-one", "", "%%[straps:assistant_message]%%", "Zq-two" }, turn_lines(bufnr))
+  end)
+
+  it("appends the second of two blocks that name one output_index", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-one", 0)
+      flush(ctx)
+      return finished({ { type = "text", text = "Zq-one", output_index = 0 }, { type = "text", text = "Zq-again", output_index = 0 } })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-one", "", "%%[straps:assistant_message]%%", "Zq-again" }, turn_lines(bufnr))
+  end)
+
+  it("appends the content tail when the stream stopped short", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-line1\nZq-li")
+      flush(ctx)
+      return finished({ text_block("Zq-line1\nZq-line2\nZq-line3") })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-line1", "Zq-line2", "Zq-line3" }, turn_lines(bufnr))
+  end)
+
+  it("leaves streamed text that differs from the content and writes the content nowhere", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-streamed")
+      flush(ctx)
+      return finished({ text_block("Zq-other") })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-streamed" }, turn_lines(bufnr))
+  end)
+
+  it("writes a delta for an earlier item at the end of that item's block after a later item opened", function()
+    local streamed
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-one", 0)
+      delta(ctx, "Zq-two", 1)
+      delta(ctx, " Zq-late\nZq-later", 0)
+      flush(ctx)
+      streamed = turn_lines(ctx.bufnr)
+      return finished({ text_block("Zq-one Zq-late\nZq-later"), text_block("Zq-two") })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-one Zq-late", "Zq-later", "", "%%[straps:assistant_message]%%", "Zq-two" },
+      streamed)
+    assert.are.same(streamed, turn_lines(bufnr))
+  end)
+
+  it("writes the content tail of an earlier item at the end of that item's block", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-one\n", 0)
+      delta(ctx, "Zq-two", 1)
+      flush(ctx)
+      return finished({ text_block("Zq-one\nZq-more\nZq-most"), text_block("Zq-two") })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-one", "Zq-more", "Zq-most", "", "%%[straps:assistant_message]%%", "Zq-two" },
+      turn_lines(bufnr))
+  end)
+
+  it("keeps a cursor and a since-you-left divider on a later block on their lines when an earlier block gets its tail", function()
+    syl.setup(true)
+    finally(function()
+      vim.cmd("only")
+      syl.setup(false)
+    end)
+    local reader, before
+    local function lines_at(bufnr)
+      local divider = vim.api.nvim_buf_get_extmarks(bufnr, syl_ns, 0, -1, {})
+      local cursor = vim.api.nvim_win_get_cursor(reader)
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      return { dividers = #divider, divider = divider[1] and lines[divider[1][2] + 1], above = divider[1] and lines[divider[1][2]],
+        cursor = lines[cursor[1]], col = cursor[2], row = cursor[1] }
+    end
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-one", 0)
+      flush(ctx)
+      vim.api.nvim_win_set_cursor(0, { row_of(ctx.bufnr, "Zq-one"), 0 })
+      syl.reset_reading()
+      vim.api.nvim_win_set_cursor(0, { state.draft_row(ctx.bufnr) + 2, 0 })
+      vim.cmd("doautocmd CursorMoved")
+      delta(ctx, "Zq-two", 1, { phase = "final_answer" })
+      flush(ctx)
+      vim.api.nvim_win_set_cursor(reader, { row_of(ctx.bufnr, "Zq-two") + 1, 3 })
+      before = lines_at(ctx.bufnr)
+      return finished({ text_block("Zq-one\nZq-more\nZq-most"), text_block("Zq-two", "final_answer") })
+    end, function(b)
+      shown(b)
+      vim.cmd("split")
+      reader = vim.api.nvim_get_current_win()
+      vim.cmd("wincmd p")
+      vim.api.nvim_win_set_cursor(0, { state.draft_row(b) + 2, 0 })
+    end)
+    local after = lines_at(bufnr)
+    assert.are.same({ dividers = 1, divider = "Zq-two", above = "%%[straps:assistant_final_answer]%%", cursor = "Zq-two", col = 3,
+      row = before.row }, before)
+    assert.are.equal(before.row + 2, after.row)
+    after.row = before.row
+    assert.are.same(before, after)
+  end)
+
+  it("corrects the markers of two streamed items after a line is inserted above the turn", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-one", 0, { phase = "commentary" })
+      delta(ctx, "Zq-two", 1, { phase = "commentary" })
+      flush(ctx)
+      local row = row_of(ctx.bufnr, "Zq-question")
+      vim.api.nvim_buf_set_lines(ctx.bufnr, row, row, false, { "Zq-inserted" })
+      return finished({ text_block("Zq-one", "final_answer"), text_block("Zq-two", "final_answer") })
+    end)
+    assert.are.same({ "%%[straps:assistant_final_answer]%%", "Zq-one", "", "%%[straps:assistant_final_answer]%%", "Zq-two" },
+      turn_lines(bufnr))
+  end)
+
+  it("opens a new assistant block for later deltas when the item's marker line was replaced during a stream", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-first")
+      flush(ctx)
+      local row = row_of(ctx.bufnr, "Zq-first") - 1
+      vim.api.nvim_buf_set_text(ctx.bufnr, row, 0, row, #"%%[straps:assistant_message]%%", { "%%[straps:user]%%" })
+      delta(ctx, " Zq-more")
+      flush(ctx)
+      return finished({ text_block("Zq-first Zq-more") })
+    end)
+    assert.are.same({ "%%[straps:user]%%", "Zq-first", "", "%%[straps:assistant_message]%%", " Zq-more" }, turn_lines(bufnr))
+  end)
+
+  for _, case in ipairs({
+    { "no phase", nil, "commentary", "assistant_commentary" },
+    { "a null phase", vim.NIL, vim.NIL, "assistant_null" },
+    { "the wrong phase", "commentary", "final_answer", "assistant_final_answer" },
+  }) do
+    it("corrects in place the marker of an item streamed under " .. case[1], function()
+      syl.setup(true)
+      finally(function() syl.setup(false) end)
+      local streamed, mark
+      local bufnr = run_with(function(_, ctx)
+        delta(ctx, "Zq-working", 0, { phase = case[2] })
+        flush(ctx)
+        streamed = state.transcript_lines(ctx.bufnr)
+        mark = vim.api.nvim_buf_get_extmarks(ctx.bufnr, syl_ns, 0, -1, {})
+        return finished({ text_block("Zq-working", case[3]) })
+      end, function(b)
+        shown(b)
+        vim.api.nvim_win_set_cursor(0, { state.draft_row(b) + 2, 0 })
+      end)
+      assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+      local first = case[2] == "commentary" and "assistant_commentary" or "assistant_message"
+      local row = vim.fn.index(streamed, "%%[straps:" .. first .. "]%%")
+      assert.is_true(row >= 0)
+      streamed[row + 1] = "%%[straps:" .. case[4] .. "]%%"
+      assert.are.same(streamed, vim.list_slice(state.transcript_lines(bufnr), 1, #streamed))
+      assert.are.equal(1, #mark)
+      assert.are.equal(row + 1, mark[1][2])
+      assert.are.same(mark, vim.api.nvim_buf_get_extmarks(bufnr, syl_ns, 0, -1, {}))
+    end)
+  end
+
+  it("appends un-streamed text and tool_use blocks after the streamed text in content order", function()
+    allow_all()
+    local marks
+    local bufnr = run_with(function(_, ctx, n)
+      if n > 1 then
+        marks = vim.api.nvim_buf_get_extmarks(ctx.bufnr, item_ns, 0, -1, {})
+        return finish_text()
+      end
+      delta(ctx, "Zq-before")
+      flush(ctx)
+      return finished({ text_block("Zq-before"), tool, text_block("Zq-after") }, "tool_use")
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-before", "", tool_marker, "{}", "", "%%[straps:assistant_message]%%",
+      "Zq-after" },
+      vim.list_slice(turn_lines(bufnr), 1, 8))
+    assert.are.same({}, marks)
+  end)
+
+  it("appends a tool_use that the content lists before streamed text after that text and writes no empty marker", function()
+    allow_all()
+    local streamed
+    local bufnr = run_with(function(_, ctx, n)
+      if n > 1 then return finish_text() end
+      delta(ctx, "Zq-message", 1)
+      flush(ctx)
+      streamed = turn_lines(ctx.bufnr)
+      return finished({ tool, text_block("Zq-message") }, "tool_use")
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-message" }, streamed)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-message", "", tool_marker, "{}" }, vim.list_slice(turn_lines(bufnr), 1, 5))
+    assert.is_nil(("\n" .. tail(bufnr) .. "\n"):find("\n%%[straps:assistant]%%\n", 1, true))
+  end)
+
+  for _, case in ipairs({
+    { "tool-only", function() return { tool } end },
+    { "tool_use then text", function() return { tool, text_block("Zq-after") } end },
+  }) do
+    it("puts an empty assistant marker before the first tool_use: " .. case[1], function()
+      local bufnr = run_with(function(_, _, n)
+        if n > 1 then return finish_text() end
+        return finished(case[2](), "tool_use")
+      end)
+      assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+      assert.are.equal("%%[straps:assistant]%%", marker_before_tool(bufnr))
+    end)
+  end
+
+  it("writes no empty assistant marker when text comes first", function()
+    local bufnr = run_with(function(_, _, n)
+      if n > 1 then return finish_text() end
+      return finished({ text_block("Zq-before"), tool }, "tool_use")
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.equal("%%[straps:assistant_message]%%", marker_before_tool(bufnr))
+    assert.is_nil(("\n" .. tail(bufnr) .. "\n"):find("\n%%[straps:assistant]%%\n", 1, true))
+  end)
+
+  local function without_nudge(fn)
+    local straps = require("straps")
+    local saved = straps.config.blank_nudge_limit
+    straps.config.blank_nudge_limit = 0
+    finally(function() straps.config.blank_nudge_limit = saved end)
+    return fn()
+  end
+
+  it("writes an empty assistant marker when the content holds no visible block", function()
+    without_nudge(function()
+      local bufnr = run_with(function() return finished({ text_block(" \n") }) end)
+      assert.are.equal("blank", vim.b[bufnr].straps_run_reason)
+      local markers = vim.iter(vim.split(tail(bufnr),
+        "\n")):filter(function(line) return line:find("^%%%%%[straps:assistant") end):totable()
+      assert.are.same({ "%%[straps:assistant]%%" }, markers, buf_text(bufnr))
+    end)
+  end)
+
+  it("ends a response of declaration lines alone as blank", function()
+    without_nudge(function()
+      local decl = '[[straps-evidence]] {"claim":"x","quote":"y"}'
+      local bufnr = run_with(function() return finished({ text_block(decl) }) end)
+      assert.are.equal("blank", vim.b[bufnr].straps_run_reason)
+    end)
+  end)
+
+  it("ends a response whose streamed text has no content block as ok", function()
+    without_nudge(function()
+      local bufnr = run_with(function(_, ctx)
+        delta(ctx, "Zq-streamed")
+        flush(ctx)
+        return finished({})
+      end)
+      assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+      assert.are.same({ "%%[straps:assistant_message]%%", "Zq-streamed" }, turn_lines(bufnr))
+    end)
+  end)
+
+  it("treats a response whose content is nil as a turn with no blocks", function()
+    local bufnr = run_with(function() return { complete = true, stop_reason = "end_turn" } end)
+    assert.are.equal("blank", vim.b[bufnr].straps_run_reason)
+  end)
+
+  it("keeps a window that follows the transcript end on the end as the turn grows", function()
+    local bufnr = run_with(function(_, ctx)
+      for i = 1, 3 do
+        delta(ctx, "Zq-line" .. i .. "\n")
+        flush(ctx)
+      end
+      return finished({ text_block("Zq-line1\nZq-line2\nZq-line3\nZq-line4\nZq-line5\n") })
+    end, function(b)
+      shown(b)
+      vim.api.nvim_win_set_cursor(0, { state.transcript_end(b), 0 })
+    end)
+    assert.are.equal(state.transcript_end(bufnr), vim.api.nvim_win_get_cursor(0)[1], buf_text(bufnr))
+  end)
+
+  local rows = {}
+  for i = 1, 60 do rows[i] = "Zq-row" .. i end
+  local long = table.concat(rows, "\n")
+
+  for _, case in ipairs({
+    { "the content equals the stream", function() return finished({ text_block(long) }) end },
+    { "the content adds a tail", function() return finished({ text_block(long .. "\nZq-tail") }) end },
+    { "the content differs", function() return finished({ text_block("Zq-short") }) end },
+    { "the request fails", function() error("Zq-boom", 0) end },
+    { "the content is malformed", function() return finished({ "bad" }) end },
+    { "the provider reports a cancelled request", function() return { complete = false, stop_reason = "cancelled", content = {} } end },
+  }) do
+    it("leaves a cursor, a top line and a since-you-left divider inside streamed text where they were when " .. case[1], function()
+      syl.setup(true)
+      finally(function()
+        vim.cmd("only")
+        syl.setup(false)
+      end)
+      local reader, before
+      local function views(bufnr)
+        return {
+          lines = vim.list_slice(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), 1, row_of(bufnr, "Zq-row60") + 1),
+          cursor = vim.api.nvim_win_get_cursor(reader),
+          top = vim.api.nvim_win_call(reader, vim.fn.winsaveview).topline,
+          divider = vim.api.nvim_buf_get_extmarks(bufnr, syl_ns, 0, -1, {}),
+        }
+      end
+      local bufnr = run_with(function(_, ctx)
+        delta(ctx, long)
+        flush(ctx)
+        vim.api.nvim_win_call(reader, function()
+          vim.fn.winrestview({ topline = row_of(ctx.bufnr, "Zq-row40") + 1 })
+          vim.api.nvim_win_set_cursor(reader, { row_of(ctx.bufnr, "Zq-row42") + 1, 3 })
+        end)
+        before = views(ctx.bufnr)
+        return case[2]()
+      end, function(b)
+        shown(b)
+        vim.cmd("split")
+        reader = vim.api.nvim_get_current_win()
+        vim.cmd("wincmd p")
+        vim.api.nvim_win_set_cursor(0, { state.draft_row(b) + 2, 0 })
+      end)
+      assert.are.equal("Zq-row40", before.lines[before.top])
+      assert.are.equal("Zq-row42", before.lines[before.cursor[1]])
+      assert.are.equal(1, #before.divider)
+      assert.are.equal("Zq-row1", before.lines[before.divider[1][2] + 1])
+      assert.are.same(before, views(bufnr))
+    end)
+  end
+
+  it("keeps a since-you-left divider set on an earlier turn of the run when a later turn streams", function()
+    syl.setup(true)
+    finally(function() syl.setup(false) end)
+    allow_all()
+    local bufnr = run_with(function(_, ctx, n)
+      if n == 1 then return finished({ text_block("Zq-t1"), tool }, "tool_use") end
+      delta(ctx, "Zq-t2")
+      flush(ctx)
+      return finished({ text_block("Zq-t2\nZq-t2b") })
+    end, function(b)
+      shown(b)
+      vim.api.nvim_win_set_cursor(0, { state.draft_row(b) + 2, 0 })
+    end)
+    assert.are.equal(2, _G.plan_calls)
+    local marks = vim.api.nvim_buf_get_extmarks(bufnr, syl_ns, 0, -1, {})
+    assert.are.equal(1, #marks)
+    assert.are.equal("Zq-t1", vim.api.nvim_buf_get_lines(bufnr, marks[1][2], marks[1][2] + 1, false)[1])
+  end)
+
+  it("sets no since-you-left divider when the reader follows the transcript end", function()
+    syl.setup(true)
+    finally(function() syl.setup(false) end)
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-p1\nZq-p2")
+      flush(ctx)
+      return finished({ text_block("Zq-p1\nZq-p2\nZq-p3") })
+    end, function(b)
+      vim.api.nvim_set_current_buf(b)
+      vim.api.nvim_win_set_cursor(0, { state.transcript_end(b), 0 })
+    end)
+    assert.are.same({}, vim.api.nvim_buf_get_extmarks(bufnr, syl_ns, 0, -1, {}))
+  end)
+
+  local endings = {
+    { "the request fails", function() error("Zq-boom", 0) end, "error", "Zq-partial\nstraps: run error: Zq-boom" },
+    { "the content is malformed", function() return finished({ "bad" }) end, "error",
+      "Zq-partial\nstraps: run error: fn.provider content must be a list of blocks" },
+    { "the result is not a table", function() return "bad" end, "error", "Zq-partial\nstraps: run error: fn.provider must return a table" },
+    { "the provider reports a cancelled request", function() return { complete = false, stop_reason = "cancelled", content = {} } end,
+      "cancelled", "Zq-partial" },
+    { "the run is stopped", function(ctx)
+      vim.schedule(function() loop.stop(ctx.bufnr) end)
+      ctx.await(function(resolve) vim.defer_fn(resolve, 50) end)
+      return finished({ text_block("Zq-late") })
+    end, "cancelled", "Zq-partial" },
+  }
+  for _, case in ipairs(endings) do
+    it("keeps streamed text and answers a child with it when " .. case[1], function()
+      local streamed
+      local bufnr = run_with(function(_, ctx)
+        delta(ctx, "Zq-partial")
+        flush(ctx)
+        streamed = state.transcript_lines(ctx.bufnr)
+        return case[2](ctx)
+      end, child)
+      assert.are.equal(case[3], vim.b[bufnr].straps_run_reason)
+      assert.are.same({ "%%[straps:assistant_message]%%", "Zq-partial" }, vim.list_slice(streamed, #streamed - 1))
+      assert.are.same(streamed, vim.list_slice(state.transcript_lines(bufnr), 1, #streamed))
+      assert.are.equal(case[4], require("straps.call_report").answer(bufnr))
+      assert.is_nil(buf_text(bufnr):find("Zq-late", 1, true))
+      assert.are.same({}, vim.api.nvim_buf_get_extmarks(bufnr, item_ns, 0, -1, {}))
+    end)
+  end
+
+  for _, case in ipairs({
+    { "the run is stopped before any delta", false, function(ctx)
+      vim.schedule(function() loop.stop(ctx.bufnr) end)
+      ctx.await(function(resolve) vim.defer_fn(resolve, 50) end)
+      return finished({ text_block("Zq-late") })
+    end, "Zq-turn1-prose" },
+    { "the run is stopped after a delta", true, function(ctx)
+      vim.schedule(function() loop.stop(ctx.bufnr) end)
+      ctx.await(function(resolve) vim.defer_fn(resolve, 50) end)
+      return finished({ text_block("Zq-late") })
+    end, "Zq-partial" },
+    { "the provider reports a cancelled request before any delta", false,
+      function() return { complete = false, stop_reason = "cancelled", content = {} } end, "Zq-turn1-prose" },
+  }) do
+    it("answers a child whose later request ends when " .. case[1] .. " with " .. case[4], function()
+      allow_all()
+      local bufnr = run_with(function(_, ctx, n)
+        if n == 1 then return finished({ text_block("Zq-turn1-prose"), tool }, "tool_use") end
+        if case[2] then
+          delta(ctx, "Zq-partial")
+          flush(ctx)
+        end
+        return case[3](ctx)
+      end, child)
+      assert.are.equal("cancelled", vim.b[bufnr].straps_run_reason)
+      assert.are.equal(2, _G.plan_calls)
+      assert.are.equal(case[4], require("straps.call_report").answer(bufnr))
+    end)
+  end
+
+  it("names the provider in the note of a request the provider cancelled", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-partial")
+      flush(ctx)
+      return { content = {}, stop_reason = "cancelled", complete = false }
+    end)
+    assert.are.equal("cancelled", vim.b[bufnr].straps_run_reason)
+    assert.are.equal(1, _G.plan_calls)
+    assert.is_truthy(buf_text(bufnr):find("[straps] run cancelled by the provider", 1, true))
+    assert.is_falsy(buf_text(bufnr):find(":StrapsStop)", 1, true))
+  end)
+
+  it("drops a delta that is still queued when the run is stopped", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-written")
+      flush(ctx)
+      delta(ctx, " Zq-queued")
+      loop.stop(ctx.bufnr)
+      ctx.await(function(resolve) vim.defer_fn(resolve, 50) end)
+      return finished({ text_block("Zq-written Zq-queued") })
+    end)
+    assert.are.equal("cancelled", vim.b[bufnr].straps_run_reason)
+    assert.is_truthy(buf_text(bufnr):find("Zq-written\n", 1, true), buf_text(bufnr))
+    assert.is_nil(buf_text(bufnr):find("Zq-queued", 1, true), buf_text(bufnr))
+  end)
+
+  local function run_edited(edit, prepare)
+    return run_with(function(_, ctx)
+      delta(ctx, "Zq-first")
+      flush(ctx)
+      edit(ctx.bufnr)
+      delta(ctx, " Zq-more")
+      flush(ctx)
+      return finished({ text_block("Zq-first Zq-more Zq-tail") })
+    end, prepare)
+  end
+
+  it("keeps a line inserted above the turn during a stream and goes on appending to the item's block", function()
+    local bufnr = run_edited(function(b)
+      local row = row_of(b, "Zq-question")
+      vim.api.nvim_buf_set_lines(b, row, row, false, { "Zq-inserted" })
+    end)
+    assert.is_truthy(buf_text(bufnr):find("Zq-inserted\nZq-question", 1, true), buf_text(bufnr))
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-first Zq-more Zq-tail" }, turn_lines(bufnr))
+  end)
+
+  it("keeps text typed in the draft during a stream and goes on appending to the item's block", function()
+    local bufnr = run_edited(function(b)
+      local row = state.draft_row(b)
+      vim.api.nvim_buf_set_lines(b, row + 1, row + 2, false, { "Zq-typed" })
+    end, drafted)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-first Zq-more Zq-tail" }, turn_lines(bufnr))
+    assert.are.same({ "Zq-typed" }, vim.api.nvim_buf_get_lines(bufnr, state.draft_row(bufnr) + 1, -1, false))
+  end)
+
+  it("keeps text typed inside the streamed block", function()
+    local bufnr = run_edited(function(b)
+      local row = row_of(b, "Zq-first")
+      vim.api.nvim_buf_set_lines(b, row, row, false, { "Zq-in-turn" })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-in-turn", "Zq-first Zq-more Zq-tail" }, turn_lines(bufnr))
+  end)
+
+  it("opens a new assistant block for later deltas when the item's block was removed during a stream", function()
+    local bufnr = run_edited(function(b)
+      vim.api.nvim_buf_set_lines(b, row_of(b, "Zq-question") + 1, state.transcript_end(b), false, {})
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", " Zq-more Zq-tail" }, turn_lines(bufnr))
+    assert.is_truthy(buf_text(bufnr):find("%%[straps:user]%%\nZq-question\n\n%%[straps:assistant_message]%%", 1, true), buf_text(bufnr))
+  end)
+
+  it("writes every delta after a user block was appended during the stream into the item's block", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-B1")
+      flush(ctx)
+      local last = state.transcript_end(ctx.bufnr)
+      vim.api.nvim_buf_set_lines(ctx.bufnr, last, last, false, { "", "%%[straps:user]%%", "Zq-typed-block" })
+      delta(ctx, "b")
+      flush(ctx)
+      delta(ctx, "b")
+      flush(ctx)
+      return finished({ text_block("Zq-B1bb-tail") })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-B1bb-tail", "", "%%[straps:user]%%", "Zq-typed-block" }, turn_lines(bufnr))
+  end)
+
+  local function delete_first_block(bufnr)
+    local row = row_of(bufnr, "Zq-A1") - 1
+    vim.api.nvim_buf_set_lines(bufnr, row, row + 3, false, {})
+  end
+
+  it("corrects only the surviving block's marker after the first of two streamed blocks was deleted", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-A1", 0)
+      delta(ctx, "Zq-B1", 1)
+      flush(ctx)
+      delete_first_block(ctx.bufnr)
+      return finished({ text_block("Zq-A1", "commentary"), text_block("Zq-B1", "final_answer") })
+    end)
+    assert.are.same({ "%%[straps:assistant_final_answer]%%", "Zq-B1" }, turn_lines(bufnr))
+  end)
+
+  it("appends the tail of a deleted first block as a new block and leaves the second block as it was", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-A1", 0, { phase = "commentary" })
+      delta(ctx, "Zq-B1", 1, { phase = "commentary" })
+      flush(ctx)
+      delete_first_block(ctx.bufnr)
+      delta(ctx, " Zq-late", 0)
+      flush(ctx)
+      return finished({ text_block("Zq-A1 Zq-late", "commentary"), text_block("Zq-B1", "commentary") })
+    end)
+    assert.are.same({ "%%[straps:assistant_commentary]%%", "Zq-B1", "", "%%[straps:assistant_commentary]%%", " Zq-late" },
+      turn_lines(bufnr))
+  end)
+
+  it("finds a deleted block again after the deletion is undone", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-A1", 0)
+      delta(ctx, "Zq-B1", 1)
+      flush(ctx)
+      vim.api.nvim_buf_call(ctx.bufnr, function()
+        vim.cmd("let &l:undolevels = &l:undolevels")
+        delete_first_block(ctx.bufnr)
+        vim.cmd("let &l:undolevels = &l:undolevels")
+        vim.cmd("silent undo")
+      end)
+      return finished({ text_block("Zq-A1 Zq-tail", "commentary"), text_block("Zq-B1", "final_answer") })
+    end, function(b) vim.api.nvim_set_current_buf(b) end)
+    assert.are.same({ "%%[straps:assistant_commentary]%%", "Zq-A1 Zq-tail", "", "%%[straps:assistant_final_answer]%%", "Zq-B1" },
+      turn_lines(bufnr))
+  end)
+
+  it("opens a new block under a phase that arrives after the item's marker line was replaced", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-first")
+      flush(ctx)
+      local row = row_of(ctx.bufnr, "Zq-first") - 1
+      vim.api.nvim_buf_set_text(ctx.bufnr, row, 0, row, #"%%[straps:assistant_message]%%", { "%%[straps:user]%%" })
+      delta(ctx, " Zq-more", 0, { phase = "commentary" })
+      flush(ctx)
+      error("Zq-boom", 0)
+    end)
+    assert.are.same({ "%%[straps:user]%%", "Zq-first", "", "%%[straps:assistant_commentary]%%", " Zq-more" },
+      vim.list_slice(turn_lines(bufnr), 1, 5))
+  end)
+
+  it("keeps the newline before a delta when a user block was typed directly under text that ends in a newline", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-A1\n")
+      flush(ctx)
+      local last = state.transcript_end(ctx.bufnr)
+      vim.api.nvim_buf_set_lines(ctx.bufnr, last, last, false, { "%%[straps:user]%%", "Zq-typed-block" })
+      delta(ctx, "Zq-A2")
+      flush(ctx)
+      return finished({ text_block("Zq-A1\nZq-A2") })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-A1", "Zq-A2", "%%[straps:user]%%", "Zq-typed-block" }, turn_lines(bufnr))
+  end)
+
+  it("keeps an earlier exchange restored by :edit! during a stream", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-first")
+      flush(ctx)
+      local b = ctx.bufnr
+      vim.api.nvim_buf_call(b, function() vim.cmd("silent write! " .. vim.fn.fnameescape(vim.fn.tempname())) end)
+      vim.api.nvim_buf_set_lines(b, row_of(b, "Zq-old-answer") - 2, row_of(b, "Zq-first") - 2, false, {})
+      vim.api.nvim_buf_call(b, function() vim.cmd("silent edit!") end)
+      return finished({ text_block("Zq-first Zq-tail") })
+    end, function(b)
+      state.append(b, "assistant", nil, "Zq-old-answer")
+      state.append(b, "user", nil, "Zq-question2")
+    end)
+    local text = buf_text(bufnr)
+    assert.is_truthy(text:find("Zq-old-answer", 1, true), text)
+    assert.is_truthy(text:find("Zq-question2\n\n%%[straps:assistant_message]%%\n\n%%[straps:assistant_message]%%\n Zq-tail", 1, true), text)
+  end)
+
+  it("adds nothing when the content equals two deltas written by two flushes", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-a")
+      flush(ctx)
+      delta(ctx, " Zq-b")
+      flush(ctx)
+      return finished({ text_block("Zq-a Zq-b") })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-a Zq-b" }, turn_lines(bufnr))
+  end)
+
+  it("adds nothing when longer content does not start with the streamed text", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-streamed")
+      flush(ctx)
+      return finished({ text_block("Zq-other-and-much-longer") })
+    end)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-streamed" }, turn_lines(bufnr))
+  end)
+
+  it("appends a block whose output_index names an item that held only whitespace", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "\n", 0)
+      flush(ctx)
+      return finished({ { type = "text", text = "\nZq-real", output_index = 0 } })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason, buf_text(bufnr))
+    assert.are.same({ "%%[straps:assistant_message]%%", "", "Zq-real" }, turn_lines(bufnr))
+  end)
+
+  local function replace_marker(bufnr, text, kind)
+    local row = row_of(bufnr, text) - 1
+    vim.api.nvim_buf_set_text(bufnr, row, 0, row, #("%%[straps:" .. kind .. "]%%"), { "%%[straps:user]%%" })
+  end
+
+  it("drops a delta for an earlier item whose marker line was replaced", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-one", 0)
+      delta(ctx, "Zq-two", 1)
+      flush(ctx)
+      replace_marker(ctx.bufnr, "Zq-one", "assistant_message")
+      delta(ctx, " Zq-late", 0)
+      flush(ctx)
+      error("Zq-boom", 0)
+    end)
+    assert.is_nil(buf_text(bufnr):find("Zq-late", 1, true), buf_text(bufnr))
+  end)
+
+  it("writes a tail for an item whose marker line was replaced into a new block under the content block's phase", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-first", 0, { phase = "commentary" })
+      flush(ctx)
+      replace_marker(ctx.bufnr, "Zq-first", "assistant_commentary")
+      return finished({ text_block("Zq-first Zq-tail", "final_answer") })
+    end)
+    assert.are.same({ "%%[straps:user]%%", "Zq-first", "", "%%[straps:assistant_final_answer]%%", " Zq-tail" }, turn_lines(bufnr))
+  end)
+
+  local evidence_ns = vim.api.nvim_create_namespace("straps.evidence")
+
+  it("binds a declaration in a tail written to a new block", function()
+    allow_all()
+    local bufnr = run_with(function(_, ctx, n)
+      if n == 1 then return finished({ text_block("Zq-t1"), tool }, "tool_use") end
+      delta(ctx, "The tool ")
+      flush(ctx)
+      replace_marker(ctx.bufnr, "The tool ", "assistant_message")
+      local declaration = '[[straps-evidence]] {"claim":"It said ok twice.","quote":"ok"}'
+      return finished({ text_block("The tool said ok.\nIt said ok twice.\n" .. declaration) })
+    end)
+    assert.is_true(#vim.api.nvim_buf_get_extmarks(bufnr, evidence_ns, 0, -1, {}) > 0, buf_text(bufnr))
+  end)
+
+  it("binds the declarations of a response that stops for a tool call", function()
+    allow_all()
+    local bufnr = run_with(function(_, _, n)
+      if n == 1 then return finished({ text_block("Zq-t1"), tool }, "tool_use") end
+      if n == 2 then
+        return finished({ text_block('The tool said ok.\n[[straps-evidence]] {"claim":"The tool said ok.","quote":"ok"}'),
+          { type = "tool_use", id = "pn2", name = "plan_noop", input = vim.empty_dict() } }, "tool_use")
+      end
+      return finish_text()
+    end)
+    assert.is_true(#vim.api.nvim_buf_get_extmarks(bufnr, evidence_ns, 0, -1, {}) > 0, buf_text(bufnr))
+  end)
+
+  it("writes a delta after a draft edit on the trailing empty line of the last block", function()
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-a\n")
+      flush(ctx)
+      local row = state.draft_row(ctx.bufnr)
+      vim.api.nvim_buf_set_lines(ctx.bufnr, row + 1, row + 2, false, { "Zq-typed" })
+      delta(ctx, "Zq-b")
+      flush(ctx)
+      return finished({ text_block("Zq-a\nZq-b") })
+    end, drafted)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-a", "Zq-b" }, turn_lines(bufnr))
+  end)
+
+  for _, case in ipairs({ { "with no other buffer change", false }, { "after a draft edit", true } }) do
+    it("sets the since-you-left divider for a later delta that arrives after the reader left, " .. case[1], function()
+      syl.setup(true)
+      finally(function() syl.setup(false) end)
+      local marks
+      run_with(function(_, ctx)
+        delta(ctx, "Zq-a\n")
+        flush(ctx)
+        local before = #vim.api.nvim_buf_get_extmarks(ctx.bufnr, syl_ns, 0, -1, {})
+        local row = state.draft_row(ctx.bufnr)
+        vim.api.nvim_win_set_cursor(0, { row + 2, 0 })
+        vim.cmd("doautocmd CursorMoved")
+        if case[2] then vim.api.nvim_buf_set_lines(ctx.bufnr, row + 1, row + 2, false, { "Zq-typed" }) end
+        delta(ctx, "Zq-b")
+        flush(ctx)
+        marks = { before = before, after = #vim.api.nvim_buf_get_extmarks(ctx.bufnr, syl_ns, 0, -1, {}) }
+        return finished({ text_block("Zq-a\nZq-b") })
+      end, function(b)
+        shown(b)
+        vim.api.nvim_win_set_cursor(0, { state.transcript_end(b), 0 })
+      end)
+      assert.are.same({ before = 0, after = 1 }, marks)
+    end)
+  end
+
+  for _, case in ipairs({ { "in the same flush", false }, { "in a later flush", true } }) do
+    it("names the block by a phase that arrives on a later delta " .. case[1], function()
+      local lines
+      run_with(function(_, ctx)
+        delta(ctx, "Zq-a", 0)
+        if case[2] then flush(ctx) end
+        delta(ctx, "Zq-b", 0, { phase = "commentary" })
+        flush(ctx)
+        lines = turn_lines(ctx.bufnr)
+        return finished({ text_block("Zq-aZq-b", "commentary") })
+      end)
+      assert.are.same({ "%%[straps:assistant_commentary]%%", "Zq-aZq-b" }, lines)
+    end)
+  end
+
+  it("keeps the first phase when two deltas of one item carry different phases", function()
+    for _, split in ipairs({ false, true }) do
+      local lines
+      run_with(function(_, ctx)
+        delta(ctx, "Zq-a", 0, { phase = "commentary" })
+        if split then flush(ctx) end
+        delta(ctx, "Zq-b", 0, { phase = "final_answer" })
+        flush(ctx)
+        lines = turn_lines(ctx.bufnr)
+        return finished({ text_block("Zq-aZq-b", "commentary") })
+      end)
+      assert.are.same({ "%%[straps:assistant_commentary]%%", "Zq-aZq-b" }, lines)
+    end
+  end)
+
+  it("keeps the phase of a held whitespace delta when the item's first text carries another phase", function()
+    local lines
+    run_with(function(_, ctx)
+      delta(ctx, "\n", 0, { phase = "commentary" })
+      flush(ctx)
+      delta(ctx, "Zq-a", 0, { phase = "final_answer" })
+      flush(ctx)
+      lines = turn_lines(ctx.bufnr)
+      return finished({ text_block("\nZq-a", "commentary") })
+    end)
+    assert.are.same({ "%%[straps:assistant_commentary]%%", "", "Zq-a" }, lines)
+  end)
+
+  it("typing in the draft during a text, tool_use, text response keeps both texts and the typed line", function()
+    allow_all()
+    local bufnr = run_with(function(_, ctx, n)
+      if n > 1 then return finish_text() end
+      delta(ctx, "Zq-before")
+      flush(ctx)
+      local row = state.draft_row(ctx.bufnr)
+      vim.api.nvim_buf_set_lines(ctx.bufnr, row + 1, row + 2, false, { "Zq-typed" })
+      return finished({ text_block("Zq-before"), tool, text_block("Zq-after") }, "tool_use")
+    end, drafted)
+    local t = tail(bufnr)
+    local before, use, after = t:find("Zq-before", 1, true), t:find("%%[straps:tool_use]%%", 1, true), t:find("Zq-after", 1, true)
+    assert.is_truthy(before and use and after, buf_text(bufnr))
+    assert.is_true(before < use and use < after, buf_text(bufnr))
+    assert.is_nil(t:find("Zq-before", before + 1, true), buf_text(bufnr))
+    assert.are.same({ "Zq-typed" }, vim.api.nvim_buf_get_lines(bufnr, state.draft_row(bufnr) + 1, -1, false))
+  end)
+
+  it("opens no draft separator for a request in a buffer without one", function()
+    local seen
+    local bufnr = run_with(function(_, ctx)
+      seen = state.draft_row(ctx.bufnr)
+      return finished({ text_block("Zq-only") })
+    end, function(b)
+      local draft = state.draft_row(b)
+      if draft then vim.api.nvim_buf_set_lines(b, draft, -1, false, {}) end
+      assert.is_nil(state.draft_row(b))
+    end)
+    assert.is_nil(seen)
+    assert.is_truthy(tail(bufnr):find("Zq-only", 1, true), buf_text(bufnr))
+  end)
+
+  it("fails the run when writing streamed text raises", function()
+    local append_text = state.append_text
+    finally(function() state.append_text = append_text end)
+    local bufnr = run_with(function(_, ctx)
+      delta(ctx, "Zq-streamed")
+      flush(ctx)
+      state.append_text = function() error("Zq-write-failed", 0) end
+      delta(ctx, " Zq-more")
+      return finished({ text_block("Zq-real") })
+    end)
+    state.append_text = append_text
+    assert.are.equal("error", vim.b[bufnr].straps_run_reason, buf_text(bufnr))
+    assert.is_truthy(tail(bufnr):find("Zq-write-failed", 1, true), buf_text(bufnr))
+  end)
+
+  it("ignores text blocks without string text", function()
+    local bufnr = run_with(function() return finished({ { type = "text" }, { type = "text", text = 42 }, text_block("Zq-only") }) end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.is_truthy(tail(bufnr):find("Zq-only", 1, true))
+  end)
+
+  it("ignores a text delta whose text is not a string", function()
+    local messages = {}
+    local notify = vim.notify
+    vim.notify = function(msg) messages[#messages + 1] = msg end
+    finally(function() vim.notify = notify end)
+    local streamed
+    local bufnr = run_with(function(_, ctx)
+      ctx.emit({ type = "text_delta", text = 42 })
+      ctx.emit({ type = "text_delta", text = "Zq-shown" })
+      flush(ctx)
+      streamed = tail(ctx.bufnr)
+      return finished({ text_block("Zq-shown") })
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.is_truthy(streamed:find("Zq-shown", 1, true), streamed)
+    assert.is_nil(streamed:find("42", 1, true), streamed)
+    assert.are.same({}, messages)
+  end)
+
+  it("does not resolve the provider for a progress continuation when fn.provider is redefined", function()
+    local pref = registry.get("fn.provider_pref")
+    define("fn.provider_pref", "fn", "raises", [[return function() error("Zq-pref-read") end]])
+    finally(function() registry.define({ name = "fn.provider_pref", kind = "fn", doc = pref.doc, source = pref.source }) end)
+    local bufnr = run_with(function()
+      return { complete = true, stop_reason = "end_turn", progress_only = true, continue_route = { provider = "openai", model = "m" },
+        content = { text_block("Zq-progress") } }
+    end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.equal(1, _G.plan_calls)
+  end)
+
+  it("writes text from a provider that never emits", function()
+    local bufnr = run_with(function() return finished({ text_block("Zq-silent") }) end)
+    assert.are.equal("ok", vim.b[bufnr].straps_run_reason)
+    assert.are.same({ "%%[straps:assistant_message]%%", "Zq-silent" }, turn_lines(bufnr))
+  end)
 end)

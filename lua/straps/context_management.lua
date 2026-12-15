@@ -175,9 +175,7 @@ end
 
 local function request(bufnr, tools, note)
   local parsed = state.parse(bufnr)
-  local system = parsed.system
-  if type(note) == "string" and note ~= "" then system = (system and system ~= "") and (system .. "\n\n" .. note) or note end
-  return { system = system, messages = parsed.messages, tools = tools }
+  return { system = require("straps.evidence").system(parsed.system, note), messages = parsed.messages, tools = tools }
 end
 
 local function scratch_request(text, tools, note)

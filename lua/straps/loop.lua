@@ -222,38 +222,89 @@ end
 
 local evidence = require("straps.evidence")
 
-local function flush_emissions(bufnr, run, finish)
+local function append_assistant(bufnr, phase, text)
+  local state = require("straps.state")
+  state.append(bufnr, "assistant", { phase = phase }, "")
+  local row = state.transcript_end(bufnr) - 1
+  state.append_text(bufnr, text, true)
+  return row
+end
+
+local stream_ns = vim.api.nvim_create_namespace("straps.stream_item")
+
+local function open_item(bufnr, item, text)
+  local row = append_assistant(bufnr, item.phase, text)
+  local width = #vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+  item.mark = vim.api.nvim_buf_set_extmark(bufnr, stream_ns, row, 0, { end_row = row, end_col = width, invalidate = true })
+end
+
+local function item_row(bufnr, item)
+  local mark = vim.api.nvim_buf_get_extmark_by_id(bufnr, stream_ns, item.mark, { details = true })
+  if mark[1] and not mark[3].invalid and require("straps.state").holds_assistant_marker(bufnr, mark[1], item.phase) then return mark[1] end
+end
+
+local function set_item_phase(bufnr, item, phase)
+  local row, from = item_row(bufnr, item), item.phase
+  item.phase = phase
+  if row then require("straps.state").set_marker_phase(bufnr, row, from, phase) end
+end
+
+local function extend_item(bufnr, item, text)
+  local row = item_row(bufnr, item)
+  if not (row and require("straps.state").append_block_text(bufnr, row, item.text, text)) then return false end
+  item.text = item.text .. text
+  return true
+end
+
+local function write_delta(bufnr, stream, ev)
+  local state = require("straps.state")
+  if stream.tick ~= vim.api.nvim_buf_get_changedtick(bufnr) then stream.differs = true end
+  local newest = not stream.differs
+  local item = stream.items[ev.output_index]
+  if not item then
+    item = { held = "", index = ev.output_index }
+    stream.items[ev.output_index] = item
+  end
+  if item.text then
+    if item.phase == nil and type(ev.phase) == "string" then set_item_phase(bufnr, item, ev.phase) end
+    newest = newest and stream.written[#stream.written] == item
+    if newest then
+      state.append_text(bufnr, ev.text, true)
+      item.text = item.text .. ev.text
+    elseif not extend_item(bufnr, item, ev.text) then
+      if stream.written[#stream.written] ~= item then return end
+      open_item(bufnr, item, ev.text)
+      item.text = item.text .. ev.text
+    end
+  else
+    if item.phase == nil and type(ev.phase) == "string" then item.phase = ev.phase end
+    item.held = item.held .. ev.text
+    if not state.has_visible_text(item.held) then return end
+    item.text, item.held = item.held, nil
+    stream.written[#stream.written + 1] = item
+    item.order = #stream.written
+    open_item(bufnr, item, item.text)
+  end
+  stream.tick = vim.api.nvim_buf_get_changedtick(bufnr)
+end
+
+local function flush_emissions(bufnr, run)
   local pending = run.pending_emissions
   run.pending_emissions = nil
   if transaction_faults[bufnr] or run.cancelled or not vim.api.nvim_buf_is_valid(bufnr) then return end
-  local stream = run.evidence_stream
-  local api = vim.api
-  if stream and stream.tick ~= api.nvim_buf_get_changedtick(bufnr) then stream.stale = true end
-  local function append(text)
-    if text ~= "" then require("straps.state").append_text(bufnr, text, true) end
-    if stream then
-      if text:find("%S") then stream.visible = true end
-      stream.tick = vim.api.nvim_buf_get_changedtick(bufnr)
-    end
-  end
-  local parts, reached = {}, false
+  local batches = {}
   for _, ev in ipairs(pending or {}) do
-    if stream then stream.emitted = true end
-    if stream and ev.output_index ~= nil then
-      if stream.first_output_index == nil then
-        stream.first_output_index, stream.first_content_index = ev.output_index, ev.content_index
-        stream.preview_closed = stream.sources and (ev.content_index or 0) ~= 0
-      elseif stream.sources and (ev.output_index ~= stream.first_output_index or ev.content_index ~= stream.first_content_index) then
-        stream.preview_closed = true
-      end
-    end
-    if not (stream and stream.preview_closed) then
-      reached = true
-      parts[#parts + 1] = stream and stream.sources and evidence.filter(stream, ev.text) or ev.text
+    local last = batches[#batches]
+    if last and last.output_index == ev.output_index then
+      last.text = last.text .. ev.text
+      if type(last.phase) ~= "string" then last.phase = ev.phase end
+    else
+      batches[#batches + 1] = { text = ev.text, output_index = ev.output_index, phase = ev.phase }
     end
   end
-  if reached then append(table.concat(parts)) end
-  if stream and stream.sources and finish and not stream.preview_closed then append(evidence.filter(stream, "", true)) end
+  for _, ev in ipairs(batches) do
+    if run.stream then write_delta(bufnr, run.stream, ev) else require("straps.state").append_text(bufnr, ev.text, true) end
+  end
 end
 
 local function new_ctx(bufnr, run)
@@ -298,15 +349,11 @@ local function new_ctx(bufnr, run)
       return unpack(ret, 1, ret.n)
     end,
 
-    -- Provider streaming events. text_delta is appended to the current
-    -- (assistant) block; buffer mutation is scheduled onto the main loop.
-    -- vim.schedule is FIFO, so deltas emitted before resolve land first.
     emit = function(ev)
       if run.done or run.cancelled or transaction_faults[bufnr] then return end
-      if type(ev) == "table" then run.provider_emitted = true end
-      if type(ev) == "table" and ev.type == "text_delta" and ev.text and ev.text ~= "" then
+      if type(ev) == "table" and ev.type == "text_delta" and type(ev.text) == "string" and ev.text ~= "" then
         run.pending_emissions = run.pending_emissions or {}
-        run.pending_emissions[#run.pending_emissions + 1] = { text = ev.text, output_index = ev.output_index, content_index = ev.content_index }
+        run.pending_emissions[#run.pending_emissions + 1] = { text = ev.text, output_index = ev.output_index or 0, phase = ev.phase }
         vim.schedule(function() flush_emissions(bufnr, run) end)
       end
     end,
@@ -1007,7 +1054,7 @@ local function run_turns(bufnr, ctx, run)
   end
 
   local function cancelled_note()
-    harness_note(bufnr, "run cancelled (:StrapsStop)")
+    harness_note(bufnr, run.cancelled and "run cancelled (:StrapsStop)" or "run cancelled by the provider")
     return "cancelled"
   end
 
@@ -1038,13 +1085,13 @@ local function run_turns(bufnr, ctx, run)
     if contextual or management.enabled(bufnr) or management.has_pending(bufnr) or type(route) ~= "table" then return false end
     local providers = require("straps.provider")
     local config = require("straps").config
-    return registry.is_default("fn.provider") and registry.is_default("fn.provider_openai")
-      and providers.resolve_provider(bufnr, config) == "openai" and route.provider == "openai"
-      and providers.resolve_model("openai", bufnr, config) == route.model
+    if not registry.is_default("fn.provider") then return false end
+    local p = providers.resolve_provider(bufnr, config)
+    return registry.is_default("fn.provider_" .. tostring(p)) and (p == "openai" or registry.is_default("fn.anthropic_messages"))
+      and route.provider == p and providers.resolve_model(p, bufnr, config) == route.model
   end
   for turn = 1, max_turns do
     run.turns = turn
-    run.provider_emitted = false
     if drain_steering(bufnr) then continuation = nil end
     -- Per-turn seam, before the parse that builds this turn's request: the
     -- default notice tells the agent which model/effort it is running on and
@@ -1088,20 +1135,7 @@ local function run_turns(bufnr, ctx, run)
     -- buffer. pcall so a broken redefinition degrades to no note, not a
     -- failed run.
     local ok_note, note = pcall(registry.try_call, "fn.model_note", ctx)
-    local ordinary_openai = not contextual and not run.image and not management.enabled(bufnr) and not management.has_pending(bufnr)
-      and registry.is_default("fn.provider") and registry.is_default("fn.provider_openai")
-      and require("straps.provider").resolve_provider(bufnr, require('straps').config) == "openai"
-    if evidence.has_original_results(parsed) or ordinary_openai then
-      note = (ok_note and type(note) == "string" and note ~= "" and note .. "\n\n" or "") .. evidence.prompt
-      ok_note = true
-    end
-    local system = parsed.system
-    if ok_note and type(note) == "string" and note ~= "" then
-      system = (system and system ~= "") and (system .. "\n\n" .. note) or note
-    end
-
-    -- Empty assistant marker first: the provider streams text_delta events
-    -- into it via ctx.emit/state.append_text. Empty text is dropped by parse.
+    local system = evidence.system(parsed.system, ok_note and note)
     local request = { system = system, messages = parsed.messages, tools = tools }
     local final_guard
     if continuation and not can_continue() then return run.cancelled and cancelled_note() or "ok" end
@@ -1155,23 +1189,17 @@ local function run_turns(bufnr, ctx, run)
     if continuation and not can_continue() then return run.cancelled and cancelled_note() or "ok" end
     local original_history = parsed_tick == vim.api.nvim_buf_get_changedtick(bufnr)
     local render_start = state.transcript_end(bufnr)
-    state.append(bufnr, "assistant", nil, "")
-    local function capture_evidence()
-      local stream = evidence.stream()
-      stream.marker = state.transcript_end(bufnr)
-      stream.tick = vim.api.nvim_buf_get_changedtick(bufnr)
-      if evidence.has_original_results(request) then stream.sources = evidence.sources(request) end
-      run.evidence_stream = stream
-    end
-    capture_evidence()
-    if continuation then continuation.tick = run.evidence_stream.tick end
+    local turn_tick, sources = vim.api.nvim_buf_get_changedtick(bufnr), evidence.sources(request)
+    local stream = { items = {}, written = {}, tick = turn_tick }
+    run.stream = stream
+    if continuation then continuation.tick = turn_tick end
     if run.image then run.image.marked() end
     progress(bufnr, ctx, { type = "thinking", turn = turn, max = max_turns }, "thinking")
     local turn_started, turn_waited = vim.uv.hrtime(), require("straps.attention").wait_ms(bufnr)
     local image_request = run.image ~= nil
     if continuation then
       if not can_continue() then return run.cancelled and cancelled_note() or "ok" end
-      ctx.phase_guard = function(route) return can_continue() == true and vim.deep_equal(route, continuation.route) end
+      ctx.continue_guard = function(route) return can_continue() == true and vim.deep_equal(route, continuation.route) end
     end
     local dispatched, resp
     if run.image then
@@ -1184,7 +1212,7 @@ local function run_turns(bufnr, ctx, run)
       if final_guard then
         ctx.rollover_guard = function(prepared)
           assert(not run.cancelled and runs[bufnr] == run and not steering_pending(bufnr)
-            and vim.api.nvim_buf_get_changedtick(bufnr) == run.evidence_stream.tick, "rollover: successor changed before dispatch")
+            and vim.api.nvim_buf_get_changedtick(bufnr) == turn_tick, "rollover: successor changed before dispatch")
           if not vim.deep_equal(registry.call("fn.build_tools"), tools) then error("rollover: tools changed before dispatch") end
           final_guard(prepared)
         end
@@ -1192,25 +1220,19 @@ local function run_turns(bufnr, ctx, run)
       dispatched, resp = dispatch(request, parsed.system, original_history and render_start)
       ctx.rollover_guard = nil
     end
-    ctx.phase_guard = nil
+    ctx.continue_guard = nil
     continuation = nil
-    flush_emissions(bufnr, run, true)
-    local stream = run.evidence_stream
-    run.evidence_stream = nil
-    if (stream.first_output_index ~= nil and (not dispatched or run.cancelled))
-      or (stream.stale and dispatched and type(resp) == "table" and resp.ordered_output) then
-      reports.skip_preview(bufnr, not dispatched or run.cancelled)
-    end
+    flush_emissions(bufnr, run)
+    run.stream = nil
+    local well_formed = dispatched and type(resp) == "table" and (resp.content == nil
+      or (type(resp.content) == "table" and vim.iter(resp.content):all(function(b) return type(b) == "table" end)))
+    local cancelled = run.cancelled or (well_formed and resp.stop_reason == "cancelled")
     if not dispatched then error(resp, 0) end
-    if run.cancelled then
+    if cancelled then
       return cancelled_note()
     end
-    assert(type(resp) == "table", "straps: fn.provider must return a table")
-    local ordered = resp.ordered_output == true and not stream.stale
-    if not ordered and stream.sources and not stream.stale and resp.complete ~= false
-      and (resp.stop_reason == "end_turn" or resp.stop_reason == "tool_use") then
-      evidence.bind(bufnr, stream.sources, stream.marker, stream.declarations)
-    end
+    if type(resp) ~= "table" then error("fn.provider must return a table", 0) end
+    if not well_formed then error("fn.provider content must be a list of blocks", 0) end
     if capture and resp.complete ~= false and (resp.stop_reason == "end_turn" or resp.stop_reason == "tool_use") then
       checked_transaction(bufnr, run, management.consume_pending, capture, ctx)
     end
@@ -1247,25 +1269,49 @@ local function run_turns(bufnr, ctx, run)
     -- pairs would rewrite a batched turn into single-call turns, teaching
     -- the model by its own example never to batch.
     local tool_blocks = {}
-    if ordered then
-      vim.api.nvim_buf_set_lines(bufnr, render_start, state.transcript_end(bufnr), false, {})
-      stream.visible, stream.emitted = false, true
+    local streamed, ordinal, order, appended = stream.written, 0, 0, false
+    local indexed = {}
+    for _, block in ipairs(resp.content or {}) do
+      if block.type == "text" and block.output_index ~= nil then indexed[block.output_index] = true end
     end
     local rendered_tick, declaration_count = nil, 0
+    local has_text = false
+    if stream.tick ~= vim.api.nvim_buf_get_changedtick(bufnr) then stream.differs = true end
     run.turn_blocks, run.turn_items, run.turn_appended = tool_blocks, {}, {}
+    local first = vim.iter(resp.content or {}):find(function(b)
+      return b.type == "tool_use" or (b.type == "text" and state.has_visible_text(b.text))
+    end)
+    if #streamed == 0 and not (first and first.type == "text") then state.append(bufnr, "assistant", nil, "") end
     for _, block in ipairs(resp.content or {}) do
-      if ordered and block.type == "text" then
-        local item = evidence.stream()
-        local text = stream.sources and evidence.filter(item, block.text, true) or block.text
-        state.append(bufnr, "assistant", { phase = block.phase }, text)
-        rendered_tick = vim.api.nvim_buf_get_changedtick(bufnr)
-        if text:find("%S") then stream.visible = true end
-        if stream.sources and resp.complete ~= false and (resp.stop_reason == "end_turn" or resp.stop_reason == "tool_use") then
-          local declarations = vim.list_slice(item.declarations, 1, 8 - declaration_count)
-          declaration_count = declaration_count + #declarations
-          local marker = state.transcript_end(bufnr) - (text == "" and 0 or #vim.split(text, "\n", { plain = true }))
-          evidence.bind(bufnr, stream.sources, marker, declarations)
+      local text = block.type == "text" and state.has_visible_text(block.text) and block.text or nil
+      if text then
+        local item, row
+        if block.output_index ~= nil then
+          item = stream.items[block.output_index]
+        else
+          repeat ordinal = ordinal + 1 until not streamed[ordinal] or not indexed[streamed[ordinal].index]
+          item = streamed[ordinal]
         end
+        if not (item and item.text) or item.matched then
+          row, appended = append_assistant(bufnr, block.phase, text), true
+        else
+          if appended or item.order < order then stream.differs = true end
+          item.matched, order = true, item.order
+          if item.phase ~= block.phase then set_item_phase(bufnr, item, block.phase) end
+          if text ~= item.text and vim.startswith(text, item.text) then
+            local rest = text:sub(#item.text + 1)
+            if not extend_item(bufnr, item, rest) then
+              item.phase = block.phase
+              open_item(bufnr, item, rest)
+            end
+          end
+          if item.text ~= text then stream.differs = true end
+          text, row = item.text, item_row(bufnr, item)
+        end
+        rendered_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+        if not evidence.declaration_only(vim.split(text, "\n", { plain = true })) then has_text = true end
+        local finished = resp.complete ~= false and (resp.stop_reason == "end_turn" or resp.stop_reason == "tool_use")
+        if finished and row then declaration_count = evidence.bind(bufnr, sources, row + 1, declaration_count) end
       elseif block.type == "tool_use" then
         local bounded, reason = preflight_tool_input(block.input or {})
         if not bounded then
@@ -1278,8 +1324,15 @@ local function run_turns(bufnr, ctx, run)
         tool_blocks[#tool_blocks + 1] = block
       end
     end
+    for _, item in ipairs(streamed) do
+      if not item.matched then
+        stream.differs = true
+        if not evidence.declaration_only(vim.split(item.text, "\n", { plain = true })) then has_text = true end
+      end
+    end
+    vim.api.nvim_buf_clear_namespace(bufnr, stream_ns, 0, -1)
     if run.reasoning_commit then
-      if ordered and original_history and not management.enabled(bufnr) and not management.has_pending(bufnr) then
+      if original_history and not management.enabled(bufnr) and not management.has_pending(bufnr) then
         run.reasoning_commit()
       else
         run.reasoning = nil
@@ -1424,10 +1477,8 @@ local function run_turns(bufnr, ctx, run)
       -- A turn that ran tools THIS turn is not silent — it did visible work,
       -- even if the model reported end_turn without prose. Only a turn with no
       -- tool calls AND no visible text is the "returns silence" symptom.
-      local has_text = stream and stream.visible or false
       for _, block in ipairs(resp.content or {}) do
-        local t = (block.type == "text" and not (stream and stream.emitted) and block.text)
-          or ((block.type == "thinking" or block.type == "redacted_thinking") and block.thinking)
+        local t = (block.type == "thinking" or block.type == "redacted_thinking") and block.thinking
         if type(t) == "string" and t:match("%S") then
           has_text = true
           break
@@ -1462,10 +1513,10 @@ local function run_turns(bufnr, ctx, run)
       elseif not drain_steering(bufnr) then
         -- A steering message typed while the model streamed its final answer
         -- still gets acted on: drain, and if anything arrived, keep looping.
-        if ordered and resp.complete == true and resp.stop_reason == "end_turn" and resp.commentary_only == true
+        if not stream.differs and resp.complete == true and resp.stop_reason == "end_turn" and resp.progress_only == true
           and original_history and rendered_tick == vim.api.nvim_buf_get_changedtick(bufnr)
-          and n_calls == 0 and not image_request and route_current(resp.phase_route) then
-          continuation = { tick = vim.api.nvim_buf_get_changedtick(bufnr), route = resp.phase_route }
+          and n_calls == 0 and not image_request and route_current(resp.continue_route) then
+          continuation = { tick = vim.api.nvim_buf_get_changedtick(bufnr), route = resp.continue_route }
         else
           return "ok"
         end
@@ -1543,8 +1594,9 @@ function M.start(bufnr, opts)
 
   local co = coroutine.create(function()
     local ok, ret = pcall(run_turns, bufnr, ctx, run)
+    pcall(vim.api.nvim_buf_clear_namespace, bufnr, stream_ns, 0, -1)
     if run.image then run.image.revoke(); run.image = nil end
-    flush_emissions(bufnr, run, true)
+    flush_emissions(bufnr, run)
     run.done = true
     finish_family(run)
     owned_contexts[ctx] = nil

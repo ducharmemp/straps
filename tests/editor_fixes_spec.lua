@@ -2,7 +2,9 @@
 -- position encoding, async format, write-path concurrency checks, rollback on
 -- failed move/delete, tags fallback, diagnostic ranges, read_symbol cap,
 -- show_diff/show_buffer window reuse, delete_file window/buffer handling,
--- move_files/delete_files/read_findings stopping when cancelled while files load.
+-- move_files/delete_files/read_findings stopping when cancelled while files load,
+-- and move_files/delete_files refusing sources, destinations or buffers that
+-- changed while files load.
 --   busted tests/editor_fixes_spec.lua
 -- An in-process fake LSP server (vim.lsp.start with a cmd function) records
 -- requests and answers from per-method handlers.
@@ -659,27 +661,12 @@ end
 local function cancel_after_load(path)
   local cancelled = false
   local group = vim.api.nvim_create_augroup("cancel_after_load", {})
-  finally(function() vim.api.nvim_del_augroup_by_id(group) end)
+  local quiet_groups = require("straps").config.quiet_load_groups
+  require("straps").config.quiet_load_groups = { "cancel_after_load" }
+  finally(function() require("straps").config.quiet_load_groups = quiet_groups; vim.api.nvim_del_augroup_by_id(group) end)
   vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = path, once = true,
     callback = function() cancelled = true end })
   return { cancelled = function() return cancelled end }
-end
-
-for _, name in ipairs({ "move_files", "delete_files" }) do
-  it(name .. " cancelled while files load changes nothing", function()
-    yield_every_step()
-    local base = work .. "/cancel-" .. name
-    local first, second = base .. "-a", base .. "-b"
-    write(first, "first\n"); write(second, "second\n")
-    local _, err = call(name, name == "move_files"
-      and { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } }
-      or { paths = { first, second } }, cancel_after_load(first))
-    assert.are.equal(name .. ": cancelled before any change", err)
-    assert.are.equal(-1, vim.fn.bufnr(second), "loaded a file after the cancel")
-    assert.are.equal("first", disk(first))
-    assert.are.equal("second", disk(second))
-    assert.are.equal(0, vim.fn.filereadable(first .. "-new"))
-  end)
 end
 
 it("delete_files refuses a file whose buffer was closed during the server request", function()
@@ -694,7 +681,7 @@ it("delete_files refuses a file whose buffer was closed during the server reques
     return nil
   end
   local _, err = call("delete_files", { paths = { first, second } })
-  assert.are.equal("delete_files: " .. vim.fn.fnamemodify(second, ":~:.") .. " was closed before the change; nothing changed", err)
+  assert.are.equal("delete_files: " .. vim.fn.fnamemodify(second, ":~:.") .. " was closed before the change; nothing deleted; call delete_files again", err)
   assert.are.equal("first", disk(first))
   assert.are.equal("second", disk(second))
 end)
@@ -708,7 +695,7 @@ it("read_findings cancelled while files load returns what it read and names the 
   assert(not err, tostring(err))
   assert(out:find("alpha", 1, true), out)
   assert(not out:find("beta", 1, true), out)
-  assert(out:find("[read stopped (cancelled); not read: " .. second .. "]", 1, true), out)
+  assert(out:find("[read stopped (cancelled); not read: " .. vim.fn.fnamemodify(second, ":~:.") .. "]", 1, true), out)
 end)
 
 for _, name in ipairs({ "move_files", "delete_files" }) do
@@ -730,56 +717,136 @@ for _, name in ipairs({ "move_files", "delete_files" }) do
   end)
 end
 
-local function wipe_loaded_sources(paths, which)
-  local findings = require("straps.findings")
-  local saved = findings.slice_ms
-  findings.slice_ms = 1e9
-  finally(function() findings.slice_ms = saved end)
-  local calls = 0
+local function wipe_after_last_load(paths, which)
+  local loaded, done = false, false
+  local group = vim.api.nvim_create_augroup("wipe_after_last_load", {})
+  local quiet_groups = require("straps").config.quiet_load_groups
+  require("straps").config.quiet_load_groups = { "wipe_after_last_load" }
+  finally(function() require("straps").config.quiet_load_groups = quiet_groups; vim.api.nvim_del_augroup_by_id(group) end)
+  vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = paths[#paths], once = true,
+    callback = function() loaded = true end })
   return { cancelled = function()
-    calls = calls + 1
-    if calls ~= #paths then return false end
+    if done or not loaded then return false end
+    done = true
     for _, i in ipairs(which) do vim.api.nvim_buf_delete(vim.fn.bufnr(paths[i]), { force = true }) end
-    for _, i in ipairs(which) do vim.cmd("silent! bwipeout! " .. vim.fn.bufnr(paths[i])) end
     return false
   end }
 end
 
-it("move_files sends the server request through a file whose buffer is still open", function()
-  local base = work .. "/first-valid"
+it("move_files asks the server and moves every file when the source buffers are wiped while files load", function()
+  local base = work .. "/wiped-sources"
   local first, second = base .. "-a", base .. "-b"
   write(first, "first\n"); write(second, "second\n")
-  local a, b = load(first), load(second)
-  set_ft(a, "firstvalid"); set_ft(b, "firstvalid")
-  attach(a); attach(b)
+  attach(load(first))
   local requests = 0
   server.handlers["workspace/willRenameFiles"] = function()
     requests = requests + 1
     return nil
   end
   local out, err = call("move_files", { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } },
-    wipe_loaded_sources({ first, second }, { 1 }))
+    wipe_after_last_load({ first, second }, { 1, 2 }))
   assert(not err, tostring(err))
   assert.are.equal(1, requests)
-  assert(not out:find("request failed", 1, true), out)
+  assert(not out:find("FAILED", 1, true), out)
+  assert.are.equal("first", disk(first .. "-new"))
   assert.are.equal("second", disk(second .. "-new"))
 end)
 
-it("move_files notes a skipped server request when every file's buffer was closed", function()
-  local base = work .. "/all-closed"
-  local first, second = base .. "-a", base .. "-b"
-  write(first, "first\n"); write(second, "second\n")
-  local a, b = load(first), load(second)
-  set_ft(a, "allclosed"); set_ft(b, "allclosed")
-  attach(a); attach(b)
-  local requests = 0
-  server.handlers["workspace/willRenameFiles"] = function()
-    requests = requests + 1
-    return nil
-  end
-  local out, err = call("move_files", { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } },
-    wipe_loaded_sources({ first, second }, { 1, 2 }))
-  assert(not err, tostring(err))
-  assert.are.equal(0, requests)
-  assert(out:find("willRenameFiles request failed: every file's buffer was closed (moved anyway)", 1, true), out)
-end)
+for _, name in ipairs({ "move_files", "delete_files" }) do
+  it(name .. " stops loading when cancelled while a file loads and the pacer does not yield", function()
+    local findings = require("straps.findings")
+    local saved = findings.slice_ms
+    findings.slice_ms = 1e9
+    finally(function() findings.slice_ms = saved end)
+    local base = work .. "/cancel-noyield-" .. name
+    local first, second = base .. "-a", base .. "-b"
+    write(first, "first\n"); write(second, "second\n")
+    local _, err = call(name, name == "move_files"
+      and { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } }
+      or { paths = { first, second } }, cancel_after_load(first))
+    assert.are.equal(name .. ": cancelled before any change", err)
+    assert.are.equal(-1, vim.fn.bufnr(second), "loaded a file after the cancel")
+    assert.are.equal("first", disk(first))
+  end)
+
+  it(name .. " stops loading when cancelled during the pacer's yield", function()
+    yield_every_step()
+    local base = work .. "/cancel-inyield-" .. name
+    local first, second = base .. "-a", base .. "-b"
+    write(first, "first\n"); write(second, "second\n")
+    local cancelled, loaded = false, false
+    local group = vim.api.nvim_create_augroup("cancel_in_yield", {})
+    local quiet_groups = require("straps").config.quiet_load_groups
+    require("straps").config.quiet_load_groups = { "cancel_in_yield" }
+    vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = first, once = true,
+      callback = function() loaded = true end })
+    local findings = require("straps.findings")
+    local next_pace = findings.pacer
+    findings.pacer = function(ctx)
+      local pace, yields = next_pace(ctx)
+      return function()
+        if loaded then
+          vim.defer_fn(function() cancelled = true end, 0)
+        end
+        return pace()
+      end, yields
+    end
+    finally(function()
+      findings.pacer = next_pace
+      require("straps").config.quiet_load_groups = quiet_groups
+      vim.api.nvim_del_augroup_by_id(group)
+    end)
+    local _, err = call(name, name == "move_files"
+      and { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } }
+      or { paths = { first, second } }, { cancelled = function() return cancelled end })
+    assert.are.equal(name .. ": cancelled before any change", err)
+    assert.are.equal(-1, vim.fn.bufnr(second), "loaded a file after the cancel")
+    assert.are.equal("first", disk(first))
+  end)
+end
+
+for _, change in ipairs({ "removed", "created" }) do
+  it("move_files refuses a " .. (change == "removed" and "source" or "destination") .. " " .. change .. " while files load", function()
+    yield_every_step()
+    local base = work .. "/recheck-" .. change
+    local first, second = base .. "-a", base .. "-b"
+    write(first, "first\n"); write(second, "second\n")
+    local group = vim.api.nvim_create_augroup("move_recheck", {})
+    local quiet_groups = require("straps").config.quiet_load_groups
+    require("straps").config.quiet_load_groups = { "move_recheck" }
+    finally(function() require("straps").config.quiet_load_groups = quiet_groups; vim.api.nvim_del_augroup_by_id(group) end)
+    vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = first, once = true, callback = function()
+      vim.schedule(function()
+        if change == "removed" then os.remove(first) else write(second .. "-new", "other\n") end
+      end)
+    end })
+    local _, err = call("move_files", { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } })
+    local target = change == "removed" and first or second .. "-new"
+    assert.are.equal(("move_files: %s was %s while files loaded; nothing moved; check the batch and call move_files again"):format(vim.fn.fnamemodify(target, ":~:."), change), err)
+    assert.are.equal("second", disk(second))
+    assert.are.equal(0, vim.fn.filereadable(first .. "-new"))
+  end)
+end
+
+for _, name in ipairs({ "move_files", "delete_files" }) do
+  it(name .. " names a later file removed while an earlier one loads", function()
+    yield_every_step()
+    local base = work .. "/removed-later-" .. name
+    local first, second = base .. "-a", base .. "-b"
+    write(first, "first\n"); write(second, "second\n")
+    local group = vim.api.nvim_create_augroup("removed_later", {})
+    local quiet_groups = require("straps").config.quiet_load_groups
+    require("straps").config.quiet_load_groups = { "removed_later" }
+    finally(function() require("straps").config.quiet_load_groups = quiet_groups; vim.api.nvim_del_augroup_by_id(group) end)
+    vim.api.nvim_create_autocmd("BufReadPost", { group = group, pattern = first, once = true,
+      callback = function() vim.schedule(function() os.remove(second) end) end })
+    local _, err = call(name, name == "move_files"
+      and { moves = { { from = first, to = first .. "-new" }, { from = second, to = second .. "-new" } } }
+      or { paths = { first, second } })
+    assert.are.equal(("%s: %s was removed while files loaded; nothing %s")
+      :format(name, vim.fn.fnamemodify(second, ":~:."), name == "move_files" and "moved; check the batch and call move_files again"
+        or "deleted; check the paths and call delete_files again"), err)
+    assert.are.equal("first", disk(first))
+    assert.are.equal(0, vim.fn.filereadable(first .. "-new"))
+  end)
+end

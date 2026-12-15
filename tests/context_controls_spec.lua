@@ -358,3 +358,25 @@ it("checks durable disk identity before adoption and records persistence success
   check(vim.deep_equal(content(nextbuf), vim.fn.readfile(vim.api.nvim_buf_get_name(nextbuf))))
   check(vim.b[nextbuf].straps_context_compaction.status == "applied")
 end)
+it("counts the evidence prompt that every request carries", function()
+  local account = registry.get("fn.context_budget")
+  registry.define({ name = "fn.context_budget", kind = "fn", source = [[return function(req,ctx)
+    _G.controls_systems = _G.controls_systems or {}
+    table.insert(_G.controls_systems, vim.inspect(req))
+    return require('straps.context_management').account(req,ctx)
+  end]] })
+  finally(function()
+    registry.define(account)
+    _G.controls_systems = nil
+  end)
+  local b, c = fixture()
+  _G.controls_systems = {}
+  preview(b, c)
+  local systems = _G.controls_systems
+  check(#systems > 0)
+  local marker = require("straps.evidence").prompt:match("^[^\n]+"):sub(1, 60)
+  for _, prepared in ipairs(systems) do
+    local base, prompt = prepared:find("instructions\\n\\n", 1, true), prepared:find(marker, 1, true)
+    check(base ~= nil and prompt ~= nil and base < prompt)
+  end
+end)

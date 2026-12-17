@@ -256,7 +256,7 @@ local function fake_reply(body)
 end
 if offline then
   vim.system = function(argv, opts, done)
-    assert(argv[1] == "curl", "offline transport refuses every non-curl process")
+    assert(argv[1] == vim.fn.exepath("curl"), "offline transport refuses every non-curl process")
     if not opts.stdout then
       if argv[#argv] == "spawn-unknown" then error("raw-spawn-sentinel") end
       vim.schedule(function()
@@ -289,7 +289,7 @@ if offline then
   end
 end
 local function generation_transport(argv, route)
-  if argv[1] ~= "curl" then return false end
+  if argv[1] ~= vim.fn.exepath("curl") then return false end
   local url, method
   for i, item in ipairs(argv) do
     if item == "-X" or item == "--request" then method = argv[i + 1] end

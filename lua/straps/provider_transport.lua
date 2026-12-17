@@ -4,6 +4,7 @@ local key_vars = { "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLAMACPP_API_KEY", "L
 
 function M.system(argv, opts, on_exit, system)
   opts = vim.tbl_extend("force", {}, opts or {})
+  local inherited = not opts.clear_env and not (opts.env and opts.env.PATH)
   local env = opts.clear_env and vim.tbl_extend("force", {}, opts.env or {}) or vim.tbl_extend("force", vim.fn.environ(), opts.env or {})
   for _, name in ipairs(key_vars) do env[name] = nil end
   opts.clear_env, opts.env = true, env
@@ -21,6 +22,9 @@ function M.system(argv, opts, on_exit, system)
       i = i + 1
     end
   end
+  if inherited and not command[1]:find("[/\\]") then
+    command[1] = require("straps.executable")(command[1], opts.cwd)
+  end
   local path
   local function cleanup()
     if path then uv.fs_unlink(path); path = nil end
@@ -35,7 +39,7 @@ function M.system(argv, opts, on_exit, system)
     if written ~= #data or not closed then cleanup(); error("provider transport: could not write private headers", 0) end
     vim.list_extend(command, { "--header", "@" .. path })
   end
-  if command[1]:match("curl$") and command[2] ~= "-q" then table.insert(command, 2, "-q") end
+  if argv[1]:match("curl$") and command[2] ~= "-q" then table.insert(command, 2, "-q") end
   local callback = on_exit and function(result)
     cleanup()
     on_exit(result)

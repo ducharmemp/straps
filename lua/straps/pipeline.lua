@@ -223,7 +223,7 @@ function M.run_command(cmd, stdin, ctx, opts)
     dst[#dst + 1] = chunk
   end
   local res = ctx.await(function(resolve)
-    local ok_spawn, spawned = pcall(vim.system, { "bash", "-lc", cmd }, {
+    local ok_spawn, spawned = pcall(vim.system, { require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd }, {
       cwd = vim.fn.getcwd(-1, -1),
       detach = true,
       stdin = stdin or false,

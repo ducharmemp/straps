@@ -114,12 +114,13 @@ local function bounded(argv, limit, done)
 end
 
 local function wayland_region(bufnr, done, valid)
-  if not vim.env.WAYLAND_DISPLAY or vim.fn.executable("slurp") ~= 1 or vim.fn.executable("grim") ~= 1 then
+  local slurp, grim = vim.fn.exepath("slurp"), vim.fn.exepath("grim")
+  if not vim.env.WAYLAND_DISPLAY or slurp == "" or grim == "" then
     return done(nil, "Desktop region capture requires Wayland, slurp and grim")
   end
   if not can_launch(bufnr, valid) then return done(nil, "Capture session changed") end
   local stopped, cancel
-  cancel = bounded({ "slurp", "-f", "%x,%y %wx%h" }, 128, function(output)
+  cancel = bounded({ slurp, "-f", "%x,%y %wx%h" }, 128, function(output)
     if stopped then return end
     local geom = output and output:match("^(%-?%d+,%-?%d+ %d+x%d+)\n?$")
     local w, h
@@ -130,7 +131,7 @@ local function wayland_region(bufnr, done, valid)
     if not can_launch(bufnr, valid) then
       return done(nil, "Capture session changed")
     end
-    cancel = bounded({ "grim", "-s", "1", "-g", geom, "-t", "png", "-" }, png.MAX_BYTES, function(bytes)
+    cancel = bounded({ grim, "-s", "1", "-g", geom, "-t", "png", "-" }, png.MAX_BYTES, function(bytes)
       if stopped then return end
       local info = bytes and png.inspect(bytes)
       if not info or info.width ~= w or info.height ~= h then return done(nil, "Region capture failed") end

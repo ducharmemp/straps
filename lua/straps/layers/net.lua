@@ -94,12 +94,13 @@ return function(input, ctx)
   end
   local ok_url, url_err = check_url(url)
   if not ok_url then error(url_err, 0) end
-  if vim.fn.executable("curl") ~= 1 then
+  local curl = vim.fn.exepath("curl")
+  if curl == "" then
     error("fetch_url: curl is not executable", 0)
   end
   local max_bytes = math.min(math.max(tonumber(input.max_bytes) or 200000, 1), 1000000)
   local timeout_ms = tonumber(input.timeout_ms) or 10000
-  local cmd = { "curl", "--disable", "--silent", "--show-error", "--include", "--max-time", tostring(math.ceil(timeout_ms / 1000)) }
+  local cmd = { curl, "--disable", "--silent", "--show-error", "--include", "--max-time", tostring(math.ceil(timeout_ms / 1000)) }
   -- Curl cannot re-run our DNS policy before each redirect connection. Keep
   -- redirects manual so every destination gets a fresh confirmed, checked call.
   if input.follow_redirects then

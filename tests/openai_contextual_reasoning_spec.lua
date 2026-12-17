@@ -18,7 +18,7 @@ it('omits the first contextual response’s encrypted item on the next contextua
   buf = state.new_session()
   local requests = {}
   vim.system = function(cmd, opts, done)
-    if cmd[1] ~= 'curl' then return orig(cmd, opts, done) end
+    if cmd[1] ~= vim.fn.exepath('curl') then return orig(cmd, opts, done) end
     requests[#requests + 1] = vim.json.decode(opts.stdin)
     local event = { type = 'response.completed', response = { status = 'completed', output = {
       { type = 'reasoning', encrypted_content = 'opaque-private' },

@@ -56,7 +56,7 @@ local function exercise(during_summary, empty_queue_during_summary)
   local system = vim.system
   local ok, err = pcall(function()
     vim.system = function(argv, opts, done)
-      assert.equals('curl', argv[1])
+      assert.equals(vim.fn.exepath('curl'), argv[1])
       local body = vim.json.decode(opts.stdin)
       local is_summary = #(body.tools or {}) == 0
       calls[#calls + 1] = is_summary and 'summary' or 'main'

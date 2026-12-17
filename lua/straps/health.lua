@@ -48,7 +48,7 @@ local function check_curl()
   local exe = vim.fn.exepath("curl")
   if exe ~= "" then
     local out = try(function()
-      return vim.system({ "curl", "--version" }, { text = true }):wait(2000).stdout
+      return vim.system({ exe, "--version" }, { text = true }):wait(2000).stdout
     end)
     local first = out and vim.split(out or "", "\n")[1] or nil
     health.ok("curl: " .. exe .. (first and ("  (" .. first .. ")") or ""))

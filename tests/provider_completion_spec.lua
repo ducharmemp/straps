@@ -14,7 +14,7 @@ local function invoke(backend, events, cancel, exit_code, setup)
   local cancelled = false
   local calls, wire = 0, nil
   vim.system = function(argv, opts, done)
-    assert.equals("curl", argv[1])
+    assert.equals(vim.fn.exepath("curl"), argv[1])
     calls, wire = calls + 1, opts.stdin
     vim.schedule(function()
       for _, event in ipairs(events) do

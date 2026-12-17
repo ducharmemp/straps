@@ -352,19 +352,19 @@ end
 
 for _, engine in ipairs({ "rg", "regex" }) do
   it("grep_sessions (" .. engine .. "): no hits warns and keeps the quickfix list", function()
-    if engine == "rg" and vim.fn.executable("rg") == 0 then return pending("rg not installed") end
+    if engine == "rg" and vim.fn.exepath("rg") == "" then return pending("rg not installed") end
     with_ui(function(ui)
       with_search_dir(ui, function()
-        local real_exec = vim.fn.executable
+        local real_exec = vim.fn.exepath
         if engine == "regex" then
-          vim.fn.executable = function(x) if x == "rg" then return 0 end return real_exec(x) end
+          vim.fn.exepath = function(x) if x == "rg" then return "" end return real_exec(x) end
         end
         vim.fn.setqflist({}, " ", { title = "keep me", items = { { filename = "a", lnum = 1, text = "x" } } })
         local nr = vim.fn.getqflist({ nr = 0 }).nr
         local notes = capture_notify(function()
           assert.are.equal(0, grep_wait(ui, "no-such-needle-qq"))
         end)
-        vim.fn.executable = real_exec
+        vim.fn.exepath = real_exec
         assert.are.equal(nr, vim.fn.getqflist({ nr = 0 }).nr)
         assert.are.equal("keep me", vim.fn.getqflist({ title = 0 }).title)
         assert.are.equal(vim.log.levels.WARN, notes[#notes].level)
@@ -373,17 +373,17 @@ for _, engine in ipairs({ "rg", "regex" }) do
   end)
 
   it("grep_sessions (" .. engine .. "): an invalid pattern is an ERROR, not 'no matches'", function()
-    if engine == "rg" and vim.fn.executable("rg") == 0 then return pending("rg not installed") end
+    if engine == "rg" and vim.fn.exepath("rg") == "" then return pending("rg not installed") end
     with_ui(function(ui)
       with_search_dir(ui, function()
-        local real_exec = vim.fn.executable
+        local real_exec = vim.fn.exepath
         if engine == "regex" then
-          vim.fn.executable = function(x) if x == "rg" then return 0 end return real_exec(x) end
+          vim.fn.exepath = function(x) if x == "rg" then return "" end return real_exec(x) end
         end
         local notes = capture_notify(function()
           assert.are.equal(0, grep_wait(ui, engine == "rg" and "(" or "\\("))
         end)
-        vim.fn.executable = real_exec
+        vim.fn.exepath = real_exec
         assert(#notes >= 1, "no notify for an invalid pattern")
         assert.are.equal(vim.log.levels.ERROR, notes[1].level)
         for _, n in ipairs(notes) do

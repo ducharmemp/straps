@@ -1,7 +1,7 @@
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
 local capture
 local uv = vim.uv
-local system, exe, wayland = vim.system, vim.fn.executable, vim.env.WAYLAND_DISPLAY
+local system, exe, wayland = vim.system, vim.fn.exepath, vim.env.WAYLAND_DISPLAY
 local uname, tmpdir, defer = uv.os_uname, uv.os_tmpdir, vim.defer_fn
 local lstat, delete, echo = uv.fs_lstat, vim.fn.delete, vim.api.nvim_echo
 local png = vim.base64.decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPoYPgPAAKbAYjX0i0PAAAAAElFTkSuQmCC')
@@ -27,10 +27,10 @@ it('passes only parsed selected geometry to grim and bounds its stdout', functio
   local buf = registered_capture('Linux')
   local selection, output, calls, killed, code
   vim.env.WAYLAND_DISPLAY = 'fixture'
-  vim.fn.executable = function() return 1 end
+  vim.fn.exepath = function(name) return "/bin/" .. name end
   vim.system = function(argv, opts, finish)
     calls[#calls + 1] = argv
-    vim.schedule(function() opts.stdout(nil, argv[1] == 'slurp' and selection or output); finish({code = code}) end)
+    vim.schedule(function() opts.stdout(nil, argv[1] == '/bin/slurp' and selection or output); finish({code = code}) end)
     return { kill = function() killed = true end }
   end
   local function run(geometry, image, exit)
@@ -44,7 +44,7 @@ it('passes only parsed selected geometry to grim and bounds its stdout', functio
   check(run('0,0 1x1; id', png) == nil and #calls == 1, 'accepted non-geometry output')
   check(run('0,0 8192x8192', png) == nil and #calls == 1, 'accepted excessive region')
   local result = run('-1,2 1x1\n', png)
-  check(vim.deep_equal(calls[2], {'grim','-s','1','-g','-1,2 1x1','-t','png','-'}), 'wrong capture argv')
+  check(vim.deep_equal(calls[2], {'/bin/grim','-s','1','-g','-1,2 1x1','-t','png','-'}), 'wrong capture argv')
   check(result == png, 'did not return selected PNG')
   check(run('0,0 2x2', png) == nil, 'accepted wrong image dimensions')
   check(run('0,0 1x1', ('x'):rep(4194305)) == nil and killed, 'failed to bound output')
@@ -68,7 +68,7 @@ local function mac_fixture()
   uv.os_tmpdir = function() return root end
   uv.os_uname = function() return { sysname = 'Darwin' } end
   vim.env.WAYLAND_DISPLAY = 'fixture'
-  vim.fn.executable = function() return 1 end
+  vim.fn.exepath = function(name) return "/bin/" .. name end
   local f = { count = 0 }
   vim.system = function(argv, opts, finish)
     f.count, f.argv, f.opts, f.finish = f.count + 1, argv, opts, finish
@@ -269,9 +269,9 @@ it('registers the selected region with the real core consent path', function()
   vim.fn.confirm = function(text) prompt = text; return 1 end
   uv.os_uname = function() return { sysname = 'Linux' } end
   vim.env.WAYLAND_DISPLAY = 'fixture'
-  vim.fn.executable = function() return 1 end
+  vim.fn.exepath = function(name) return "/bin/" .. name end
   vim.system = function(argv, opts, finish)
-    vim.schedule(function() opts.stdout(nil, argv[1] == 'slurp' and '-3,2 1x1' or png); finish({code = 0}) end)
+    vim.schedule(function() opts.stdout(nil, argv[1] == '/bin/slurp' and '-3,2 1x1' or png); finish({code = 0}) end)
     return {kill = function() end}
   end
   vim.cmd.StrapsCaptureRegion()
@@ -306,7 +306,7 @@ it('registers the selected region with the real core consent path', function()
   vim.fn.delete = delete
 end)
 after_each(function()
-  vim.system, vim.fn.executable, vim.env.WAYLAND_DISPLAY = system, exe, wayland
+  vim.system, vim.fn.exepath, vim.env.WAYLAND_DISPLAY = system, exe, wayland
   uv.os_uname, uv.os_tmpdir, vim.defer_fn = uname, tmpdir, defer
   uv.fs_lstat, vim.fn.delete, vim.api.nvim_echo = lstat, delete, echo
   package.loaded['straps.images'] = previous

@@ -26,7 +26,7 @@ local function invoke(backend, attempts, options)
   vim.b[buf].straps_context_management = options.override
   vim.defer_fn = function(callback) vim.schedule(callback) end
   vim.system = function(argv, opts, done)
-    assert.equals("curl", argv[1])
+    assert.equals(vim.fn.exepath("curl"), argv[1])
     calls = calls + 1
     local attempt = assert(attempts[calls], "unexpected transport attempt")
     vim.schedule(function()

@@ -3350,6 +3350,7 @@ that as the error) and when the data dir is unwritable.
 Sections:
 
 - nvim version (>= 0.11) and dependencies (curl required, ripgrep optional).
+  Straps uses `exepath()` at launch for programs on Neovim’s PATH. Explicit paths and child PATH overrides take precedence.
 - API key, one check driven by the active provider's slot. It shows the
   redacted base URL. It reports problems with the stored key through a pcall of
   `fn.api_key_store`: a raised mode, read or content error, a non-file at the

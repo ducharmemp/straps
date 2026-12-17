@@ -1310,8 +1310,9 @@ function M.grep_sessions(pattern, on_done)
     done(#items)
   end
 
-  if vim.fn.executable("rg") == 1 then
-    vim.system({ "rg", "--vimgrep", "--no-heading", "--color=never", "--", pattern, unpack(files) },
+  local rg = vim.fn.exepath("rg")
+  if rg ~= "" then
+    vim.system({ rg, "--vimgrep", "--no-heading", "--color=never", "--", pattern, unpack(files) },
       { text = true }, vim.schedule_wrap(function(res)
         if res.code > 1 then
           notify_err("straps: :StrapsSearch: rg exited " .. res.code .. ": " .. vim.trim(res.stderr or ""))

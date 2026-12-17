@@ -153,7 +153,7 @@ return function(input, ctx)
   local res = ctx.await(function(resolve)
     local ok_spawn, spawned = pcall(function()
       return vim.system(
-        { "bash", "-lc", cmd },
+        { require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd },
         {
           text = true,
           cwd = vim.fn.getcwd(-1, -1),
@@ -291,12 +291,12 @@ return function(input, ctx)
   local job = 0
   local cwd = vim.fn.getcwd(-1, -1)
   vim.api.nvim_buf_call(term_buf, function()
-    local okj, j = pcall(vim.fn.jobstart, { "bash", "-lc", cmd },
+    local okj, j = pcall(vim.fn.jobstart, { require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd },
       { term = true, cwd = cwd, width = vim.o.columns, height = 15, on_exit = on_exit })
     if okj and type(j) == "number" and j > 0 then
       job = j
     else
-      local okt, t = pcall(vim.fn.termopen, { "bash", "-lc", cmd }, { cwd = cwd, on_exit = on_exit })
+      local okt, t = pcall(vim.fn.termopen, { require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd }, { cwd = cwd, on_exit = on_exit })
       if okt and type(t) == "number" and t > 0 then job = t end
     end
   end)
@@ -548,7 +548,7 @@ return function(input, ctx)
   end
   local res = ctx.await(function(resolve)
     local ok_spawn, spawned = pcall(vim.system,
-      { "bash", "-lc", cmd },
+      { require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd },
       {
         text = true,
         detach = true,

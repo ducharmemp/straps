@@ -118,6 +118,8 @@ The Nix package includes the compiled tree-sitter parser and the JSON parser,
 and the module adds `curl` and ripgrep to the Neovim environment. The flake
 also exports `packages.<system>.tree-sitter-straps`.
 
+Straps looks up programs on Neovim’s $PATH at launch, not at startup.
+
 To try Straps without changing your configuration, run: >sh
     nix run github:ducharmemp/straps#trynix
 <

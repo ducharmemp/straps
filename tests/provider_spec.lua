@@ -962,7 +962,7 @@ printf 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
   local real_system = vim.system
   spawn_raised = 0
   vim.system = function(argv, ...)
-    if argv[1] == "curl" and spawn_raised == 0 then
+    if argv[1] == vim.fn.exepath("curl") and spawn_raised == 0 then
       spawn_raised = 1
       error("EAGAIN: resource temporarily unavailable")
     end

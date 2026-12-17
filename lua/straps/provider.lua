@@ -3968,9 +3968,10 @@ return function()
     elseif git then
       local cache = require("straps.provider").git_status_cache
       local known = cache[cwd]
+      local git_path = require("straps.executable")("git", cwd)
       local commands = {
-        branch = { "git", "rev-parse", "--abbrev-ref", "HEAD" },
-        status = { "git", "status", "--porcelain" },
+        branch = { git_path, "rev-parse", "--abbrev-ref", "HEAD" },
+        status = { git_path, "status", "--porcelain" },
       }
       local function value(res)
         if type(res) == "table" and res.code == 0 then return res.stdout or "" end

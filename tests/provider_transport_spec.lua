@@ -90,6 +90,19 @@ for _, mode in ipairs({ "spawn", "kill", "wait" }) do
   end)
 end
 
+it("resolves inherited programs without overriding child lookup or explicit paths", function()
+  local function launch(name, opts)
+    local executable
+    transport.system({ name }, opts, nil, function(cmd) executable = cmd[1]; return {} end)
+    return executable
+  end
+  assert(launch("curl") == vim.fn.exepath("curl"))
+  assert(launch("gzip") == vim.fn.exepath("gzip"))
+  assert(launch("curl", { env = { PATH = "/custom" } }) == "curl")
+  assert(launch("curl", { clear_env = true }) == "curl")
+  assert(launch("./curl") == "./curl")
+end)
+
 it("rejects authentication header injection before spawning", function()
   local started = false
   local ok = pcall(transport.system, { "curl", "-H", "Authorization: Bearer key\r\nInjected: yes" }, {}, nil,

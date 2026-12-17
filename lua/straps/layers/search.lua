@@ -290,9 +290,10 @@ return function(input, ctx)
   local release = registry.try_call("fn.subprocess_acquire", ctx,
     { tool = "grep", bufnr = ctx.bufnr, cmd = input.pattern }) or function() end
   local cmd
-  if vim.fn.executable("rg") == 1 then
+  local rg = vim.fn.exepath("rg")
+  if rg ~= "" then
     local ok_threads, threads = pcall(registry.try_call, "fn.subprocess_threads")
-    cmd = { "rg", "--line-number", "--with-filename", "--no-heading", "--color=never" }
+    cmd = { rg, "--line-number", "--with-filename", "--no-heading", "--color=never" }
     if ok_threads and type(threads) == "number" then
       cmd[#cmd + 1] = "--threads"
       cmd[#cmd + 1] = tostring(math.max(1, math.floor(threads)))
@@ -308,7 +309,7 @@ return function(input, ctx)
       cmd[#cmd + 1] = input.glob
     end
   else
-    cmd = { "grep", "-rnH" }
+    cmd = { require("straps.executable")("grep"), "-rnH" }
     if input.case_insensitive then cmd[#cmd + 1] = "-i" end
     if input.fixed_string then cmd[#cmd + 1] = "-F" end
     if context and context > 0 then

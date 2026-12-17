@@ -286,7 +286,7 @@ it("grep passes --threads from fn.subprocess_threads and still matches", functio
   local seen_argv
   local real_system = vim.system
   vim.system = function(argv, ...)
-    if argv[1] == "rg" then seen_argv = vim.deepcopy(argv) end
+    if argv[1] == vim.fn.exepath("rg") then seen_argv = vim.deepcopy(argv) end
     return real_system(argv, ...)
   end
   local h = start(function(ctx)
@@ -321,7 +321,7 @@ it("a vim.system that raises (EAGAIN) releases the slot and returns an error res
   define_limit(4)
   local real_system = vim.system
   vim.system = function(argv, ...)
-    if argv[1] == "bash" or argv[1] == "rg" or argv[1] == "grep" then error("EAGAIN: resource temporarily unavailable") end
+    if argv[1] == vim.fn.exepath("bash") or argv[1] == vim.fn.exepath("rg") or argv[1] == vim.fn.exepath("grep") then error("EAGAIN: resource temporarily unavailable") end
     return real_system(argv, ...)
   end
   local a = start(function(ctx) return registry.call("tool.bash", { command = "echo never" }, ctx) end)

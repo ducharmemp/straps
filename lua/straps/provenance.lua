@@ -2,10 +2,11 @@ local M = {}
 local api = vim.api
 local state = require("straps.state")
 
-function M.user_lines(text, original)
+function M.user_lines(text, original, has_data)
   local lines = vim.split(text, "\n", { plain = true })
   local marker = original and "%%[straps:user_original]%%" or "%%[straps:user_submitted]%%"
-  local out = { marker .. " " .. #lines .. " " .. vim.fn.sha256(text) }
+  local metadata = has_data and (#lines .. " " .. vim.fn.sha256(text)) or "editable"
+  local out = { marker .. " " .. metadata }
   for _, line in ipairs(lines) do out[#out + 1] = state.escape_line(line) end
   return out
 end
@@ -18,24 +19,40 @@ local function first_submission(blocks, replacing)
   return true
 end
 
+local function submission(bufnr, block, followed)
+  local start, stop = block.marker_lnum, block.last_lnum
+  local attrs = block.attrs
+  if not attrs.editable then
+    if not attrs.lines or attrs.lines < 1 or attrs.lines > stop - start then return nil end
+    stop = start + attrs.lines
+  end
+  local lines = api.nvim_buf_get_lines(bufnr, start, stop, false)
+  if attrs.editable and followed and lines[#lines] == "" then table.remove(lines) end
+  for i, line in ipairs(lines) do lines[i] = state.unescape_line(line) end
+  local text = table.concat(lines, "\n")
+  if not attrs.editable and vim.fn.sha256(text) ~= attrs.digest then return nil end
+  if text:find("%S") then return text end
+end
+
 function M.get(bufnr)
-  local result = { distinct = false }
-  for _, b in ipairs(state.list_blocks(bufnr)) do
-    local tag = b.attrs and b.attrs.submitted_human
-    if b.kind == "user" and (tag == "original" or tag == "latest") then
-      local n = b.attrs.lines
-      if not n or n < 1 or n > b.last_lnum - b.marker_lnum then return { distinct = false } end
-      local lines = api.nvim_buf_get_lines(bufnr, b.marker_lnum, b.marker_lnum + n, false)
-      for i, line in ipairs(lines) do lines[i] = state.unescape_line(line) end
-      local text = table.concat(lines, "\n")
-      if b.attrs.digest ~= vim.fn.sha256(text) then return { distinct = false } end
-      if tag == "original" then
-        if result.latest then return { distinct = false } end
-        result.original = text
-      end
-      result.distinct = result.latest ~= nil
-      result.latest = text
+  local blocks = state.list_blocks(bufnr)
+  local first, last
+  for i, block in ipairs(blocks) do
+    local tag = block.kind == "user" and block.attrs and block.attrs.submitted_human
+    if tag == "original" then
+      if last then return { distinct = false }, "unexpected original submission at line " .. block.marker_lnum end
+      first = i
     end
+    if tag then last = i end
+  end
+  local result = { distinct = first ~= nil and first ~= last }
+  if first then
+    result.original = submission(bufnr, blocks[first], first < #blocks)
+    if not result.original then return result, "invalid original submission at line " .. blocks[first].marker_lnum end
+  end
+  if last then
+    result.latest = first == last and result.original or submission(bufnr, blocks[last], last < #blocks)
+    if not result.latest then return result, "invalid latest submission at line " .. blocks[last].marker_lnum end
   end
   return result
 end
@@ -44,7 +61,7 @@ local function write(bufnr, text, replace, suffix)
   local blocks = state.block_texts(bufnr)
   local last = state.list_blocks(bufnr)[#blocks]
   local start = replace and last.marker_lnum - 1 or state.transcript_end(bufnr)
-  local lines = M.user_lines(text, first_submission(blocks, replace and #blocks))
+  local lines = M.user_lines(text, first_submission(blocks, replace and #blocks), suffix ~= nil)
   if suffix then
     for _, line in ipairs(vim.split(suffix, "\n", { plain = true })) do lines[#lines + 1] = state.escape_line(line) end
   end
@@ -72,7 +89,7 @@ function M.mark(bufnr, submitted)
     local instruction = table.concat(lines, "\n", 1, n)
     if submitted and submitted ~= instruction then return end
     local original = first_submission(blocks, #blocks)
-    local marker = M.user_lines(instruction, original)[1]
+    local marker = M.user_lines(instruction, original, n < #lines)[1]
     api.nvim_buf_set_lines(bufnr, last.marker_lnum - 1, last.marker_lnum, false, { marker })
     state.persist(bufnr)
     return

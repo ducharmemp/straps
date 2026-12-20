@@ -117,7 +117,7 @@ tool doc covers excising, and the core prompt's "# Tool use" covers small reads 
 
 Rollover
 
-When estimated input reaches 80% of the usable input allowance for the route and model, a file-backed session
+When estimated input reaches 90% of the usable input allowance for the route and model, a file-backed session
 continues in a new .straps file that starts from a "Historical handoff" summary. Straps skips the check when the
 allowance is unknown, or when fn.provider, the route's provider function or its request builder is redefined. The
 predecessor keeps the full transcript at its original path. The new file names that path in a user block:

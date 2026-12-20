@@ -494,7 +494,9 @@ local function match_marker(line)
   end
   if kind == "user_original" or kind == "user_submitted" then
     local count, digest = rest:match("^ (%d+) ([a-f0-9]+)$")
-    return "user", {submitted_human = kind == "user_original" and "original" or "latest", lines = tonumber(count), digest = digest}, nil
+    local tag = kind == "user_original" and "original" or "latest"
+    if rest == " editable" then return "user", { submitted_human = tag, editable = true }, nil end
+    return "user", { submitted_human = tag, lines = tonumber(count), digest = digest }, nil
   end
   local item = item_kinds[kind]
   if not item and not KINDS[kind] then
@@ -520,7 +522,7 @@ local function block_content(kind, attrs, lines, is_last)
   local first, last = 1, #lines
   if kind == "user" and attrs and attrs.lines then
     if not is_last and last > attrs.lines and lines[last] == "" then last = last - 1 end
-  elseif kind == "assistant" and attrs then
+  elseif attrs and (kind == "assistant" or attrs.editable) then
     if not is_last and lines[last] == "" then last = last - 1 end
   else
     while first <= last and lines[first]:match("^%s*$") do first = first + 1 end

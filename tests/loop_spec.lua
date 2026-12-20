@@ -592,6 +592,33 @@ end
   assert(ended, "run did not end after stop")
 end)
 
+local function start_check(label, actual, expected)
+  if vim.env.STRAPS_LOOP_START_COUNTERFACTUAL == label then expected = { counterfactual = label } end
+  assert(vim.deep_equal(actual, expected), label .. ": got " .. vim.inspect(actual))
+end
+
+it("start returns true once a run is admitted, and can_start names why a start is refused", function()
+  define("fn.provider", "fn", "test: awaits until released", [==[
+return function(req, ctx)
+  ctx.await(function(resolve) _G.straps_test_release = resolve end)
+  ctx.emit({ type = "text_delta", text = "hi" })
+  return { stop_reason = "end_turn", content = { { type = "text", text = "hi" } } }
+end
+]==])
+  local bufnr = new_session_with_prompt("say hi")
+  start_check("can-start-idle", { loop.can_start(bufnr) }, { true })
+  start_check("start-admitted", loop.start(bufnr), true)
+  start_check("can-start-running", { loop.can_start(bufnr) }, { false, "running" })
+  local orig = vim.notify
+  vim.notify = function() end
+  local refused = loop.start(bufnr)
+  vim.notify = orig
+  start_check("start-refused", refused, nil)
+  _G.straps_test_release()
+  wait_done(bufnr)
+  start_check("can-start-after", { loop.can_start(bufnr) }, { true })
+end)
+
 local function start_capturing_notify(bufnr)
   local notes, orig = {}, vim.notify
   vim.notify = function(msg, level) notes[#notes + 1] = { msg = msg, level = level } end

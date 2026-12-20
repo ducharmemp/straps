@@ -480,13 +480,14 @@ find the block, and the rest of the response goes into a new assistant block
 at the end of the transcript.
 
 The harness steers through |fn.session_notify|: a subagent completion notice
-reaches a busy parent this way, without the
-"steering queued" toast a message you typed produces. Each queued entry
-records its source: `user` (you), `harness` (a notice), or `agent`
-(`send_message`). Any queued entry ends a `spawn_wait` early, so a waiting
-agent reads it at once; `fanout` (|straps-fanout|) ignores queued entries, and
-the agent reads them after `fanout` returns. Steering you send, and any run
-you start, re-arms |watch_agent| wakes for that session.
+reaches a busy parent this way, without the "steering queued" toast a message
+you typed produces. Each queued entry records its source: `user` (you),
+`harness` (a notice), or `agent` (`send_message`). A message from the paired
+phone (|straps-api-delivery|) has source `user` and also carries
+`phone = true`. Any queued entry ends a `spawn_wait` early, so a waiting agent
+reads it at once; `fanout` (|straps-fanout|) ignores queued entries, and the
+agent reads them after `fanout` returns. Steering you send, and any run you
+start, re-arms |watch_agent| wakes for that session.
 
 OpenAI and Codex requests can include encrypted reasoning from earlier user
 turns in the same loaded session. Editing prior history invalidates reasoning
@@ -1644,10 +1645,26 @@ Straps keeps the full transcript at its original path and continues in a new
 Rollover needs no setup.
 
 Straps checks the estimated request size before sending a file-backed session
-request. At 80% of the active route and model's usable input allowance, Straps
+request. At 90% of the active route and model's usable input allowance, Straps
 requests a tool-free summary of the whole transcript. Usage charges may apply
 to each summary request; see your provider's pricing. Unknown allowances skip
 rollover. There is no user setting for the threshold.
+
+Straps uses the last complete request's reported input count, including cached
+tokens, while the buffer retains the same history prefix, provider, model,
+route and account. It estimates additions, changed request fields and growth
+in reasoning replay. Without a match or valid usage, or after a credential
+retry, Straps estimates the whole request.
+
+When usage matches, Straps takes the smaller of the full summary estimate and
+the ordinary estimate plus the cost of unmatched transcript text, formatting
+and summary instructions. It counts each matching passage once in transcript
+order. Without a match, Straps estimates the whole summary. Straps estimates
+the successor in full.
+
+The transcript can outgrow the summary allowance before the ordinary request
+reaches 90%. If the summary exceeds its allowance at rollover, Straps stops
+on the current transcript without sending the summary.
 
 If steering arrives during summarization, Straps discards the stale summary
 and retries with the new messages up to three times per turn. A fourth
@@ -1663,6 +1680,14 @@ successor contains the original system text, a link to the predecessor, the
 first and latest submitted human messages (a single submission appears once),
 a historical assistant summary and a user cue to continue. Follow the link to
 check exact wording or tool output.
+
+Rollover uses your edits to new ordinary submissions. Changes to intermediate
+messages do not block rollover. Older messages and instructions with piped
+data share a format that checks the instruction text to exclude the data.
+For those messages, rollover omits lines you append after the recorded
+instruction when it copies the message.
+If the first or latest message fails that check, restore the instruction at
+the reported marker line. For a later message, you can also submit a new one.
 
 MANUAL ARCHIVE OPERATIONS~
                                                  *b:straps_context_management*
@@ -2637,8 +2662,9 @@ straps-renamer						|straps-renamer|
 	show what each one is about.
 straps-messaging					|straps-messenger|
 	Send and receive encrypted messages with the Android app through your
-	relay; with `agent_messages` on (straps-suite turns it on), the agent
-	can message or ask you.
+	relay. With `agent_messages` on, the agent can message or ask you;
+	with `inbound_sessions` on, the phone can message any open top-level
+	session. straps-suite turns both on.
 straps-management					|straps-management|
 	Checks GitHub for newer commits of Straps and the extensions it knows
 	about, and tells you which to update.
@@ -3109,6 +3135,15 @@ with `delivered: true` means the destination returned; it does not certify
 that the destination succeeded. In-flight captures reserve byte capacity
 against the session limit, and Straps rejects output past a limit instead of
 truncating it.
+
+From a Lua tool, call `require("straps.pipeline").observe_command(input, ctx)`
+with `command` and optional `timeout_ms`. The command uses the same `bash`
+checks as `capture`. It takes no stdin and creates no handle. On a normal
+exit, including a nonzero exit, the call returns `command`, `exit`, `stdout`
+and `stderr` in a table. Guards can edit or withhold either stream. The
+combined streams must fit the capture limit before and after guards.
+The call raises an error on refusal, contextual authorization, failure to
+start, timeout, cancellation, overflow or a signal that kills the shell.
 
 `run_in_terminal` runs its command in a |terminal| buffer that has no window,
 so agents running terminals do not change your layout. The result names the
@@ -3986,6 +4021,51 @@ These Lua modules serve plugins that build on Straps. Registry entries
 (|straps-registry|), hooks (|straps-hooks|) and events (|straps-events|) are
 the other extension points.
 
+							*straps-small-model*
+ONE REQUEST WITHOUT TOOLS OR HISTORY~
+
+From a Lua tool in a parentless session outside contextual mode, call
+`require('straps.small_model').prepare(ctx, resolve_options)`. Use the tool's
+`ctx`. Select the provider and model from trusted plugin settings. Keep
+routing options out of the tool arguments. >lua
+    local route = require('straps.small_model').prepare(ctx, resolve_options)
+    if not route.current() then error('Review settings changed') end
+    local answer = route.request(instructions, vim.json.encode(data), validate)
+<
+`resolve_options()` returns a table with `provider`, `model` and optional
+OpenAI `effort`. Model IDs must be nonempty strings without whitespace or
+control characters. Set `effort` to `low`, `medium` or `high`. Use `off` to
+omit the effort field. The provider can differ from the session provider.
+- `openai`: default endpoint with an API key or a current Codex login.
+  The helper does not refresh expired credentials.
+- `anthropic`: default endpoint with an API key.
+- `llamacpp`: `llamacpp_base_url` with an optional bearer key. Use HTTPS or
+  HTTP on `127.0.0.1`, `localhost` or `[::1]`. Omit `model` to use Straps'
+  resolved llama.cpp model.
+Anthropic and llama.cpp must return one assistant text block with stop
+reason `end_turn` from /v1/messages.
+
+`prepare` records the route and credentials. `route.current()` returns false
+if resolution fails or the route no longer matches. Check it before starting
+work that produces the data. Straps calls the resolver more than once.
+
+`route.request(instructions, data_json, validate)` takes two strings and a
+function. Return true from `validate()` while the plugin's inputs and
+permissions still apply. Return false and a reason to stop. Straps checks
+before disclosure approval, after approval, at dispatch and before returning
+the answer. A later refusal cannot undo a command or recall sent data.
+
+The approval prompt includes the endpoint and request body. Check the body
+for secrets. Each route allows one attempt, with no retry or fallback.
+The helper returns the assistant's text. Validate the answer in the plugin.
+The helper raises an error on refusal, cancellation, stale inputs or a
+failed request.
+
+Straps limits the request body to 32 KiB, the response stream to 256 KiB
+and transport time to 60 seconds. Except on Codex, requests ask for at most
+1024 output tokens. Codex omits the token cap. Local limits cannot bound
+generation charges.
+
 							*straps-tabular*
 READING CSV AND JSON SOURCES~
 
@@ -4048,6 +4128,48 @@ Folds include the available `width` in columns. Call `handle:redraw()`
 outside callbacks to rerun the current decorators on the original chunks for
 one header. It returns `true` on success, or `false` when the handle is
 stale, the call recurses or the update fails.
+
+							*straps-api-delivery*
+DELIVERING MESSAGES FROM OUTSIDE THE EDITOR~
+
+straps-messenger delivers phone messages with
+`require("straps.steering").deliver(bufnr, text, on_result)`. The text enters
+the session as if you typed it in the composer and pressed Enter, without the
+draft: it steers a running session, and in an idle session it becomes a
+submitted user block and starts a run. `on_result(result, reason)` runs once
+unless `deliver` raises:
+- `steered`: Straps queues the text as steering, with `phone = true`.
+- `started`: the text is in the transcript and a run started, even if the run
+  ended at once.
+- `appended`: the text is in the transcript and no run started; `reason`
+  holds the start error, if any. The next send carries the text.
+- `refused`: nothing changed. `reason` is `contextual authorization mode`
+  (|straps-contextual-authorization| is enabled), `session not open` (the
+  buffer is not loaded), `empty message` (no non-space character), the
+  `loop.can_start` reason below, or `error: MESSAGE` when a delivery that
+  waited for a |:StrapsSendNow| stop raises.
+- `dropped`: the text waited for a |:StrapsSendNow| stop, and you stopped or
+  unloaded the session first.
+
+While a |:StrapsSendNow| stop is pending, `deliver` waits for it. When the
+stop completes, the typed text starts the new run and the delivered text then
+steers it. When the stop gives up and the old run continues, the typed text
+stays in the composer and the delivered text steers the old run. When the
+typed text raises before it starts a run, the delivered text starts the run. A
+fault during the stop makes the delivered text `refused` with `fault`. When a
+run ends with a `phone = true` entry still queued (a cancelled or failed run),
+or the typed text of a |:StrapsSendNow| fails to start a run, Straps notifies
+"straps: a phone message is queued in FILE and goes with the next send".
+A context transaction fault ends a run without events, so
+`steering.stranded_phone(bufnr)` returns `true` when the session has a fault
+and a `phone = true` entry is still queued; the caller reports it.
+
+`require("straps.loop").can_start(bufnr)` returns `true`, or `false` and a
+reason: `fault` (a context transaction fault), `context` or `replay` (a
+context or replay operation holds the session), or `running`.
+`loop.start(bufnr)` returns `true` once it admits a run, even when the run
+ends at once, and returns nothing when it refuses. It still raises when the
+run's first step raises after Straps registered the run.
 
 							*straps-statusline*
 STATUSLINE AND WINBAR COMPONENTS~

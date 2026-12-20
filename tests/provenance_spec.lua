@@ -22,6 +22,7 @@ it("recovers exact submitted composer bytes after reopen while excluding notices
   api.nvim_buf_set_lines(b, state.draft_row(b) + 1, -1, false, lines)
   vim.cmd.StrapsSend()
   check("composer", p.get(b), { original = text, latest = text, distinct = false })
+  check("parsed", state.parse(b).messages[1].content[1].text, text)
   vim.cmd.StrapsContinue("correction")
   vim.cmd.StrapsContinue()
   state.append(b, "user", nil, state.agent_message("peer", 12, "other"))
@@ -53,10 +54,26 @@ it("retains separate piped material on the request but not in the submitted inst
   check("instruction", p.get(b).original, "explain")
 end)
 
-it("refuses to attribute an edited submission", function()
+it("reads edited submissions through the next marker", function()
   local b = state.new_session()
   p.append(b, "submitted")
-  local block = state.list_blocks(b)[2]
-  api.nvim_buf_set_lines(b, block.marker_lnum, block.marker_lnum + 1, false, { "different" })
-  check("edited", p.get(b), { distinct = false })
+  local row = state.list_blocks(b)[2].marker_lnum
+  check("marker", api.nvim_buf_get_lines(b, row - 1, row, false)[1], "%%[straps:user_original]%% editable")
+  api.nvim_buf_set_lines(b, row, row + 1, false, { "different" })
+  check("edited", p.get(b).original, "different")
+  p.append(b, "latest\n")
+  api.nvim_buf_set_lines(b, row, row + 1, false, { "one", "two", "" })
+  check("multiline", p.get(b), { original = "one\ntwo\n", latest = "latest\n", distinct = true })
+end)
+
+it("checks only the required legacy submissions and excludes piped data", function()
+  local b = state.new_session()
+  local lines = { "%%[straps:user_original]%% 1 " .. vim.fn.sha256("first"), "first",
+    "%%[straps:user_submitted]%% 2 " .. vim.fn.sha256("a\nb"), "data", "more data" }
+  api.nvim_buf_set_lines(b, 0, -1, false, lines)
+  local _, reason = p.get(b)
+  check("legacy_edit", reason, "invalid latest submission at line 3")
+  vim.list_extend(lines, { "%%[straps:user_submitted]%% 1 ab", "", "%%[straps:user_submitted]%% 1 " .. vim.fn.sha256("last"), "last" })
+  api.nvim_buf_set_lines(b, 0, -1, false, lines)
+  check("blank", p.get(b), { original = "first", latest = "last", distinct = true })
 end)

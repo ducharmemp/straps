@@ -1320,6 +1320,9 @@ return function(req, ctx, opts, image)
         reasoning.save(ctx, req, route, res.content, res.native)
       end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
+      if ctx.rollover_observe and res.complete and not res.refused then
+        ctx.rollover_observe(vim.tbl_extend("force", prepared, { body = vim.tbl_extend("force", body, { messages = ordinary }) }), res.usage, #payload)
+      end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = body.model, refused = res.refused,
         complete = res.complete == true }
     end
@@ -1563,7 +1566,10 @@ return function(req, ctx, image)
     return calibration and calibration.identity(prepared, request_url, account_id or api_key)
   end
   prepared.calibration_identity = calibration_identity()
-  prepared.route_identity = vim.fn.sha256(vim.json.encode({ request_url, account_id or api_key, key_source }))
+  local function route_identity()
+    return vim.fn.sha256(vim.json.encode({ request_url, account_id or api_key, key_source }))
+  end
+  prepared.route_identity = route_identity()
   local function replay_route()
     local auth = require("straps.provider").auth_headers("openai", api_key)
     return { provider = "openai", model = body.model, endpoint = request_url, source = key_source,
@@ -1876,6 +1882,9 @@ return function(req, ctx, image)
         reasoning.save(ctx, req, route, res.content, res.native, prefix, res.progress_only)
       end
       if sent then calibration.observe(ctx.bufnr, sent, res.usage, sent.calibration_identity) end
+      if ctx.rollover_observe and not refreshed and res.complete and not res.refused then
+        ctx.rollover_observe(prepared, res.usage, #payload)
+      end
       return { content = res.content, stop_reason = res.stop_reason, usage = res.usage, model = model_id,
         complete = res.complete == true, progress_only = res.progress_only, refused = res.refused,
         continue_route = res.progress_only and route or nil }
@@ -1932,6 +1941,7 @@ return function(req, ctx, image)
           end
         end
       end
+      prepared.route_identity = route_identity()
     elseif retryable and attempt < 3 and not ctx.context_summary then
       local delay_ms = 1000 * attempt * attempt
       ctx.await(function(resolve)

@@ -934,7 +934,8 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
 end
 
 --- A steering queue entry as (text, source). Entries are { text, source }
---- tables; a legacy plain string is the user's.
+--- tables, plus phone = true for a phone message; a legacy plain string is
+--- the user's.
 function M.steering_entry(entry)
   if type(entry) == "string" then return entry, "user" end
   if type(entry) == "table" and type(entry.text) == "string" then
@@ -1137,7 +1138,7 @@ local function run_turns(bufnr, ctx, run)
     local ok_note, note = pcall(registry.try_call, "fn.model_note", ctx)
     local system = evidence.system(parsed.system, ok_note and note)
     local request = { system = system, messages = parsed.messages, tools = tools }
-    local final_guard
+    local final_guard, observe_rollover
     if continuation and not can_continue() then return run.cancelled and cancelled_note() or "ok" end
     if run.image then
       assert(not require("straps.context_management").has_pending(bufnr), "PNG submission cannot use pending retrieval")
@@ -1159,6 +1160,7 @@ local function run_turns(bufnr, ctx, run)
         return require("straps.turn_reasoning").replay_bytes(bufnr, run.reasoning, prepared, parsed.messages, parsed.system, continuation and can_continue)
       end
       rolled, final_guard, retry = require("straps.rollover").prepare(bufnr, ctx, request, validate, replay_bytes)
+      observe_rollover = true
       if retry then
         assert(rollover_retries < 3, "rollover: steering interrupted four summaries; messages remain queued")
         rollover_retries = rollover_retries + 1
@@ -1201,7 +1203,9 @@ local function run_turns(bufnr, ctx, run)
       if not can_continue() then return run.cancelled and cancelled_note() or "ok" end
       ctx.continue_guard = function(route) return can_continue() == true and vim.deep_equal(route, continuation.route) end
     end
-    local dispatched, resp
+    local dispatched, resp, observation
+    local rollover = require("straps.rollover")
+    rollover.clear(bufnr)
     if run.image then
       require("straps.buffer_reasoning").clear(bufnr)
       local image = run.image
@@ -1217,7 +1221,11 @@ local function run_turns(bufnr, ctx, run)
           final_guard(prepared)
         end
       end
+      if observe_rollover and rollover.eligible(bufnr) then
+        ctx.rollover_observe = function(prepared, usage, bytes) observation = rollover.observe(prepared, usage, bytes) end
+      end
       dispatched, resp = dispatch(request, parsed.system, original_history and render_start)
+      ctx.rollover_observe = nil
       ctx.rollover_guard = nil
     end
     ctx.continue_guard = nil
@@ -1233,6 +1241,7 @@ local function run_turns(bufnr, ctx, run)
     end
     if type(resp) ~= "table" then error("fn.provider must return a table", 0) end
     if not well_formed then error("fn.provider content must be a list of blocks", 0) end
+    if observation and resp.complete == true then rollover.record(bufnr, observation) end
     if capture and resp.complete ~= false and (resp.stop_reason == "end_turn" or resp.stop_reason == "tool_use") then
       checked_transaction(bufnr, run, management.consume_pending, capture, ctx)
     end
@@ -1580,7 +1589,7 @@ function M.start(bufnr, opts)
     local previous = registry.set_active_scope(bufnr)
     local ok, family = pcall(contextual.begin, ctx)
     registry.set_active_scope(previous)
-    if not ok then crashed(bufnr, run, family); return end
+    if not ok then crashed(bufnr, run, family); return true end
     run.family = family
   end
   require("straps.attention").start(bufnr, run)
@@ -1646,6 +1655,16 @@ function M.start(bufnr, opts)
     crashed(bufnr, run, err)
     error(err)
   end
+  return true
+end
+
+function M.can_start(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if transaction_faults[bufnr] then return false, "fault" end
+  if context_reservations[bufnr] then return false, "context" end
+  if replay_reservations[bufnr] then return false, "replay" end
+  if runs[bufnr] then return false, "running" end
+  return true
 end
 
 --- Request cancel: flip the flag and invoke registered cancel handlers.
@@ -1766,16 +1785,17 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
 --- if no run is active (callers fall back to M.start) — so the return value
 --- is also the atomic "is a run active" test, with no window between the check
 --- and the enqueue. The queue lives in vim.b straps_steering as { text, source }
---- entries; vim.b tables are snapshots, so copy-modify-write. opts is
---- { quiet, source }: source is "user" (default), "harness" or "agent", and
---- quiet suppresses only the user-facing toast. A legacy boolean opts is
---- quiet, and a quiet legacy caller is the harness.
+--- entries, plus phone = true for opts.phone; vim.b tables are snapshots, so
+--- copy-modify-write. opts is { quiet, source, phone }: source is "user"
+--- (default), "harness" or "agent", and quiet suppresses only the user-facing
+--- toast. A legacy boolean opts is quiet, and a quiet legacy caller is the
+--- harness.
 function M.steer(bufnr, text, opts)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if transaction_faults[bufnr] then return false end
-  local quiet, source
+  local quiet, source, phone
   if type(opts) == "table" then
-    quiet, source = opts.quiet, opts.source or "user"
+    quiet, source, phone = opts.quiet, opts.source or "user", opts.phone or nil
   else
     quiet, source = opts, opts and "harness" or "user"
   end
@@ -1787,7 +1807,7 @@ function M.steer(bufnr, text, opts)
   if type(queue) ~= "table" then
     queue = {}
   end
-  queue[#queue + 1] = { text = text, source = source }
+  queue[#queue + 1] = { text = text, source = source, phone = phone }
   vim.b[bufnr].straps_steering = queue
   if source == "user" then M.note_user_activity(bufnr) end
   progress(bufnr, run.ctx, { type = "steer_queued" })
@@ -1819,6 +1839,7 @@ end
 vim.api.nvim_create_autocmd("BufWipeout", {
   group = vim.api.nvim_create_augroup("straps_loop_close", { clear = true }),
   callback = function(event)
+    if package.loaded["straps.rollover"] then require("straps.rollover").clear(event.buf) end
     if runs[event.buf] or operations[event.buf] then M.stop(event.buf) end
     if contextual then contextual.close(event.buf) end
   end,

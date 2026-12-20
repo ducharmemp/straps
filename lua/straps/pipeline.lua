@@ -201,10 +201,10 @@ function M.run_command(cmd, stdin, ctx, opts)
   local release = registry().try_call("fn.subprocess_acquire", ctx, { tool = opts.tool, bufnr = ctx.bufnr, cmd = cmd })
     or function() end
   if opts.check then
-    local current, why = opts.check()
-    if not current then
+    local ok, current, why = pcall(opts.check)
+    if not ok or not current then
       release()
-      return { stale = why }
+      return { stale = ok and why or "command validation failed" }
     end
   end
   local function kill_tree(sig)
@@ -426,13 +426,23 @@ local function check_tool_name(name, what, bufnr)
   return true
 end
 
-local function call_tool(name, args, ctx, review, private)
+local assessment = {}
+
+local function call_tool(name, args, ctx, review, private, exact)
   local inner = isolated(ctx)
   local run, discard, refusal = gate(name, args, inner, review, private)
   if not run then return nil, discard, false, refusal end
   if cancelled(ctx) then
     discard("cancelled")
     return nil, "cancelled before " .. name .. " ran"
+  end
+  if exact then
+    local current, why = exact()
+    if not current then
+      discard(why)
+      return nil, why
+    end
+    inner[assessment] = exact
   end
   local ran, ok, raw = pcall(run, inner)
   if not ran then return nil, name .. " raised", true end
@@ -441,6 +451,7 @@ local function call_tool(name, args, ctx, review, private)
   local result, still_ok, withheld = post(name, args, tostring(raw), ok, inner)
   if withheld then return nil, name .. ": result withheld by a guard", true end
   if not still_ok then return nil, name .. " failed", true, result end
+  if exact and result ~= raw then return nil, name .. ": guard changed the result", true end
   return result
 end
 
@@ -513,6 +524,8 @@ local function produce(input, ctx, s, cap, kinds)
   local function check()
     if cancelled(ctx) then return false, "cancelled before the command started" end
     if policy_stamp("bash") ~= stamp then return false, "permission policy changed before the command started" end
+    local current = rawget(ctx, assessment)
+    if current then return current() end
     return true
   end
   local ok_run, r = pcall(M.run_command, input.command, data, ctx,
@@ -529,6 +542,7 @@ local function produce(input, ctx, s, cap, kinds)
   local result = {
     streams = { stdout = stdout, stderr = stderr },
     code = r.code,
+    signal = r.signal,
     label = label and (label .. " | command") or "command",
   }
   if r.code ~= 0 then
@@ -570,6 +584,88 @@ local function guard_session(ctx, tool)
   if type(ctx) ~= "table" or type(ctx.bufnr) ~= "number" or ctx.bufnr <= 0 then
     error(tool .. ": requires a session", 0)
   end
+end
+
+function M.assessment_guard(ctx, check_source, assess_source, validate)
+  guard_session(ctx, "assess_check")
+  local reg, buf, cancel = registry(), ctx.bufnr, ctx.cancelled
+  local sources = { collab_goal_check = check_source, collab_goal_assess = assess_source }
+  local names = { "collab_goal_assess", "collab_goal_check", "bash" }
+  local stamps = {}
+  local function current()
+    if ctx.bufnr ~= buf or ctx.cancelled ~= cancel or not vim.api.nvim_buf_is_loaded(buf) then
+      return false, "assessment session changed"
+    end
+    if cancelled(ctx) then return false, "assessment cancelled" end
+    if reg.authorization_active() then return false, "assessment unavailable under contextual authorization" end
+    if reg.scope_parent(buf) or vim.b[buf].straps_parent ~= nil or reg.granted(buf)["spawn:gated"] then
+      return false, "assessment requires a parentless session"
+    end
+    for _, name in ipairs(names) do
+      if not advertised(name, buf) then return false, "session does not offer " .. name end
+      local full = "tool." .. name
+      if not reg.is_default(full) then return false, "assessment requires the default " .. name end
+      if name ~= "bash" then
+        local entry = reg.get(full)
+        local capability = name == "collab_goal_check" and "exec" or "net"
+        if entry.source ~= sources[name] or entry.capability ~= capability then return false, "unexpected definition of " .. name end
+      end
+      if policy_stamp(name) ~= stamps[name] then return false, "assessment permission policy changed" end
+    end
+    return validate()
+  end
+  local previous = reg.set_active_scope(buf)
+  for _, name in ipairs(names) do stamps[name] = policy_stamp(name) end
+  reg.set_active_scope(previous)
+  return function()
+    local saved = reg.set_active_scope(buf)
+    local ok, valid, why = pcall(current)
+    reg.set_active_scope(saved)
+    if not ok then return false, "assessment validation failed" end
+    if valid ~= true then return false, type(why) == "string" and why or "assessment validation failed" end
+    return true
+  end
+end
+
+function M.assess_check(input, ctx, check_source, assess_source, validate)
+  local current = M.assessment_guard(ctx, check_source, assess_source, validate)
+  local valid, why = current()
+  if not valid then error(why, 0) end
+  local reg = registry()
+  local previous = reg.set_active_scope(ctx.bufnr)
+  local ok, packet, reason = pcall(call_tool, "collab_goal_check", input, ctx, nil, true, current)
+  reg.set_active_scope(previous)
+  if not ok then error("collab_goal_check raised", 0) end
+  valid, why = current()
+  if not valid then error(why, 0) end
+  if not packet then error(reason, 0) end
+  return packet
+end
+function M.observe_command(input, ctx)
+  guard_session(ctx, "observe_command")
+  if type(input) ~= "table" then error("observe_command: expected a table", 0) end
+  for key in pairs(input) do
+    if key ~= "command" and key ~= "timeout_ms" then error("observe_command: expected command and optional timeout_ms", 0) end
+  end
+  local command = input.command
+  if type(command) ~= "string" or command == "" or command:find("\0", 1, true) then
+    error("observe_command: command must be a non-empty string without NUL bytes", 0)
+  end
+  if not advertised("bash", ctx.bufnr) then error("observe_command: session does not offer bash", 0) end
+  local args = { command = command, timeout_ms = input.timeout_ms }
+  local cap = M.limits.capture_bytes
+  local reg = registry()
+  local previous = reg.set_active_scope(ctx.bufnr)
+  local ok, result, why, _, failed = pcall(produce, args, ctx, nil, cap, {})
+  reg.set_active_scope(previous)
+  if not ok then error(result, 0) end
+  result = result or failed
+  if not result then error("observe_command: " .. why, 0) end
+  if cancelled(ctx) then error("observe_command: cancelled; output discarded", 0) end
+  if result.signal and result.signal ~= 0 then error("observe_command: signal " .. result.signal .. " killed bash", 0) end
+  local streams = result.streams
+  if #streams.stdout + #streams.stderr > cap then error("observe_command: guarded output exceeded " .. limit_text(cap), 0) end
+  return { command = command, exit = result.code, stdout = streams.stdout, stderr = streams.stderr }
 end
 
 function M.capture(input, ctx)

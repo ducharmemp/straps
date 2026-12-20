@@ -56,6 +56,8 @@ local function encode(v)
   return '{' .. table.concat(parts, ',') .. '}'
 end
 
+M.encode = encode
+
 local function digests(messages, visit)
   local digest = ''
   for i, message in ipairs(messages) do

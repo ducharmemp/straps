@@ -1,4 +1,4 @@
-local M = { THRESHOLD = 0.8 }
+local M = { THRESHOLD = 0.9 }
 local state = require("straps.state")
 local registry = require("straps.registry")
 local provenance = require("straps.provenance")
@@ -22,7 +22,76 @@ local function native(bufnr, config)
   return positive(entry.context) or positive(entry.input_limit) or positive(entry.context_limit)
 end
 
-local function account(prepared, config, replay_bytes)
+function M.eligible(bufnr)
+  return vim.bo[bufnr].buftype == "" and vim.api.nvim_buf_get_name(bufnr) ~= "" and native(bufnr, require("straps").config)
+end
+
+local observations = {}
+
+function M.clear(bufnr)
+  observations[bufnr] = nil
+end
+
+local function input_tokens(usage)
+  if type(usage) ~= "table" or usage.input_tokens == nil then return end
+  local total = 0
+  for _, field in ipairs({ "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens" }) do
+    local n = usage[field]
+    if n ~= nil then
+      if type(n) ~= "number" or n < 0 or n % 1 ~= 0 then return end
+      total = total + n
+    end
+  end
+  return positive(total)
+end
+
+local function fingerprint(p, replay)
+  local body = p.body
+  local key = p.provider == "openai" and "input" or "messages"
+  local history, fields = {}, {}
+  local encode = require("straps.buffer_reasoning").encode
+  for i, item in ipairs(body[key]) do
+    if key == "messages" and type(item.content) == "table" then
+      item = vim.deepcopy(item)
+      for _, block in ipairs(item.content) do block.cache_control = nil end
+    end
+    history[i] = vim.fn.sha256(encode(item))
+  end
+  for name, value in pairs(body) do
+    if name ~= key then fields[name] = vim.fn.sha256(encode(value)) end
+  end
+  return { provider = p.provider, model = p.model, route = p.route, identity = p.route_identity,
+    history = history, fields = fields, key = key, replay = replay }
+end
+
+function M.observe(prepared, usage, wire_bytes)
+  local tokens = input_tokens(usage)
+  if not tokens or not prepared.route_identity then return end
+  local observed = fingerprint(prepared, wire_bytes - #vim.json.encode(prepared.body))
+  observed.tokens = tokens
+  return observed
+end
+
+function M.record(bufnr, observation)
+  observations[bufnr] = observation
+end
+
+local function incremental(previous, p, replay)
+  if not previous or previous.provider ~= p.provider or previous.model ~= p.model
+    or previous.route ~= p.route or previous.identity ~= p.route_identity then return end
+  local current = fingerprint(p, replay)
+  for i, digest in ipairs(previous.history) do
+    if current.history[i] ~= digest then return end
+  end
+  local bytes = math.max(0, current.replay - previous.replay)
+  for i = #previous.history + 1, #current.history do bytes = bytes + #vim.json.encode(p.body[current.key][i]) + 1 end
+  for name, digest in pairs(current.fields) do
+    if previous.fields[name] ~= digest then bytes = bytes + #vim.json.encode({ [name] = p.body[name] }) end
+  end
+  return previous.tokens + math.ceil(bytes * 1.3 / 3)
+end
+
+local function account(prepared, config, replay_bytes, previous)
   local entry = prepared.model_entry or {}
   local anthropic = prepared.provider == "anthropic"
   local input = positive(entry.input_limit) or (anthropic and positive(entry.context))
@@ -34,9 +103,28 @@ local function account(prepared, config, replay_bytes)
     input = math.min(input or math.huge, combined - output)
   end
   assert(input and input > 0, "rollover: no input allowance for this route")
-  return math.ceil((#vim.json.encode(prepared.body) + (replay_bytes or 0)) * 1.3 / 3) + 64, input
+  local replay = replay_bytes or 0
+  local matched = incremental(previous, prepared, replay)
+  return matched or math.ceil((#vim.json.encode(prepared.body) + replay) * 1.3 / 3) + 64, input, matched
 end
 
+local function shared_bytes(body, transcript)
+  local offset, bytes = 1, 0
+  local function match(content)
+    if type(content) == "string" and content ~= "" then
+      local _, last = transcript:find(content, offset, true)
+      if last then offset, bytes = last + 1, bytes + #content end
+    elseif type(content) == "table" then
+      for _, part in ipairs(content) do
+        if part.type == "tool_result" then match(part.content) else match(part.text) end
+      end
+    end
+  end
+  for _, item in ipairs(body.input or body.messages) do
+    match(item.type == "function_call_output" and item.output or item.content)
+  end
+  return bytes
+end
 local function route(p)
   return { provider = p.provider, model = p.model, route = p.route, identity = p.route_identity,
     output = p.output_reserve, entry = p.model_entry, thinking = p.body.thinking,
@@ -67,7 +155,11 @@ local function successor(bufnr, snap, humans, text)
   end
   append("user", "[straps] Predecessor session path: " .. vim.json.encode(snap.path))
   vim.list_extend(lines, provenance.user_lines(humans.original, true))
-  if humans.distinct then vim.list_extend(lines, provenance.user_lines(humans.latest, false)) end
+  lines[#lines + 1] = ""
+  if humans.distinct then
+    vim.list_extend(lines, provenance.user_lines(humans.latest, false))
+    lines[#lines + 1] = ""
+  end
   append("assistant", "Historical handoff:\n" .. text)
   append("user", cue)
   return lines
@@ -87,9 +179,8 @@ local function parse_candidate(lines, humans)
 end
 
 function M.prepare(bufnr, ctx, req, validate, replay_bytes)
-  if vim.bo[bufnr].buftype ~= "" or vim.api.nvim_buf_get_name(bufnr) == "" then return end
+  if not M.eligible(bufnr) then return end
   local cfg = require("straps").config
-  if not native(bufnr, cfg) then return end
   local isolated = setmetatable({ context_isolated = true, context_summary = true, emit = function() end }, { __index = ctx })
   local dry = setmetatable({ context_prepare = true }, { __index = isolated })
   local function prepare(request)
@@ -100,7 +191,7 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes)
     return prepared
   end
   local ordinary = prepare(req)
-  local tokens, limit = account(ordinary, cfg, replay_bytes and ordinary.replay_route and replay_bytes(ordinary))
+  local tokens, limit, matched = account(ordinary, cfg, replay_bytes and ordinary.replay_route and replay_bytes(ordinary), observations[bufnr])
   if tokens < limit * M.THRESHOLD then return end
   if (state.draft_text(bufnr) or "") ~= "" then
     assert(tokens <= limit, "rollover: submit or clear the draft before continuing")
@@ -108,7 +199,8 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes)
   end
   local store = require("straps.rollover_store")
   local snap = assert(store.capture(bufnr))
-  local humans = provenance.get(bufnr)
+  local humans, reason = provenance.get(bufnr)
+  if reason then error("rollover: " .. reason, 0) end
   assert(humans.original and humans.latest, "rollover: missing original submitted human message")
   local expected = vim.deepcopy(route(ordinary))
   local function checked(request)
@@ -117,14 +209,19 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes)
     local n, max = account(prepared, cfg)
     return n, max, vim.deepcopy(prepared.body)
   end
-  local summary = { system = instruction, tools = {}, messages = { { role = "user", content = { { type = "text", text = table.concat(snap.lines, "\n") } } } } }
+  local transcript = table.concat(snap.lines, "\n")
+  local summary = { system = instruction, tools = {}, messages = { { role = "user", content = { { type = "text", text = transcript } } } } }
   local size, allowance, summary_body = checked(summary)
+  if matched then
+    local extra = #vim.json.encode(summary_body) - shared_bytes(ordinary.body, transcript)
+    size = math.min(size, matched + math.ceil(extra * 1.3 / 3) + 64)
+  end
   assert(size <= allowance, "rollover: whole transcript exceeds summary input allowance")
   isolated.rollover_guard = function(p)
     validate()
     assert(vim.deep_equal(route(p), expected), "rollover: provider route changed before summary dispatch")
-    local n, max = account(p, cfg)
-    assert(n <= max and not (p.body.tools and next(p.body.tools)) and vim.deep_equal(summary_body, p.body), "rollover: unsafe summary dispatch")
+    local _, max = account(p, cfg)
+    assert(size <= max and not (p.body.tools and next(p.body.tools)) and vim.deep_equal(summary_body, p.body), "rollover: unsafe summary dispatch")
   end
   local response = registry.call("fn.provider", summary, isolated)
   local retry = validate(true) == false

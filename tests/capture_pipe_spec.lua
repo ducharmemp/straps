@@ -50,6 +50,7 @@ registry.define({ name = "hook.guard.cp_test", kind = "hook", source = [[return 
     return false, "saw " .. input.stdin
   end
   if op == "after" and name == "bash" and _G.cp_after_bash then _G.cp_after_bash() end
+  if op == "after" and name == "bash" and result == "BLOCK_STDERR" then return false, "withheld" end
   if op == "after" and name == "bash" and type(result) == "string" and result:find("SECRET") then
     return (result:gsub("SECRET", "[redacted]"))
   end
@@ -123,6 +124,93 @@ before_each(function()
   for k, v in pairs(defaults) do pipeline.limits[k] = v end
 end)
 
+describe("observe_command", function()
+  local observe = pipeline.observe_command
+
+  it("returns both guarded streams on normal exits without allocating a handle", function()
+    local buf, ctx = session()
+    local input = { command = "exec sh -c 'printf SECRET; printf errSECRET >&2; exit 7'", timeout_ms = 5000 }
+    local result = observe(input, ctx)
+    assert.are.same({ { name = "bash", input = input } }, _G.cp_confirms)
+    assert.are.equal(input.command, result.command)
+    assert.are.equal(7, result.exit)
+    assert.are.equal("[redacted]", result.stdout)
+    assert.are.equal("err[redacted]", result.stderr)
+    assert.are.equal(0, observe({ command = "true" }, ctx).exit)
+    assert.are.same({ bytes = 0, handles = 0, reserved = 0 }, pipeline.usage(buf))
+  end)
+
+  it("rejects invalid inputs before confirmation", function()
+    local _, ctx = session()
+    assert.has_error(function() observe({ command = "true" }) end, "observe_command: requires a session")
+    assert.has_error(function() observe({ command = "true\0false" }, ctx) end, "observe_command: command must be a non-empty string without NUL bytes")
+    assert.has_error(function() observe({ command = "cat", stdin = "x" }, ctx) end, "observe_command: expected command and optional timeout_ms")
+    assert.has_error(function() observe({ command = "true", timeout_ms = 0 }, ctx) end, "observe_command: timeout_ms must be a positive integer")
+    assert.are.same({}, _G.cp_confirms)
+  end)
+
+  it("refuses contextual authorization, filtered bash and a session override", function()
+    local buf, ctx = session()
+    local real = registry.authorization_active
+    registry.authorization_active = function() return true end
+    local ok, why = pcall(observe, { command = "true" }, ctx)
+    registry.authorization_active = real
+    assert.is_false(ok)
+    assert.are.equal("observe_command: unavailable under contextual authorization", why)
+    vim.b[buf].straps_tool_filter = { "read_file" }
+    assert.has_error(function() observe({ command = "true" }, ctx) end, "observe_command: session does not offer bash")
+    vim.b[buf].straps_tool_filter = nil
+    registry.ensure_scope(buf)
+    registry.define({ name = "tool.bash", kind = "tool", capability = "lua", source = [[return function() end]] }, { scope = buf })
+    local previous = registry.active_scope()
+    local shadow = "observe_command: command needs the default bash; this session resolves a redefined bash"
+    assert.has_error(function() observe({ command = "true" }, ctx) end, shadow)
+    assert.are.equal(previous, registry.active_scope())
+    assert.are.same({}, _G.cp_confirms)
+  end)
+
+  it("respects confirmation and withheld stderr", function()
+    local _, ctx = session()
+    _G.cp_deny.bash = true
+    local ok, why = pcall(observe, { command = "true" }, ctx)
+    assert.is_false(ok)
+    assert.truthy(why:find("no bash", 1, true))
+    _G.cp_deny.bash = nil
+    local input = { command = "printf BLOCK_STDERR >&2; exit 2" }
+    assert.has_error(function() observe(input, ctx) end, "observe_command: bash: output withheld by a guard")
+  end)
+
+  it("limits combined bytes before and after guards", function()
+    local _, ctx = session()
+    pipeline.limits.capture_bytes = 6
+    local raw = "observe_command: command output exceeded the capture limit (6 bytes); output discarded"
+    assert.has_error(function() observe({ command = "printf 1234; printf abc >&2" }, ctx) end, raw)
+    local guarded = "observe_command: guarded output exceeded the capture limit (6 bytes)"
+    assert.has_error(function() observe({ command = "printf SECRET" }, ctx) end, guarded)
+  end)
+
+  it("rejects a killed shell, timeout and cancellation", function()
+    local _, ctx = session()
+    assert.has_error(function() observe({ command = "kill -9 $$" }, ctx) end, "observe_command: signal 9 killed bash")
+    local timeout = "observe_command: command exceeded its timeout of 20 ms; output discarded"
+    assert.has_error(function() observe({ command = "sleep 5", timeout_ms = 20 }, ctx) end, timeout)
+    ctx.cancelled = function() return true end
+    local ok, why = pcall(observe, { command = "true" }, ctx)
+    assert.is_false(ok)
+    assert.truthy(why:find("cancelled", 1, true))
+  end)
+
+  it("discards output when a guard cancels the command", function()
+    local _, ctx = session()
+    local stop = false
+    ctx.cancelled = function() return stop end
+    _G.cp_after_bash = function() stop = true end
+    local ok, why = pcall(observe, { command = "printf observed" }, ctx)
+    _G.cp_after_bash = nil
+    assert.is_false(ok)
+    assert.are.equal("observe_command: cancelled; output discarded", why)
+  end)
+end)
 describe("benchmark reuse", function()
   it("runs the producer once and feeds two consumers", function()
     local buf, ctx = session()

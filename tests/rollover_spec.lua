@@ -35,7 +35,7 @@ describe("whole transcript rollover", function()
     vim.list_extend(lines, { "%%[straps:draft]%%", "" })
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     req = state.parse(buf)
-    req.system = req.system .. "\n\nEPHEMERAL"
+    req.system = req.system .. "\n\nEPHEMERAL" .. string.rep("p", 1000)
     req.tools = { { name = "example" } }
     calls, prepare_count, emitted, route = 0, 0, 0, "credential-a"
     candidate, ask, after_call = nil, nil, nil
@@ -126,6 +126,16 @@ describe("whole transcript rollover", function()
   it("refuses oversized whole input before generation", function()
     cfg.models[1].context = 1400
     refuse("whole transcript exceeds", 0)
+  end)
+  it("accepts a successor one token below 90% and rejects it at 90%", function()
+    local _, guard = run()
+    local target = math.floor((4499 - 64) * 3 / 1.3)
+    response.content[1].text = summary .. string.rep("x", target - #vim.json.encode(prepared.body))
+    _, guard = run()
+    assert.is_true(pcall(guard, prepared))
+    response.content[1].text = response.content[1].text .. "x"
+    candidate, calls = nil, 0
+    refuse("successor remains", 1)
   end)
   it("refuses an oversized successor without retrying", function()
     response.content[1].text = string.rep("x", 10000)

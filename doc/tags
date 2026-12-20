@@ -183,6 +183,7 @@ straps	straps.txt	/*straps*
 straps-agents	straps.txt	/*straps-agents*
 straps-agents-tool	straps.txt	/*straps-agents-tool*
 straps-api	straps.txt	/*straps-api*
+straps-api-delivery	straps.txt	/*straps-api-delivery*
 straps-attention	straps.txt	/*straps-attention*
 straps-auto	straps.txt	/*straps-auto*
 straps-capture-pipe	straps.txt	/*straps-capture-pipe*
@@ -287,6 +288,7 @@ straps-session	straps.txt	/*straps-session*
 straps-setup	straps.txt	/*straps-setup*
 straps-skill-files	straps.txt	/*straps-skill-files*
 straps-skills	straps.txt	/*straps-skills*
+straps-small-model	straps.txt	/*straps-small-model*
 straps-statusline	straps.txt	/*straps-statusline*
 straps-steering	straps.txt	/*straps-steering*
 straps-subagents	straps.txt	/*straps-subagents*

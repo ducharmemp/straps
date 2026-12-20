@@ -535,9 +535,7 @@ it("reports a worker that ended before the stop as finished and releases every w
   start(parent, { model = "m" })
   assert(vim.wait(5000, function() return has("end", "x") end, 5))
   local fast
-  for _, k in ipairs(children_of(parent)) do
-    if vim.fn.bufname(k) ~= "" and text_of(k):find("replace x with X", 1, true) then fast = k end
-  end
+  for _, e in ipairs(events) do if e.index == 1 then fast = e.child end end
   assert.truthy(fast)
   assert(vim.wait(2000, function() return not loop.running(fast) end, 5))
   loop.stop(parent)

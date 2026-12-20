@@ -603,7 +603,13 @@ error result, tail is user-role) so the resumed session is sendable.
 ## loop.lua — the agent loop
 
 ```lua
-loop.start(bufnr)   -- error/notify if a run is already active for bufnr
+loop.start(bufnr)   -- error/notify if a run is already active for bufnr; returns
+                   -- true once a run is admitted (even if it ends at once),
+                   -- nothing when refused; raises when the first coroutine
+                   -- resume fails after the run registered
+loop.can_start(bufnr) -> true | false, reason  -- "fault", "context", "replay"
+                   -- or "running": the refusals loop.start checks before it
+                   -- looks at the transcript
 loop.stop(bufnr)    -- request cancel: flips flag, invokes registered cancel fns;
                    -- if the run coroutine is still suspended on the same await
                    -- after config.stop_backstop_ms (default 4000ms), forcibly
@@ -930,25 +936,27 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
 - Queue: `vim.b[bufnr].straps_steering` — a list of `{ text, source }` entries
   (buffer state). `source` is `"user"` (typed by the user), `"harness"` (a
   notice: subagent completion, watch, autocmd bridge) or `"agent"`
-  (`send_message`). Readers go through `loop.steering_entry(entry)`, which also
-  accepts a legacy plain string as a user entry.
+  (`send_message`). An entry from the paired phone (`steering.deliver`) is a
+  `"user"` entry that also carries `phone = true`. Readers go through
+  `loop.steering_entry(entry)`, which also accepts a legacy plain string as a
+  user entry.
 - An empty queue counts as no queue. A `{}` in vim.b reads back as a truthy
   table, so the loop tests for pending steering by length (`steering_pending`),
   never by truthiness; draining sets an empty table to nil, and a `spawn_wait`
   that drops every queued entry writes nil, not `{}`. A stray `{}` once failed
   every later turn's rollover check with "run cancelled or steering pending".
-- `loop.steer(bufnr, text, opts)`: `opts = { quiet, source }` (source defaults
-  to `"user"`); a legacy boolean `opts` is `quiet`, and a quiet legacy caller
-  is the harness. If a run is active, push onto the queue (read
-  vim.b, copy, write back — vim.b tables are snapshots), emit progress event
-  `{type="steer_queued"}`, notify "steering queued" unless `quiet` is set
-  (harness-generated steering — a subagent completion notice — must not toast
-  at the user). If no run is active,
-  return false (callers fall back to `loop.start`). The return value is
-  therefore the ATOMIC "is a run active" test: `fn.session_notify` relies on
-  there being no window between the check and the enqueue. A user-sourced
-  steer, like a user-sourced `loop.start(bufnr, opts)` (source defaults to
-  `"user"`), re-arms watch wakes (see "Lifecycle watches").
+- `loop.steer(bufnr, text, opts)`: `opts = { quiet, source, phone }` (source
+  defaults to `"user"`; `phone` stores `phone = true` on the entry); a legacy
+  boolean `opts` is `quiet`, and a quiet legacy caller is the harness. If a run
+  is active, push onto the queue (read vim.b, copy, write back — vim.b tables
+  are snapshots), emit progress event `{type="steer_queued"}`, notify "steering
+  queued" unless `quiet` is set (harness-generated steering — a subagent
+  completion notice — must not toast at the user). If no run is active, return
+  false (callers fall back to `loop.start`). The return value is therefore the
+  ATOMIC "is a run active" test: `fn.session_notify` relies on there being no
+  window between the check and the enqueue. A user-sourced steer, like a
+  user-sourced `loop.start(bufnr, opts)` (source defaults to `"user"`), re-arms
+  watch wakes (see "Lifecycle watches").
 - A non-empty queue ends a `spawn_wait` in progress early, so the agent reads
   the entry at its next turn (see `spawn_wait`). It ends fanout's
   `delegation.wait` early too, but fanout keeps waiting for the worker's run
@@ -1000,6 +1008,27 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   not undone. Submission goes through the contextual human adapter when
   enabled. Delivery clears the draft if its text still matches the snapshot;
   text edited while a submission is pending remains in the composer.
+- `steering.deliver(bufnr, text, on_result)` is the typed-submit path without
+  the draft, for straps-messenger's phone messages. It refuses under
+  contextual authorization (`contextual_human.installed()` or
+  `loop.contextual_enabled()`), for an unloaded buffer, and for text without a
+  non-space character. A running session gets `loop.steer` with `phone =
+  true`. An idle session gets `loop.can_start`, then `provenance.append` and
+  `loop.start`; a temporary `User StrapsRunStart` autocmd for the buffer tells
+  `started` from `appended` when `loop.start` raises. While a send-now stop is
+  pending, deliveries wait in a per-buffer list. Both `stop_then` callbacks
+  flush it: the finish callback calls the typed `submit` inside `pcall`,
+  flushes, then re-raises, so the typed text starts the run and the phone text
+  steers it. A waiting delivery that raises reports `refused` with
+  `error: MESSAGE`. `steering.cancel` (`BufUnload`, `:StrapsStop`,
+  `:StrapsTaskReset`) reports `dropped` for each waiting entry.
+- A `User StrapsRunEnd` autocmd schedules a check: when no send-now stop is
+  pending, the buffer has no run, and the queue still holds a `phone = true`
+  entry, Straps notifies "straps: a phone message is queued in FILE and goes
+  with the next send". The send-now finish callback runs the same check after
+  its flush, for a typed submit that starts no run. The transaction-fault path
+  fires no `StrapsRunEnd`, so `steering.stranded_phone(bufnr)` (fault plus a
+  queued `phone = true` entry) lets the caller report that case.
 
 ### One session buffer
 
@@ -2000,9 +2029,13 @@ breakpoints so the replayed prefix becomes a server-side cache hit:
 
 ### Automatic transcript rollover
 
-**At 80% of a known usable input allowance, Straps starts a successor transcript and preserves the full predecessor.** The check runs before a provider request in a file-backed session. It uses the active model and route; an unknown allowance skips rollover. The estimate does not guarantee provider acceptance. There is no user limit, idle timer or automatic in-place reduction.
+**At 90% of a known usable input allowance, Straps starts a successor transcript and preserves the full predecessor.** The check runs before a provider request in a file-backed session. It uses the active model and route; an unknown allowance skips rollover. The estimate does not guarantee provider acceptance. There is no user limit, idle timer or automatic in-place reduction.
 
-An unsubmitted draft defers rollover. The summarizer receives the whole transcript in one tool-free request; refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It includes the original and latest submitted human messages without duplicating a single submission. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
+For ordinary requests, Straps keeps the last complete native request’s input count and request fingerprints in memory per buffer. The count includes cache reads and writes. The provider, model, route and account must match. The previous history must remain a prefix, ignoring Anthropic cache marker placement. Straps adds a byte estimate for appended items, changed request fields and growth in reasoning replay. It takes no credit for removed fields or reduced replay. A mismatch, missing or invalid usage, a credential retry or an ineligible dispatch leaves the next check with the full request estimate.
+
+Straps uses the lower of two summary estimates when ordinary usage matches. The first estimates the full prepared summary. The second adds the ordinary token estimate to the estimated cost of the remaining summary bytes. Straps excludes each matching message text or tool result from that byte count once, in transcript order. It charges unmatched text, formatting, encoding overhead and summary instructions at the full rate. Without matching usage, Straps uses the full estimate. The successor always gets a separate full estimate. The summary estimate does not trigger rollover. An append can keep the ordinary estimate below 90% even when the whole transcript exceeds the summary allowance. If the transcript still exceeds that allowance at rollover, Straps stops on the predecessor before sending the summary.
+
+An unsubmitted draft defers rollover. The summarizer receives the whole transcript in one tool-free request; refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It reads the original and latest submitted human messages once each, ignoring intermediate submission metadata. New ordinary submissions use the `editable` marker suffix. Rollover reads their current text and removes one separator before the next block. For older submissions and instructions with piped data, rollover checks the predecessor’s line count and digest. It copies the instruction into an editable block without the piped data or digest. If either required submission fails validation, rollover reports its marker line. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
 
 When steering arrives during a successful summary request, Straps checks the saved session and requires an empty draft. Submitting a draft can change the buffer tick, modified flag and file change time. The retry check ignores those fields and compares the file identity and contents. Commit still compares the full snapshot. Straps discards the summary, drains the queue and prepares the same turn again without repeating turn hooks or tool restoration. After three retries, another interruption stops the run with the queue intact.
 
@@ -4127,6 +4160,11 @@ pipeline. show_user, `gf` (`ui.open_file_ref`) and session transcripts keep a pl
   buffer, so other sessions cannot open it by name. Both tools refuse while
   contextual authorization is active (`registry.authorization_active()`), since its
   assessment and replay record full inputs. Tests in `tests/capture_pipe_spec.lua`.
+
+  Lua tools that need the exit status and both streams call `pipeline.observe_command(input, ctx)`.
+  It uses the same command stage without stdin or a capture handle. A normal nonzero exit returns
+  both streams after guards. A signal raises an error even when the process reports exit code zero.
+  The capture byte limit applies before and after guards.
 
 #### Per-session findings-list isolation (quickfix is global!)
 

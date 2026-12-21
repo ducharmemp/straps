@@ -1018,7 +1018,8 @@ PERMISSION COMMANDS~
 :StrapsAuto [off, all or {cats}]
 			Grant capability categories to the current session so
 			the matching tool calls run without a confirm prompt
-			(session buffers only). |:StrapsAuto| edit,exec grants
+			(session buffers only). Protected paths still prompt
+			(|hook.confirm|). |:StrapsAuto| edit,exec grants
 			those categories; `all` includes `agent_tool`. With
 			Snacks, no argument opens a multi-select picker with
 			current grants selected. Tab
@@ -1472,9 +1473,12 @@ quiet_tool_loads	(boolean) true. A tool that loads a file you do not
 			buffer. `BufReadPre` never runs for it. Files a tool
 			writes still fire `BufWritePost`. A file whose name
 			matches a `BufReadPre` or `BufReadCmd` pattern other
-			than `*`, such as gzip's `*.gz` or `zipfile:*`, loads
-			with every event. So does every load while a one-shot
-			`BufReadPre`, `BufRead`, `BufReadPost` or `BufNewFile`
+			than `*`, such as gzip's `*.gz`, loads with every
+			event. A name that starts with a URI scheme, such as
+			`zipfile://` or `term://`, is refused instead
+			(|fn.load_file_buf|). Every load also fires every
+			event while a one-shot `BufReadPre`, `BufRead`,
+			`BufReadPost` or `BufNewFile`
 			autocmd with pattern `*` exists, so plugins that set
 			themselves up on the first read, such as snacks.nvim's
 			bigfile, still do. false loads every file with every
@@ -2010,9 +2014,9 @@ Grants are stored as `cap:<category>` keys in the registry's per-session grant
 set (`registry.granted(bufnr)`; not a buffer variable, which any Lua the agent
 runs could write). `off` clears
 only those keys, so editdir: and per-tool grants stay. Grant categories to a
-subagent with `spawn`'s `allow` (see |straps-subagents|). Category grants are
-path-unrestricted: an `edit` grant covers every path, including a trusted
-`.straps.lua`.
+subagent with `spawn`'s `allow` (see |straps-subagents|). An `edit` grant
+covers every path except the protected ones, such as a `.straps.lua` or a
+file under `stdpath("config")`, which always prompt (|hook.confirm|).
 
 For finer-grained policy, redefine |fn.capability|. The redefinition must
 classify the calls you want into a new category AND add that category to the
@@ -2244,8 +2248,10 @@ category is not granted.
 A restricted child gets these rules: read-only calls, granted
 categories/tools, builtin watch/unwatch calls on any agent, and builtin
 messages to `"parent"` run unprompted. Every other call is denied without a
-dialog. `readonly = true` is the same as `allow = {}`, including those watch
-and messaging exceptions. `readonly` and `allow` together error.
+dialog, and so is a granted edit, delete or move that names a protected
+path (|hook.confirm|). `readonly = true` is the same as `allow = {}`,
+including those watch and messaging exceptions. `readonly` and `allow`
+together error.
 See |straps-auto|.
 
 A spawned child's opening task shows the parent's agent number. The
@@ -2560,8 +2566,8 @@ Sent to the provider~
   The system prompt also carries the working directory's absolute path, the
   platform, the Neovim version, the date, the names of up to 30 non-hidden
   files and directories in the working directory with a count of the rest,
-  and for git the branch name and the changed-file count
-  (|fn.system_prompt_env|).
+  and for git the branch name, read from the repository's `HEAD` file
+  without starting git (|fn.system_prompt_env|).
 - Over an `http://` base URL, such as a remote `llamacpp_base_url`, the key
   and the session transcript travel in plain text; anyone on the network
   path can read them and alter the response (|straps-llamacpp|).
@@ -2602,8 +2608,15 @@ Sent elsewhere~
   browser opener as a command-line argument, and listens on loopback port
   1455 for up to 15 minutes. SECURITY.md in the repository describes what
   other local users can do with both.
-- `fetch_url` and shell commands reach whatever hosts the agent names, after
-  the permission gate.
+- Shell commands reach whatever hosts the agent names, after the permission
+  gate. `fetch_url` does too, except that it refuses loopback, private,
+  link-local, carrier-NAT (`100.64.0.0/10`), benchmark (`198.18.0.0/15`) and
+  multicast addresses, the same ranges when embedded in `::ffff:0:0/96` or
+  `64:ff9b::/96`, `localhost` names, URLs with `user@`, and numeric hosts
+  not written as four decimal octets. It connects only to the addresses it
+  checked and ignores proxy environment variables, so it fails where the
+  internet is reachable only through a proxy. Write an internationalized
+  host name in its `xn--` form.
 
 Kept on disk~
 - Transcripts: `*.straps` files under `session_dir` (default
@@ -3044,9 +3057,11 @@ changes while files load:
   stop while files load leaves the previous list in place; a stop while it
   places diagnostics keeps the new list and the diagnostics placed so far.
   Closing the session clears its list and diagnostics.
-- `bulk_replace` changes nothing. It refuses when an entry's file buffer was
-  wiped before the call, and when a file fails to load, a file in the list is
-  closed, or the list's files or entry texts change while files load.
+- `bulk_replace` changes nothing. It skips an entry whose buffer is not a
+  file (a URI-scheme name such as `term://`, or a non-empty 'buftype') and
+  reports how many buffers it skipped. It refuses when an entry's file buffer
+  was wiped before the call, and when a file fails to load, a file in the
+  list is closed, or the list's files or entry texts change while files load.
 - `move_files` moves nothing. It refuses when a source is removed or a
   destination created while files load.
 - `delete_files` deletes nothing. It refuses when a target is removed, or its
@@ -3208,14 +3223,28 @@ hook.confirm(name, input, ctx, call_id?) -> allowed, reason, source
 		|:StrapsInspect| or `i` in the review float opens it
 		in a split. Decide with `gy` or |:StrapsPermission|.
 		Directory grants cover `write_file`, `edit_file` and
-		`patch_file` when |fn.capability| returns `edit`.
+		`patch_file` when |fn.capability| returns `edit`. The
+		target is resolved first: symbolic links are followed,
+		a dangling one included, and `..` after a missing
+		directory removes one component, so a path that leaves
+		the granted directory prompts.
 		"Always all edits" (`editfiles:*`) covers every
 		|fn.capability| `edit` call, including bulk_replace,
 		rename_symbol, format, move_file(s), undo_edit and code_action
 		with an index; those tools also offer it.
 		delete_file/delete_files offer only Yes / No and warn that
-		deletion is not undo-reversible. registry_define also offers
-		no "Always this tool" option and ignores tool-name grants.
+		deletion is not undo-reversible. No grant covers a
+		protected path: a write, delete or move destination
+		under `stdpath("config")`, the credential directory,
+		the trust store, the session tool store,
+		`stdpath("data")/site`, a `.git` or
+		`.jj` directory, or named `.straps.lua`, `.nvim.lua`,
+		`.nvimrc`, `.exrc` or `.envrc` always prompts Yes / No,
+		and a restricted child is refused it. bulk_replace,
+		language-server edits and the source of a move are not
+		checked; SECURITY.md lists the limits. registry_define also
+		offers no "Always this tool" option and ignores tool-name
+		grants.
 		Grants persist via `registry.grant`; "Always this tool" stores
 		`registry.tool_grant_key(name)`
 		(`<name>@v<version>[@<bufnr>]`). A redefinition or session
@@ -3778,10 +3807,14 @@ fn.system_prompt_skills() -> string
 				`key: value` line each for the working
 				directory, platform, Neovim version, date, a
 				top-level listing of the working directory and
-				version control. After the first call for a
-				working directory, the git branch and
-				changed-file count come from a background
-				refresh started by an earlier call. `_project` holds the
+				version control. For git the line is
+				`vcs: git (branch <name>)`, `vcs: git
+				(detached at <8 hex characters>)` or
+				`vcs: git`, read from the git directory's
+				`HEAD` file. No git process runs, because
+				`git status` runs commands a repository
+				configures, so the prompt has no changed-file
+				count. `_project` holds the
 				AGENTS.md and CLAUDE.md files in
 				`stdpath('config')/straps`, the home
 				directory, and the working directory and each
@@ -3850,9 +3883,13 @@ fn.load_file_buf(buf) -> loaded_now
 		|straps-config-quiet_tool_loads| and
 		|straps-config-quiet_load_groups|. Returns false and changes
 		nothing when the buffer is already loaded. Raises what
-		`bufload` raises. A redefined tool that loads files must
-		call it to get this behavior; a plain `vim.fn.bufload` fires
-		every event.
+		`bufload` raises, and raises `load_file_buf: not a file
+		path: <name>` for an unloaded buffer whose name starts
+		with a URI scheme (`term://`, `zipfile://`, `oil://`),
+		because loading such a buffer runs its handler; every
+		file tool refuses such a path the same way. A redefined
+		tool that loads files must call it to get this behavior;
+		a plain `vim.fn.bufload` fires every event.
 						*fn.arm_conflict*
 fn.arm_conflict(buf)
 		Creates the buffer-local `straps_reconcile_<buf>` augroup
@@ -4021,19 +4058,20 @@ These Lua modules serve plugins that build on Straps. Registry entries
 (|straps-registry|), hooks (|straps-hooks|) and events (|straps-events|) are
 the other extension points.
 
-							*straps-small-model*
+							*straps-model-request*
 ONE REQUEST WITHOUT TOOLS OR HISTORY~
 
 From a Lua tool in a parentless session outside contextual mode, call
-`require('straps.small_model').prepare(ctx, resolve_options)`. Use the tool's
+`require('straps.model_request').prepare(ctx, resolve_options)`. Use the tool's
 `ctx`. Select the provider and model from trusted plugin settings. Keep
 routing options out of the tool arguments. >lua
-    local route = require('straps.small_model').prepare(ctx, resolve_options)
+    local route = require('straps.model_request').prepare(ctx, resolve_options)
     if not route.current() then error('Review settings changed') end
     local answer = route.request(instructions, vim.json.encode(data), validate)
 <
 `resolve_options()` returns a table with `provider`, `model` and optional
-OpenAI `effort`. Model IDs must be nonempty strings without whitespace or
+OpenAI `effort`. Choose any model ID the provider supports, regardless of
+model size or cost. The ID must be a nonempty string without whitespace or
 control characters. Set `effort` to `low`, `medium` or `high`. Use `off` to
 omit the effort field. The provider can differ from the session provider.
 - `openai`: default endpoint with an API key or a current Codex login.
@@ -4138,7 +4176,8 @@ the session as if you typed it in the composer and pressed Enter, without the
 draft: it steers a running session, and in an idle session it becomes a
 submitted user block and starts a run. `on_result(result, reason)` runs once
 unless `deliver` raises:
-- `steered`: Straps queues the text as steering, with `phone = true`.
+- `steered`: Straps queues the text as steering, with `phone = true`. As with
+  typed steering, the editor shows the "straps: steering queued" toast.
 - `started`: the text is in the transcript and a run started, even if the run
   ended at once.
 - `appended`: the text is in the transcript and no run started; `reason`

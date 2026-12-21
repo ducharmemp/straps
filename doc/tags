@@ -271,6 +271,7 @@ straps-keys	straps.txt	/*straps-keys*
 straps-layers	straps.txt	/*straps-layers*
 straps-llamacpp	straps.txt	/*straps-llamacpp*
 straps-mappings	straps.txt	/*straps-mappings*
+straps-model-request	straps.txt	/*straps-model-request*
 straps-models-tool	straps.txt	/*straps-models-tool*
 straps-multiplayer	straps.txt	/*straps-multiplayer*
 straps-options	straps.txt	/*straps-options*
@@ -288,7 +289,6 @@ straps-session	straps.txt	/*straps-session*
 straps-setup	straps.txt	/*straps-setup*
 straps-skill-files	straps.txt	/*straps-skill-files*
 straps-skills	straps.txt	/*straps-skills*
-straps-small-model	straps.txt	/*straps-small-model*
 straps-statusline	straps.txt	/*straps-statusline*
 straps-steering	straps.txt	/*straps-steering*
 straps-subagents	straps.txt	/*straps-subagents*

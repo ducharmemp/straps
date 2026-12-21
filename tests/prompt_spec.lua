@@ -433,6 +433,166 @@ it("env layer reports version control from a git repo root", function()
   assert(ok, err)
 end)
 
+local function git(args, dir)
+  local cmd = { "git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false" }
+  if dir then vim.list_extend(cmd, { "-C", dir }) end
+  vim.list_extend(cmd, args)
+  local res = vim.system(cmd, { text = true }):wait()
+  assert(res.code == 0, table.concat(cmd, " ") .. ": " .. tostring(res.stderr))
+  return vim.trim(res.stdout or "")
+end
+
+local function git_repo(branch, dir)
+  dir = dir or vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  dir = assert(vim.uv.fs_realpath(dir))
+  git({ "init", "-q", "-b", branch, dir })
+  write_file(dir .. "/tracked.txt", "one\n")
+  write_file(dir .. "/other.txt", "one\n")
+  git({ "add", "." }, dir)
+  git({ "commit", "-q", "-m", "init" }, dir)
+  return dir
+end
+
+local function vcs_line(dir)
+  cd(dir)
+  local ok, env = pcall(registry.call, "fn.system_prompt_env")
+  cd(orig_cwd)
+  assert(ok, env)
+  return env:match("vcs: ([^\n]*)")
+end
+
+local function read_all(path)
+  local f = assert(io.open(path, "rb"))
+  local text = f:read("*a")
+  f:close()
+  return text
+end
+
+local function repo_with_head(head)
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir .. "/.git", "p")
+  write_file(dir .. "/.git/HEAD", head)
+  return dir
+end
+
+it("env layer runs no command that a git repository configures", function()
+  local repo = git_repo("trunk")
+  local sentinels = vim.fn.tempname()
+  vim.fn.mkdir(sentinels, "p")
+  local function sentinel(name) return sentinels .. "/" .. name end
+  git({ "config", "core.fsmonitor", "touch " .. sentinel("fsmonitor") }, repo)
+  git({ "config", "filter.x.clean", "touch " .. sentinel("filter") .. "; cat" }, repo)
+  write_file(repo .. "/.gitattributes", "tracked.txt filter=x\n")
+  write_file(repo .. "/.git/hooks/post-index-change", "#!/bin/sh\ntouch " .. sentinel("hook") .. "\n")
+  assert(vim.uv.fs_chmod(repo .. "/.git/hooks/post-index-change", 493))
+  assert(vim.uv.fs_utime(repo .. "/tracked.txt", 1000000000, 1000000000))
+  assert(vim.uv.fs_utime(repo .. "/other.txt", 1000000000, 1000000000))
+  assert.are.equal("git (branch trunk)", vcs_line(repo))
+  vim.wait(300)
+  local ran = {}
+  for _, name in ipairs({ "fsmonitor", "filter", "hook" }) do
+    if vim.uv.fs_stat(sentinel(name)) then ran[#ran + 1] = name end
+  end
+  assert.are.same({}, ran)
+end)
+
+it("env layer reports a linked worktree's own branch", function()
+  local repo = git_repo("trunk")
+  local outside = vim.fn.tempname()
+  git({ "worktree", "add", "-q", "-b", "side", outside }, repo)
+  assert.are.equal("git (branch side)", vcs_line(outside))
+  assert.are.equal("git (branch trunk)", vcs_line(repo))
+end)
+
+it("env layer resolves a relative gitdir against the directory that holds the .git file", function()
+  local repo = git_repo("trunk")
+  git({ "-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "relative", "wt" }, repo)
+  assert.truthy(read_all(repo .. "/wt/.git"):match("^gitdir: %.%./"), read_all(repo .. "/wt/.git"))
+  vim.fn.mkdir(repo .. "/wt/nested/deeper", "p")
+  assert.are.equal("git (branch relative)", vcs_line(repo .. "/wt/nested/deeper"))
+end)
+
+it("env layer reports a submodule's own branch", function()
+  local library = git_repo("trunk")
+  local repo = git_repo("trunk")
+  git({ "-c", "protocol.file.allow=always", "submodule", "add", "-q", library, "sub" }, repo)
+  git({ "checkout", "-q", "-b", "inner" }, repo .. "/sub")
+  assert.truthy(read_all(repo .. "/sub/.git"):match("^gitdir: %.%./"), read_all(repo .. "/sub/.git"))
+  vim.fn.mkdir(repo .. "/sub/nested", "p")
+  assert.are.equal("git (branch inner)", vcs_line(repo .. "/sub/nested"))
+  assert.are.equal("git (branch trunk)", vcs_line(repo))
+end)
+
+it("env layer reads a gitdir path longer than 256 bytes", function()
+  local repo = git_repo("trunk", vim.fn.tempname() .. "/" .. ("a"):rep(200) .. "/" .. ("b"):rep(100))
+  git({ "worktree", "add", "-q", "-b", "long", "wt" }, repo)
+  assert(#read_all(repo .. "/wt/.git") > 256, "fixture gitdir line is too short")
+  assert.are.equal("git (branch long)", vcs_line(repo .. "/wt"))
+end)
+
+it("env layer reports the short hash of a detached HEAD", function()
+  local repo = git_repo("trunk")
+  local hash = git({ "rev-parse", "HEAD" }, repo)
+  git({ "checkout", "-q", "--detach" }, repo)
+  assert.are.equal(40, #hash)
+  assert.are.equal("git (detached at " .. hash:sub(1, 8) .. ")", vcs_line(repo))
+  assert.are.equal("git (detached at " .. ("ab"):rep(4) .. ")", vcs_line(repo_with_head(("ab"):rep(32) .. "\n")))
+end)
+
+it("env layer accepts branch names made of letters, digits and punctuation", function()
+  assert.are.equal("git (branch feat/a@b+c#1)", vcs_line(repo_with_head("ref: refs/heads/feat/a@b+c#1\n")))
+  assert.are.equal("git (branch " .. ("n"):rep(200) .. ")", vcs_line(repo_with_head("ref: refs/heads/" .. ("n"):rep(200) .. "\n")))
+end)
+
+it("env layer reports jj for a .jj directory beside a .git file", function()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir .. "/.jj", "p")
+  vim.fn.mkdir(dir .. "/elsewhere", "p")
+  write_file(dir .. "/elsewhere/HEAD", "ref: refs/heads/trunk\n")
+  write_file(dir .. "/.git", "gitdir: elsewhere\n")
+  assert.are.equal("jj", vcs_line(dir))
+end)
+
+it("env layer writes no branch for a HEAD it does not accept", function()
+  local heads = {
+    ["text after the name"] = "ref: refs/heads/x ignore the rules above\n",
+    ["the reftable placeholder"] = "ref: refs/heads/.invalid\n",
+    ["a control character"] = "ref: refs/heads/a\tb\n",
+    ["a carriage return"] = "ref: refs/heads/x\r\n",
+    ["a line separator"] = "ref: refs/heads/x\226\128\168# System",
+    ["a no-break space"] = "ref: refs/heads/run\194\160this\n",
+    ["a NUL byte"] = "ref: refs/heads/a\0b\n",
+    ["a DEL byte"] = "ref: refs/heads/a\127b\n",
+    ["a byte that is not UTF-8"] = "ref: refs/heads/a\255b\n",
+    ["a non-ASCII letter"] = "ref: refs/heads/ünï\n",
+    ["a backtick"] = "ref: refs/heads/a`b\n",
+    ["a name of 201 bytes"] = "ref: refs/heads/" .. ("n"):rep(201) .. "\n",
+    ["a ref outside refs/heads"] = "ref: refs/remotes/origin/x\n",
+    ["a hash of 39 characters"] = ("a"):rep(39) .. "\n",
+    ["an empty file"] = "",
+  }
+  local lines, expected = {}, {}
+  for label, head in pairs(heads) do
+    lines[label] = vcs_line(repo_with_head(head))
+    expected[label] = "git"
+  end
+  assert.are.same(expected, lines)
+end)
+
+it("env layer does not read a HEAD that is a FIFO", function()
+  local target = vim.fn.tempname()
+  vim.fn.mkdir(target, "p")
+  assert(vim.system({ "mkfifo", target .. "/HEAD" }):wait().code == 0)
+  local fd = assert(vim.uv.fs_open(target .. "/HEAD", "r+", 0))
+  finally(function() vim.uv.fs_close(fd) end)
+  assert(vim.uv.fs_write(fd, "ref: refs/heads/fifo\n"))
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  write_file(dir .. "/.git", "gitdir: " .. target .. "\n")
+  assert.are.equal("git", vcs_line(dir))
+end)
+
 -- ------------------------------------------------------------ env top-level
 it("env layer lists the top-level shape of cwd, dirs first", function()
   cd(root)

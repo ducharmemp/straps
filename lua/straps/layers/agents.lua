@@ -1549,6 +1549,7 @@ return function(input, ctx)
     if type(e.text) ~= "string" or e.text == "" then return "empty text" end
     if vim.api.nvim_buf_get_name(b) == "" then return "buffer has no name" end
     if vim.b[b].straps_session then return "straps session buffer" end
+    if not require("straps.findings").is_file_buffer(b) then return "not a file buffer" end
     pcall(require("straps.registry").call, "fn.load_file_buf", b)
     local lnum = tonumber(e.lnum) or 0
     if lnum < 1 then return "no line" end

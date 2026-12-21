@@ -4,8 +4,8 @@
 -- loads no buffer and places tracking marks when a buffer loads; set_locations
 -- yields between bufadd calls with a run ctx and refuses a session wiped while
 -- it yielded; glob runs glob() in a child Neovim through ctx.await and returns
--- what vim.fn.glob returns; fn.system_prompt_env serves cached git values
--- without waiting after the first call for a working directory; findings.pacer
+-- what vim.fn.glob returns; fn.system_prompt_env starts no process in a git
+-- repository and reads the branch from the git directory's HEAD; findings.pacer
 -- yields after a slice and reports a cancel; findings.wait_turn makes a waiter
 -- yield once a slice has passed, lets one of several yielding waiters claim per
 -- tick, lets a waiter inside the slice through, and reports a cancel.
@@ -319,40 +319,39 @@ end)
 
 -- ---------------------------------------------------------- env prompt git
 
-it("fn.system_prompt_env waits only on the first call for a git repository", function()
+it("fn.system_prompt_env starts no process in a git repository", function()
   local repo = vim.fn.tempname()
   vim.fn.mkdir(repo, "p")
   assert(vim.system({ "git", "init", "-q", "-b", "trunk", repo }):wait().code == 0)
   assert(vim.system({ "git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false",
     "commit", "-q", "--allow-empty", "-m", "init" }):wait().code == 0)
-  write(repo .. "/dirty.txt", "x")
   local cwd = vim.fn.getcwd()
   vim.cmd.cd(repo)
-  local system, waits = vim.system, 0
+  local started = {}
+  local starters = { { vim, "system" }, { vim.fn, "system" }, { vim.fn, "systemlist" }, { vim.fn, "jobstart" }, { vim.uv, "spawn" },
+    { io, "popen" }, { os, "execute" } }
+  local originals = {}
+  for i, starter in ipairs(starters) do originals[i] = starter[1][starter[2]] end
+  local function restore()
+    for i, starter in ipairs(starters) do starter[1][starter[2]] = originals[i] end
+  end
   finally(function()
-    vim.system = system
+    restore()
     vim.cmd.cd(cwd)
   end)
-  vim.system = function(cmd, opts, on_exit)
-    local proc = system(cmd, opts, on_exit)
-    if on_exit then return proc end
-    return setmetatable({ wait = function(self, ...) waits = waits + 1; return proc:wait(...) end }, { __index = proc })
+  for i, starter in ipairs(starters) do
+    starter[1][starter[2]] = function(...)
+      started[#started + 1] = starter[2]
+      return originals[i](...)
+    end
   end
   local first = registry.call("fn.system_prompt_env")
-  local first_waits = waits
-  local cache = require("straps.provider").git_status_cache
-  local entry = cache[vim.fn.getcwd()]
-  assert(vim.wait(5000, function() return entry and not entry.running.branch and not entry.running.status end, 10), "refresh did not finish")
-  write(repo .. "/second.txt", "x")
   local second = registry.call("fn.system_prompt_env")
-  local second_waits = waits - first_waits
-  assert(vim.wait(5000, function() return not entry.running.status end, 10), "refresh did not finish")
-  local third = registry.call("fn.system_prompt_env")
-  assert.are.equal(2, first_waits)
-  assert.are.equal(0, second_waits)
-  assert.truthy(first:find("vcs: git %(branch trunk%), dirty: 1 changed files"), first)
-  assert.truthy(second:find("vcs: git %(branch trunk%), dirty: 1 changed files"), second)
-  assert.truthy(third:find("vcs: git %(branch trunk%), dirty: 2 changed files"), third)
+  restore()
+  assert.are.same({}, started)
+  assert.are.equal("git (branch trunk)", first:match("vcs: ([^\n]*)"))
+  assert.are.equal(first, second)
+  assert.is_nil(require("straps.provider").git_status_cache)
 end)
 
 it("fn.system_prompt_env keeps a worktree inside a repository apart from the repository", function()

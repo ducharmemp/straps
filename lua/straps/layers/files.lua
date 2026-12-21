@@ -39,7 +39,7 @@ return function(input, ctx)
   if type(path) ~= "string" or path == "" then
     error("read_file: path must be a non-empty string", 0)
   end
-  local full = vim.fn.fnamemodify(path, ":p")
+  local full = require("straps.state").file_path(path, "read_file")
   local existing = -1
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_get_name(b) == full then existing = b break end
@@ -134,7 +134,7 @@ return function(input, ctx)
   if type(path) ~= "string" or path == "" then
     error("write_file: path must be a non-empty string", 0)
   end
-  local full = vim.fn.fnamemodify(path, ":p")
+  local full = require("straps.state").file_path(path, "write_file")
   local dir = vim.fn.fnamemodify(full, ":h")
   if dir ~= "" and dir ~= "." and vim.fn.isdirectory(dir) == 0 then
     vim.fn.mkdir(dir, "p")
@@ -268,7 +268,7 @@ return function(input, ctx)
   if type(old) ~= "string" or old == "" then
     error("edit_file: old_string must be a non-empty string", 0)
   end
-  local full = vim.fn.fnamemodify(path, ":p")
+  local full = require("straps.state").file_path(path, "edit_file")
 
   -- Load (or reuse) the file's buffer; the buffer's current lines are the
   -- haystack, so an already-open buffer's unsaved edits are matched as-is.
@@ -432,7 +432,7 @@ return function(input, ctx)
   if type(input.hunks) ~= "table" or #input.hunks == 0 then
     error("patch_file: hunks must be a non-empty array", 0)
   end
-  local full = vim.fn.fnamemodify(path, ":p")
+  local full = require("straps.state").file_path(path, "patch_file")
   local bok, buf = pcall(vim.fn.bufadd, full)
   if not bok or not buf or buf == 0 then
     error("patch_file: could not create a buffer for " .. tostring(path) .. ": " .. tostring(buf), 0)
@@ -552,6 +552,8 @@ end
     name = "fn.load_file_buf",
     kind = "fn",
     doc = "Load a file buffer for a tool. Called as (buf) -> loaded_now; raises what bufload raises."
+      .. " A buffer that is not loaded and whose name starts with a URI scheme (term://, oil://, zipfile://) is"
+      .. " refused with 'load_file_buf: not a file path: <name>' and is not loaded."
       .. " An already loaded buffer is returned untouched (false). Otherwise the buffer is loaded with"
       .. " OptionSet, BufReadPre, BufRead/BufReadPost, BufNewFile, BufEnter, BufWinEnter, BufLeave and"
       .. " BufWinLeave ignored, so plugins that attach on those events (gitsigns, for one) skip files an"
@@ -562,7 +564,7 @@ end
       .. " vim.notify at WARN and does not stop the others. The buffer is marked b:straps_quiet_load;"
       .. " the first time it appears in a window (floats included), BufReadPost runs for every group."
       .. " BufReadPre never runs for it. A file whose name matches a BufReadPre or BufReadCmd autocmd"
-      .. " pattern other than * (gzip's *.gz, oil://*, zipfile:*) loads with every event, because those"
+      .. " pattern other than * (gzip's *.gz) loads with every event, because those"
       .. " plugins produce the buffer contents. While a one-shot (once) BufReadPre, BufRead, BufReadPost or"
       .. " BufNewFile autocmd with pattern * exists, the load fires every event, so plugins that set"
       .. " themselves up on the first read (snacks bigfile) still do. config.quiet_tool_loads = false loads every file with"

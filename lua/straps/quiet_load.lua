@@ -59,6 +59,7 @@ end
 
 function M.load(buf)
   if api.nvim_buf_is_loaded(buf) then return false end
+  require("straps.state").file_path(api.nvim_buf_get_name(buf), "load_file_buf")
   vim.b[buf].straps_tool_nofixeol = nil
   local cfg = config()
   if cfg.quiet_tool_loads == false or M.needs_full_read(api.nvim_buf_get_name(buf)) then

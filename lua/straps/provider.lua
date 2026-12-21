@@ -18,8 +18,6 @@
 
 local M = {}
 
-M.git_status_cache = {}
-
 -- Every provider straps knows, in picker order. Each slot names the config
 -- keys and the vim.b variable for that provider (model_key, models_key,
 -- base_url_key, buf_model_var), an optional default_model, and server_context
@@ -3512,8 +3510,8 @@ Some tool calls prompt the user for approval.
 - ask_user chooses between real alternatives; never use it as a
   shall-I-proceed dialog — the confirm gate already is one. The exception
   is a write to the user's Neovim configuration (stdpath("config")). That
-  configuration runs at startup without a trust prompt, and an edit grant
-  can let the write through without a dialog. Show the full resulting
+  configuration runs at startup without a trust prompt, and the confirm
+  dialog for it shows a diff, not the whole file. Show the full resulting
   file text with ask_user (options yes and no) and write only after the
   user picks yes; in a session without ask_user, put the text in your
   final reply and do not write the file.
@@ -3901,8 +3899,8 @@ local SYSTEM_PROMPT_ENV_SRC = [==[
 -- Environment layer of the system prompt: one "key: value" line each for
 -- cwd, platform, nvim version, date, a one-level top-level listing of cwd
 -- (so the first exploration round trip is unnecessary) and version
--- control. Every external command is pcall-wrapped with a short timeout;
--- on any failure the block simply degrades to fewer lines. Never errors.
+-- control. It starts no external command; a failed read gives fewer
+-- lines. Never errors.
 return function()
   local lines = {}
   local function add(k, v)
@@ -3957,60 +3955,45 @@ return function()
 
   -- Version control: .jj wins over .git (colocated repos have both).
   pcall(function()
-    local function find_dir(name)
-      return vim.fs.find(name, { upward = true, path = cwd, type = "directory" })[1]
+    local uv = vim.uv
+    local function find(name, kind)
+      return vim.fs.find(name, { upward = true, path = cwd, type = kind })[1]
     end
-    local jj = find_dir(".jj")
-    local git = find_dir(".git")
+    local function read_file(path, limit)
+      local stat = uv.fs_stat(path)
+      if not stat or stat.type ~= "file" then return nil end
+      local fd = uv.fs_open(path, "r", 0)
+      if not fd then return nil end
+      local text = uv.fs_read(fd, limit)
+      uv.fs_close(fd)
+      return text
+    end
+    local function git_dir(path)
+      local stat = uv.fs_stat(path)
+      if not stat then return nil end
+      if stat.type == "directory" then return path end
+      local target = (read_file(path, 4352) or ""):match("^gitdir: ([^\r\n]+)")
+      if not target then return nil end
+      if target:sub(1, 1) ~= "/" then target = vim.fs.dirname(path) .. "/" .. target end
+      return target
+    end
+    local function head_description(dir)
+      local line = (read_file(dir .. "/HEAD", 256) or ""):match("^[^\n]*")
+      local name = line:match("^ref: refs/heads/(.+)$")
+      local valid = name and #name <= 200 and name ~= ".invalid" and name:match("^[A-Za-z0-9._/@+#=-]+$")
+      if valid then return " (branch " .. name .. ")" end
+      if (#line == 40 or #line == 64) and not line:find("%X") then return " (detached at " .. line:sub(1, 8) .. ")" end
+      return ""
+    end
+    local jj = find(".jj", "directory")
     if jj then
-      add("vcs", git and "jj (colocated git)" or "jj")
-    elseif git then
-      local cache = require("straps.provider").git_status_cache
-      local known = cache[cwd]
-      local git_path = require("straps.executable")("git", cwd)
-      local commands = {
-        branch = { git_path, "rev-parse", "--abbrev-ref", "HEAD" },
-        status = { git_path, "status", "--porcelain" },
-      }
-      local function value(res)
-        if type(res) == "table" and res.code == 0 then return res.stdout or "" end
-        return nil
-      end
-      local function refresh(entry, key)
-        if entry.running[key] then return end
-        entry.running[key] = true
-        local started = pcall(vim.system, commands[key], { cwd = cwd, text = true, timeout = 10000 }, function(res)
-          vim.schedule(function()
-            entry.running[key] = false
-            local got = value(res)
-            if got then entry[key] = got end
-          end)
-        end)
-        if not started then entry.running[key] = false end
-      end
-      if not known then
-        known = { running = {} }
-        cache[cwd] = known
-        for key, cmd in pairs(commands) do
-          local ok, res = pcall(function() return vim.system(cmd, { cwd = cwd, text = true }):wait(500) end)
-          known[key] = ok and value(res) or nil
-          if known[key] == nil then refresh(known, key) end
-        end
-      else
-        for key in pairs(commands) do refresh(known, key) end
-      end
-      local desc = "git"
-      if known.branch and vim.trim(known.branch) ~= "" then
-        desc = desc .. " (branch " .. vim.trim(known.branch) .. ")"
-      end
-      if known.status then
-        local n = 0
-        for _ in known.status:gmatch("[^\n]+") do
-          n = n + 1
-        end
-        desc = desc .. (n > 0 and (", dirty: " .. n .. " changed files") or ", clean")
-      end
-      add("vcs", desc)
+      add("vcs", find(".git", "directory") and "jj (colocated git)" or "jj")
+      return
+    end
+    local git = find(".git")
+    local dir = git and git_dir(git)
+    if dir then
+      add("vcs", "git" .. head_description(dir))
     end
   end)
 

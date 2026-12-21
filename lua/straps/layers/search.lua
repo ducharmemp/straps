@@ -483,7 +483,8 @@ end
       .. " It refuses a findings list in which an entry's file buffer was wiped before the call (run grep again). The files load"
       .. " a few at a time between editor updates; a stop during loading, a file that fails to load or is closed"
       .. " meanwhile, or a change to the files or entry texts of the findings list meanwhile refuses the call with"
-      .. " nothing changed."
+      .. " nothing changed. It skips an entry whose buffer name starts with a URI scheme (term://, oil://) or whose"
+      .. " 'buftype' is not empty, and the result reports the number of skipped buffers."
       .. " This is a WRITE tool and prompts for"
       .. " confirmation. Parameters: pattern (required) — a Vim :s search pattern"
       .. " (Vim regex, NOT rg/PCRE); replacement (required) — the replacement"
@@ -573,16 +574,22 @@ return function(input, ctx)
   end
 
   -- Distinct files behind the findings-list entries (by resolved buffer number).
-  local bufs, seen, paths = {}, {}, {}
+  local bufs, seen, paths, skipped = {}, {}, {}, 0
   for _, e in ipairs(qf) do
     local b = e.bufnr
     if type(b) == "number" and b ~= 0 and not seen[b] then
       seen[b] = true
-      bufs[#bufs + 1] = b
-      local name = vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) or ""
-      paths[b] = type(e.filename) == "string" and e.filename ~= "" and e.filename or (name ~= "" and name) or ("buffer " .. b)
+      if b > 0 and vim.api.nvim_buf_is_valid(b) and not findings.is_file_buffer(b) then
+        skipped = skipped + 1
+      else
+        bufs[#bufs + 1] = b
+        local name = vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) or ""
+        paths[b] = type(e.filename) == "string" and e.filename ~= "" and e.filename or (name ~= "" and name) or ("buffer " .. b)
+      end
     end
   end
+  local skipped_note = skipped > 0
+    and ("; skipped %d buffer%s that %s not a file"):format(skipped, skipped == 1 and "" or "s", skipped == 1 and "is" or "are") or ""
 
   for _, b in ipairs(bufs) do
     if b > 0 and not vim.api.nvim_buf_is_valid(b) then
@@ -592,8 +599,8 @@ return function(input, ctx)
 
   if input.dry_run then
     return string.format(
-      "dry_run: would substitute over %d %s entr%s across %d file%s (no changes made)",
-      #qf, list_kind, #qf == 1 and "y" or "ies", #bufs, #bufs == 1 and "" or "s")
+      "dry_run: would substitute over %d %s entr%s across %d file%s (no changes made)%s",
+      #qf, list_kind, #qf == 1 and "y" or "ies", #bufs, #bufs == 1 and "" or "s", skipped_note)
   end
 
   local function identity(list)
@@ -649,8 +656,8 @@ return function(input, ctx)
 
   return string.format(
     "bulk_replace: applied `%s` with search pattern `%s` across the %s list; %d file%s changed"
-    .. " — undo with u in each buffer",
-    command, pattern, list_kind, changed, changed == 1 and "" or "s")
+    .. " — undo with u in each buffer%s",
+    command, pattern, list_kind, changed, changed == 1 and "" or "s", skipped_note)
 end
 ]==],
   })

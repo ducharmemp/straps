@@ -782,6 +782,10 @@ function M.child_permission(name, input, ctx)
   if not ok then return false, tostring(cap) end
   if cap == false then return false, why end
   if not vim.deep_equal(detached, input) then return false, "capability mutated tool input" end
+  if cap ~= "read" then
+    local reason, path = require("straps.protected_paths").match_tool_call(name, input)
+    if reason then return false, "subagent: " .. tostring(name) .. " names a protected path (" .. path .. " is " .. reason .. ")" end
+  end
   if cap == "read" or (cap and allowed["cap:" .. tostring(cap)]) or allowed[key] then return true end
   local watch = (name == "watch_agent" or name == "unwatch_agent") and resolve_in(session, "tool." .. name)
   if cap == "spawn" and watch and watch.identity == default_identities["tool." .. name] then return true end

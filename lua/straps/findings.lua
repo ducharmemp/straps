@@ -130,6 +130,30 @@ local function with_buffers(items, ctx, pacer)
   return out
 end
 
+function M.is_file_buffer(b)
+  return vim.bo[b].buftype == "" and not require("straps.state").has_uri_scheme(vim.api.nvim_buf_get_name(b))
+end
+
+local function file_items(items)
+  local has_uri_scheme = require("straps.state").has_uri_scheme
+  local loaded = {}
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) then loaded[vim.api.nvim_buf_get_name(b)] = true end
+  end
+  local kept, removed = {}, 0
+  for _, it in ipairs(items) do
+    local b = it.bufnr
+    local name = type(b) == "number" and b > 0 and vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) or nil
+    local target = name or it.filename
+    if (has_uri_scheme(it.filename) or has_uri_scheme(name)) and not loaded[target] then
+      removed = removed + 1
+    else
+      kept[#kept + 1] = it
+    end
+  end
+  return kept, removed
+end
+
 local function normalize(items)
   local out = {}
   for _, it in ipairs(with_buffers(items)) do
@@ -231,7 +255,7 @@ function M.set_diagnostics(bufnr, items, pace)
   local buf_of, by_buf, bufs = {}, {}, {}
   for _, it in ipairs(items) do
     local name = type(it.filename) == "string" and it.filename or ""
-    if name ~= "" then
+    if name ~= "" and not require("straps.state").has_uri_scheme(name) then
       if buf_of[name] == nil then
         if not go_on() then return result end
         local b = vim.fn.bufadd(name)
@@ -297,11 +321,11 @@ end
 
 function M.set_locations(bufnr, what, open, ctx, pacer)
   local title = what.title
-  local items = what.items or {}
+  local items, removed = file_items(what.items or {})
   if ctx then
     local was_session = is_session(bufnr)
     items = with_buffers(items, ctx, pacer)
-    if not items or (was_session and not is_session(bufnr)) then return nil end
+    if not items or (was_session and not is_session(bufnr)) then return nil, removed end
   end
   local win = M.session_win(bufnr)
   if is_session(bufnr) then
@@ -311,22 +335,22 @@ function M.set_locations(bufnr, what, open, ctx, pacer)
       if open and #items > 0 then
         keep_focus(function() vim.fn.win_execute(win, "lopen") end)
       end
-      return "loclist"
+      return "loclist", removed
     end
-    return M.STORE_KIND
+    return M.STORE_KIND, removed
   end
   if win then
     pcall(vim.fn.setloclist, win, {}, " ", { title = title, items = items })
     if open and #items > 0 then
       keep_focus(function() vim.fn.win_execute(win, "lopen") end)
     end
-    return "loclist"
+    return "loclist", removed
   end
   pcall(vim.fn.setqflist, {}, " ", { title = title, items = items })
   if open and #items > 0 then
     keep_focus(function() vim.cmd("botright copen") end)
   end
-  return "quickfix"
+  return "quickfix", removed
 end
 
 --- Read this session's findings list. Returns items(list), kind, win-or-nil.
@@ -379,14 +403,22 @@ end
 --- (so earlier substitutions that add or remove lines do not shift later
 --- entries), and the view of any window showing that buffer is restored.
 --- `body` is the command after the range, e.g. "s#a#b#ge | update". Stops at
---- the first failing entry. Returns ok, err, kind.
+--- the first failing entry. An entry whose buffer has a URI-scheme name or a
+--- non-empty 'buftype' is left alone. Returns ok, err, kind, and the number of
+--- distinct buffers left alone.
 function M.locations_do(bufnr, body)
   local items, kind, win = M.get_locations(bufnr)
   local ns = vim.api.nvim_create_namespace("straps_findings_do")
   local marks = {}
+  local skipped, skipped_seen = 0, {}
   for _, e in ipairs(items) do
     local b = e.bufnr
-    if type(b) == "number" and b > 0 and vim.api.nvim_buf_is_valid(b) and (e.lnum or 0) > 0 then
+    if type(b) == "number" and b > 0 and vim.api.nvim_buf_is_valid(b) and not M.is_file_buffer(b) then
+      if not skipped_seen[b] then
+        skipped_seen[b] = true
+        skipped = skipped + 1
+      end
+    elseif type(b) == "number" and b > 0 and vim.api.nvim_buf_is_valid(b) and (e.lnum or 0) > 0 then
       pcall(require("straps.registry").call, "fn.load_file_buf", b)
       if e.lnum <= vim.api.nvim_buf_line_count(b) then
         marks[#marks + 1] = { buf = b, item = e, id = vim.api.nvim_buf_set_extmark(b, ns, e.lnum - 1, 0, { right_gravity = false }) }
@@ -427,7 +459,7 @@ function M.locations_do(bufnr, body)
   else
     vim.fn.setqflist({}, "r", { items = items })
   end
-  return ok, err, kind
+  return ok, err, kind, skipped
 end
 
 return M

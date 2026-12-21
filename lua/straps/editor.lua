@@ -26,10 +26,11 @@ end
 local function load_buf(path, tool)
   tool = tool or "load_buf"
   if type(path) ~= "string" or path == "" then error(tool .. ": path is required", 0) end
-  if vim.fn.filereadable(vim.fn.fnamemodify(path, ":p")) ~= 1 then
+  local full = require("straps.state").file_path(path, tool)
+  if vim.fn.filereadable(full) ~= 1 then
     error(tool .. ": no such file: " .. path, 0)
   end
-  local buf = vim.fn.bufadd(path)
+  local buf = vim.fn.bufadd(full)
   load_file_buf(buf)
   local name = vim.api.nvim_buf_get_name(buf)
   local ft = vim.bo[buf].filetype
@@ -76,6 +77,7 @@ local function lsp_char_to_byte_col(uri, line0, char0, encoding)
   if type(char0) ~= "number" then return 1 end
   local ok, col = pcall(function()
     local fname = vim.uri_to_fname(uri)
+    if require("straps.state").has_uri_scheme(fname) then return char0 + 1 end
     local buf = vim.fn.bufadd(fname)
     if not vim.api.nvim_buf_is_loaded(buf) then load_file_buf(buf) end
     local text = vim.api.nvim_buf_get_lines(buf, line0, line0 + 1, false)[1]
@@ -294,13 +296,7 @@ local function uri_path(uri)
   if not ok or type(fname) ~= "string" or fname == "" then
     return nil, "invalid file URI in WorkspaceEdit: " .. tostring(uri)
   end
-  local full = vim.fn.fnamemodify(fname, ":p")
-  local real = vim.uv.fs_realpath(full)
-  if not real then
-    local parent = vim.uv.fs_realpath(vim.fn.fnamemodify(full, ":h"))
-    if parent then real = parent .. "/" .. vim.fn.fnamemodify(full, ":t") end
-  end
-  return real or full
+  return require("straps.state").path_key(fname)
 end
 
 local function workspace_edit_uris(edit)
@@ -1970,7 +1966,7 @@ return function(input, ctx)
   if vim.fn.filereadable(from_full) ~= 1 then
     error("move_file: no such file: " .. relname(from_full), 0)
   end
-  local to_full = vim.fn.fnamemodify(to, ":p")
+  local to_full = require("straps.state").file_path(to, "move_file")
   if vim.fn.filereadable(to_full) == 1 then
     error("move_file: destination already exists: " .. relname(to_full), 0)
   end
@@ -2103,7 +2099,7 @@ return function(input, ctx)
       problems[#problems + 1] = ("#%d: needs from and to"):format(i)
     else
       local from_full = vim.fn.fnamemodify(m.from, ":p")
-      local to_full = vim.fn.fnamemodify(m.to, ":p")
+      local to_full = require("straps.state").file_path(m.to, "move_files")
       if from_full == to_full then
         problems[#problems + 1] = ("#%d: from and to are the same path (%s)"):format(i, relname(from_full))
       elseif vim.fn.filereadable(from_full) ~= 1 then
@@ -2300,7 +2296,7 @@ return function(input, ctx)
   local path = input.path
   if type(path) ~= "string" or path == "" then error("delete_file: path is required", 0) end
 
-  local full = vim.fn.fnamemodify(path, ":p")
+  local full = require("straps.state").file_path(path, "delete_file")
   if vim.fn.filereadable(full) ~= 1 then
     error("delete_file: no such file: " .. relname(full), 0)
   end
@@ -2426,7 +2422,7 @@ return function(input, ctx)
     if type(p) ~= "string" or p == "" then
       problems[#problems + 1] = ("#%d: not a valid path"):format(i)
     else
-      local full = vim.fn.fnamemodify(p, ":p")
+      local full = require("straps.state").file_path(p, "delete_files")
       if seen[full] then
         problems[#problems + 1] = ("#%d: %s is listed twice"):format(i, relname(full))
       elseif vim.fn.filereadable(full) ~= 1 then
@@ -2903,7 +2899,7 @@ return function(input, ctx)
   if type(path) ~= "string" or path == "" then
     error("show_user: path is required", 0)
   end
-  local full = vim.fn.fnamemodify(path, ":p")
+  local full = require("straps.state").file_path(path, "show_user")
   if vim.fn.filereadable(full) == 0 then
     error("show_user: no such file: " .. path, 0)
   end
@@ -3436,12 +3432,20 @@ return function(input, ctx)
 
   if type(input.path) == "string" and input.path ~= "" then
     -- Proposed-vs-current: current contents (buffer if loaded, else disk).
-    local full = vim.fn.fnamemodify(input.path, ":p")
-    local buf = vim.fn.bufadd(full)
-    pcall(load_file_buf, buf)
-    left = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    local full = require("straps.state").file_path(input.path, "show_diff")
+    local buf
+    for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_get_name(b) == full then buf = b break end
+    end
+    if not buf and vim.fn.filereadable(full) == 1 then buf = vim.fn.bufadd(full) end
+    if buf then
+      pcall(load_file_buf, buf)
+      left = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+      ft = vim.bo[buf].filetype
+    else
+      left = ""
+    end
     right = (type(input.content) == "string" and input.content or ""):gsub("\n$", "")
-    ft = vim.bo[buf].filetype
     if ft == nil or ft == "" then
       local m = vim.filetype.match({ filename = full })
       if m and m ~= "" then ft = m end
@@ -3637,7 +3641,7 @@ return function(input, ctx)
   for _, it in ipairs(input.items) do
     if type(it) == "table" and type(it.path) == "string" and it.path ~= "" then
       qf[#qf + 1] = {
-        filename = vim.fn.fnamemodify(it.path, ":p"),
+        filename = require("straps.state").file_path(it.path, "set_findings"),
         lnum = tonumber(it.line) or 0,
         col = tonumber(it.col) or 0,
         text = type(it.text) == "string" and it.text or "",

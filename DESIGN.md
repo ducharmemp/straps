@@ -157,7 +157,8 @@ end
   before guards, before tool execution, and by `registry.call("hook.confirm")` for gated children. Sessions
   without `spawn:gated` pass. Restricted children permit read-category calls, granted categories or
   definition-bound tool keys, builtin watch/unwatch in the `spawn` category, and builtin `send_message` to `"parent"`.
-  Other calls deny without a dialog.
+  Other calls deny without a dialog. A call that is not read-category and names a protected path
+  (`protected_paths.match_tool_call`) is refused whatever the grants.
 - `after_guards(name, input, result, ok, ctx) -> result, ok` — the after fold.
 - `names(kind?) -> string[]` — sorted. `names_by_seq(kind?)` — registration
   order. Both include `hook.guard.*`.
@@ -2166,9 +2167,24 @@ API names (registry names prefixed `tool.`):
   `fn.subprocess_acquire` slot and a failed spawn raises `fetch_url: could not
   spawn curl`.
   fetch with config disabled (`curl --disable`), no ambient cookies/credentials,
-  timeout and byte cap; not auto-allowed by the default confirm hook. SSRF
-  guard: refuses internal host literals and DNS answers (localhost, loopback,
-  private and link-local ranges, including cloud metadata). Redirect following
+  timeout and byte cap; not auto-allowed by the default confirm hook. The
+  host part must be a bracketed IPv6 literal that `net_address.parse` accepts,
+  or a name made of `A-Z a-z 0-9 . _ -` that does not start with `-` or end
+  with `.`, then an optional `:` and digits. Userinfo (`user@`), a zone
+  identifier, and a name outside its `xn--` form are refused. A host whose
+  last label is all digits or starts with `0x` is refused unless it is four
+  decimal octets without leading zeros, so `127.1`, `0177.0.0.1` and
+  `2130706433` never reach curl. SSRF guard (`lua/straps/net_address.lua`):
+  refuses `localhost`, `*.localhost`, and every literal or DNS answer in IPv4
+  `0/8`, `10/8`, `100.64/10`, `127/8`, `169.254/16`, `172.16/12`,
+  `192.168/16`, `198.18/15`, `224/3`, in IPv6 `::`, `::1`, `fc00::/7`,
+  `fe80::/10`, `ff00::/8`, and in those IPv4 ranges when embedded in
+  `::ffff:0:0/96` or `64:ff9b::/96`; a DNS answer that does not parse refuses
+  the URL. For a name, curl gets `--resolve <host>:<port>:<every vetted
+  address>`, so it connects only to an address the check saw. Every call
+  passes `--globoff`, `--proto =http,https` and `--noproxy '*'`: `fetch_url`
+  ignores `http_proxy`, `https_proxy` and `all_proxy`, and fails on a machine
+  that reaches the internet only through a proxy. Redirect following
   is refused because curl cannot re-run that DNS policy before each hop. Inspect
   the Location header and submit the destination as a separate confirmed call.
   The byte cap kills curl once `max_bytes` is reached.
@@ -2308,7 +2324,8 @@ API names (registry names prefixed `tool.`):
   also enforces that policy before guards and before execution, including direct tool calls.
   Read-category calls, granted categories/tools, builtin watch/unwatch on any agent, and
   builtin messages to `"parent"` run unprompted. Every other call is denied with a
-  reason naming the child's grants, without a dialog. `readonly=true` is now equivalent
+  reason naming the child's grants, without a dialog. A granted edit, delete or move that names a
+  protected path is refused too. `readonly=true` is now equivalent
   to `allow = {}` (same rules; its grant-less deny message is unchanged:
   "readonly subagent: <name> is not allowed"). `readonly` and `allow`
   together error (mutually exclusive). Every readonly/allow child also holds
@@ -2673,7 +2690,12 @@ Default hooks registered here:
   defining and using an extension is deferred. For `write_file`, `edit_file`
   and `patch_file`, path grants require the `edit` category. The prompt offers
   path grants instead of a per-tool toggle: "Always in <parent dir>" stores `editdir:<dir>`
-  (matched as a realpath prefix, so it covers the subtree), "Always in
+  (matched as a prefix of `state.path_key(path)`, so it covers the subtree;
+  `path_key` returns `fs_realpath` when the path exists, and otherwise follows
+  each symlink component with `fs_readlink`, a dangling one included, and
+  applies `..` after the first missing component by removing one component, so
+  `<dir>/missing/../../x`, `<dir>/missing/../<link out of dir>/x` and a dangling link that
+  points outside `<dir>` all prompt), "Always in
   this project <root>" stores `editdir:<root>` for the nearest ancestor
   holding a `.git`/`.jj`/`.straps.lua`/`.hg`/`.svn` marker (offered only
   when found and distinct from the parent dir), and "Always all edits"
@@ -2684,7 +2706,28 @@ Default hooks registered here:
   field-per-line preview of their input; bulk_replace's preview names its
   pattern, replacement and the findings-list entry and file counts.
   delete_file/delete_files prompt Yes / No only, with a warning that deletion
-  is not undo-reversible. The Workbench reads the file's loaded buffer or
+  is not undo-reversible. Protected paths (`lua/straps/protected_paths.lua`):
+  when `match_tool_call(name, input)` returns a reason, `hook.confirm` ignores
+  `cap:<category>`, `editfiles:*`, `editdir:` and tool-name grants, prompts
+  Yes / No only with the first preview line `Protected path <path>: <reason>.
+  Grants do not cover it.`, shows no grant lines, and records no grant;
+  `registry.child_permission` refuses the call for a gated child with
+  `subagent: <tool> names a protected path (<path> is <reason>)`; and
+  `pipeline.may_prompt` returns true, so a pipe stage shows its full
+  arguments. `match(path)` resolves with `state.path_key` and matches: equal
+  to or under `stdpath("config")`; equal to or under `oauth.config_dir()`;
+  `stdpath("data")/straps/trusted.json`; equal to or under
+  `stdpath("state")/straps/session-tools`; equal to or under
+  `stdpath("data")/site`; a `.git` or `.jj` component in the
+  path as given or as resolved; a basename `.straps.lua`, `.nvim.lua`,
+  `.nvimrc`, `.exrc` or `.envrc`, as given or as resolved; any path that holds
+  a NUL byte. Checked arguments:
+  `path` of write_file, edit_file, patch_file, format, rename_symbol,
+  delete_file, undo_edit, code_action and fix_diagnostic (their read-category
+  modes return before the check); each `paths` entry of delete_files; `to` of
+  move_file and of each move_files entry. `session_dir` is not protected.
+  Not covered: bulk_replace, language-server workspace edits, the `from` side
+  of a move, and exec/lua-category tools. The Workbench reads the file's loaded buffer or
   disk without opening the target buffer. The decision or cancellation closes
   the preview if it is still open. Synchronous callers get the decision prompt
   without an inspect action.
@@ -2787,9 +2830,7 @@ environment context + project memory files. In straps each underlying layer
 which stays the single entry `state.new_session` calls, so wholesale
 redefinition still works and the result still lands in the editable system
 block at session creation (env/project content is frozen per session; edit
-the block or start a new session to refresh, except that the git branch and
-changed-file count in a new session come from the last completed background
-refresh — document this). The list-based
+the block or start a new session to refresh). The list-based
 composition (a plugin registers a new `fn.system_prompt_layer.<name>` instead
 of redefining `fn.system_prompt` wholesale) is documented under
 `fn.system_prompt(opts?)` below:
@@ -2798,15 +2839,23 @@ of redefining `fn.system_prompt` wholesale) is documented under
 - `fn.system_prompt_env()` — generated environment block, one `key: value`
   per line: cwd, platform (`vim.uv.os_uname().sysname`), nvim version, date
   (%Y-%m-%d), and version control: detect `.jj` / `.git` upward from cwd;
-  when git, add current branch (`git rev-parse --abbrev-ref HEAD`) and a
-  dirty/clean note from `git status --porcelain` line count. The first call
-  for a working directory runs each command with `vim.system({...}):wait(500)`
-  in pcall and restarts a command that timed out or failed in the background (10 s limit).
-  Later calls for that working directory return the values cached in
-  `provider.git_status_cache` without waiting and refresh them in the
-  background, so a new session or spawned child sees the result of the last
-  completed background refresh; a Linux kernel checkout blocked each new session for 518 ms. The
-  block degrades to fewer lines and never errors.
+  the line is `vcs: jj`, `vcs: jj (colocated git)`, `vcs: git (branch <name>)`,
+  `vcs: git (detached at <first 8 hex characters>)` or `vcs: git`. The
+  function starts no process: `git status` runs commands a repository
+  configures (`core.fsmonitor`, a `filter.<name>.clean` command, the
+  `post-index-change` hook), and the prompt is assembled before any permission
+  prompt. `.git` is found upward as a directory or a file; a file's `gitdir:`
+  value names the git directory, and a relative value resolves against the
+  directory that holds the `.git` file (worktrees, submodules). The branch
+  comes from that directory's `HEAD`: `ref: refs/heads/<name>` gives the
+  branch when the name is at most 200 bytes, is not `.invalid` and holds only
+  `A-Z a-z 0-9 . _ / @ + # = -` (a branch name comes from repository content,
+  and a wider set lets it carry line separators and instruction text into the
+  prompt; a name outside the set, a non-ASCII one included, gives `vcs: git`); a line of exactly 40 or 64 hexadecimal characters
+  gives the detached form; anything else gives `vcs: git`. Each file is read
+  only when `fs_stat` reports a regular file, at most 4352 bytes from a `.git`
+  file and 256 bytes from `HEAD`. The prompt carries no changed-file count.
+  The block degrades to fewer lines and never errors.
 - `fn.system_prompt_project()` — ecosystem memory files, LAYERED from
   general to specific so the nearest file wins. Discovered furthest first:
   (1) a global tier — `AGENTS.md` / `CLAUDE.md` under
@@ -4019,6 +4068,21 @@ loaders, the diff tool, bulk_replace, set_findings, locations_do, fanout and the
 pipeline. show_user, `gf` (`ui.open_file_ref`) and session transcripts keep a plain
 `bufload`, because they show the buffer to the user.
 
+No tool path names a URI scheme. `state.file_path(path, tool)` raises `<tool>: not a file
+path: <path>` when the argument matches
+`^%a[%w+.-]*://`, and read_file, write_file, edit_file, patch_file, show_user, show_diff,
+`load_buf`, the destinations of move_file and move_files, set_findings and
+`pipeline.read_buffer` call it before `bufadd`, `mkdir` or a load. `fn.load_file_buf` raises
+the same error for an unloaded buffer with such a name. Loading a `term://<command>` buffer
+runs the command, and `filereadable("term://touch x")` is 1 when the relative file
+`term:/touch x` exists, so a repository could otherwise make a read tool run a command.
+Consequences: tools refuse `zipfile://`, `oil://` and `fugitive://` names, loaded or not, and a file under a directory named like `term:` is reachable only by a path that does
+not begin with the scheme form (`./term:/x` or the absolute path). `findings.set_locations`
+removes each entry whose name matches unless a loaded buffer has that name (the outline of an
+ephemeral `straps://session/<n>` buffer keeps its entries), run_quickfix deletes a
+scheme-named buffer its errorformat parse created, and bulk_replace, `locations_do` and fanout
+skip a buffer whose name matches or whose `buftype` is not empty.
+
 - An already loaded buffer is left as it is.
 - Otherwise `bufload` runs with `OptionSet`, `BufReadPre`, `BufRead`, `BufReadPost`,
   `BufNewFile`, `BufEnter`, `BufWinEnter`, `BufLeave` and `BufWinLeave` in
@@ -4052,8 +4116,8 @@ pipeline. show_user, `gf` (`ui.open_file_ref`) and session transcripts keep a pl
   `BufWinEnter` have already fired when `BufReadPost` runs; a plain read runs
   `BufReadPost` before them.
 - A file whose name matches a `BufReadPre` or `BufReadCmd` autocmd pattern other than
-  `*` loads with every event. Those handlers produce the buffer contents (gzip's `*.gz`,
-  `zipfile:*`, `oil://*`), so they must run.
+  `*` loads with every event. Those handlers produce the buffer contents (gzip's `*.gz`),
+  so they must run.
 - While any one-shot (`once`) `BufReadPre`, `BufRead`, `BufReadPost` or `BufNewFile`
   autocmd with pattern `*` exists, a tool load fires every event. Plugins set themselves
   up from such hooks on the first file read: snacks.nvim's bigfile detection, and
@@ -4081,7 +4145,9 @@ pipeline. show_user, `gf` (`ui.open_file_ref`) and session transcripts keep a pl
 - `bulk_replace {pattern, replacement, flags?}` — write tool. Runs a guarded
   substitute on the line of every entry in the CURRENT findings list (the set
   grep just made) through `findings.locations_do`, so it's a native multi-file
-  edit that goes through buffers → undoable (ties into ws2). It refuses an
+  edit that goes through buffers → undoable (ties into ws2). It skips each
+  buffer whose name has a URI scheme or whose `buftype` is not empty, and
+  appends `; skipped N buffer(s) that is/are not a file`. It refuses an
   entry whose buffer was wiped before the call, loads the files with
   `findings.pacer`, and refuses with nothing changed when the run stops, a
   file fails to load or is closed, or the list's buffers and texts change

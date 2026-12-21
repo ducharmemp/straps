@@ -115,7 +115,8 @@ end
       .. " 'Always all edits': the directory choice grants every future"
       .. " write_file/edit_file/patch_file whose path falls under that file's PARENT"
       .. " directory (not just that one file), the project choice grants every"
-      .. " such edit anywhere under the detected project root, and 'Always all edits'"
+      .. " such edit anywhere under the detected project root (a path and a granted directory are compared after"
+      .. " state.path_key resolves symlinks and .., through a missing directory or a dangling symlink too), and 'Always all edits'"
       .. " (key editfiles:*) grants every future call in the edit category regardless of path:"
       .. " write_file, edit_file, patch_file, bulk_replace, rename_symbol, format, move_file(s),"
       .. " undo_edit and code_action/fix_diagnostic with an index."
@@ -128,7 +129,19 @@ end
       .. " (registry.tool_grant_key: <name>@v<version>[@<bufnr>], so a redefinition or session shadow prompts again). All"
       .. " grants persist in the registry's per-session grant set (registry.granted). A cap:<category> key"
       .. " in that allow-set (written by :StrapsAuto or spawn's allow arg) silently"
-      .. " permits every call fn.capability puts in that category. Redefine to"
+      .. " permits every call fn.capability puts in that category."
+      .. " A protected path is the exception to every grant above. straps.protected_paths.match names a path as protected"
+      .. " when, after state.path_key resolves it, it is under stdpath(\"config\") (the global corpus file included), under the"
+      .. " straps credential directory (oauth.config_dir()), the trust store stdpath(\"data\")/straps/trusted.json, or under"
+      .. " stdpath(\"state\")/straps/session-tools, or stdpath(\"data\")/site, or when the path as given or as resolved has a .git or .jj component or the"
+      .. " basename .straps.lua, .nvim.lua, .nvimrc, .exrc or .envrc. The checked arguments are path of write_file, edit_file,"
+      .. " patch_file, format, rename_symbol, undo_edit outside history mode, code_action and fix_diagnostic with an index, and"
+      .. " delete_file; each entry of delete_files paths; to of move_file; and each to of move_files moves. A call that names a"
+      .. " protected path ignores cap:<category>, editfiles:*, editdir: and tool-name grants, prompts every time with Yes / No"
+      .. " only, records no grant, and shows 'Protected path <path>: <reason>. Grants do not cover it.' as the first preview"
+      .. " line. In a gated child, registry.child_permission refuses the call. Not checked: the files bulk_replace changes, the"
+      .. " other files a language server edits for rename_symbol, code_action, fix_diagnostic, move_file, move_files, delete_file and delete_files, and the"
+      .. " from side of move_file and move_files. Redefine to"
       .. " change the policy.",
     source = [==[
 return function(name, input, ctx, call_id)
@@ -150,6 +163,8 @@ return function(name, input, ctx, call_id)
   local is_delete = category == "delete"
   local entry = registry.get("tool." .. name)
   local is_definition = name == "registry_define" or category == "define" or (entry and entry.capability_resolver == "registry_define")
+  local protected_reason, protected_path = require("straps.protected_paths").match_tool_call(name, input)
+  local is_protected = protected_reason ~= nil
 
   local function parent_dir(path)
     local p = vim.fn.fnamemodify(path, ":p:h")
@@ -168,20 +183,10 @@ return function(name, input, ctx, call_id)
     return vim.uv.fs_realpath(root) or root
   end
 
-  local function canonical_existing(path)
-    local p = vim.fn.fnamemodify(path, ":p")
-    local real = vim.uv.fs_realpath(p)
-    if real then return real end
-    local parent = vim.fn.fnamemodify(p, ":h")
-    local base = vim.fn.fnamemodify(p, ":t")
-    local parent_real = vim.uv.fs_realpath(parent)
-    if parent_real then return parent_real .. "/" .. base end
-    return p
-  end
-
   local function under_dir(path, dir)
-    local abspath = canonical_existing(path)
-    local absdir = canonical_existing(dir)
+    local path_key = require("straps.state").path_key
+    local abspath = path_key(path)
+    local absdir = path_key(dir)
     if absdir:sub(-1) ~= "/" then
       absdir = absdir .. "/"
     end
@@ -194,7 +199,7 @@ return function(name, input, ctx, call_id)
   pcall(function()
     if ctx and ctx.bufnr then allowed = require("straps.registry").granted(ctx.bufnr) end
   end)
-  local have_allowed = next(allowed) ~= nil
+  local have_allowed = next(allowed) ~= nil and not is_protected
 
   -- Category grants: "cap:<category>" keys in the allow-set (written by
   -- :StrapsAuto or tool.spawn's allow arg) silently permit every call that
@@ -272,11 +277,16 @@ return function(name, input, ctx, call_id)
   if is_delete then
     preview = "Deletion is NOT undo-reversible: there is no buffer undo for a removed file.\n" .. preview
   end
+  if is_protected then
+    preview = "Protected path " .. protected_path .. ": " .. protected_reason .. ". Grants do not cover it.\n" .. preview
+  end
 
   local dir, root
   local root_choice_idx, all_choice_idx
   local options
-  if is_edit then
+  if is_protected then
+    options = { { "&Yes", "yes", "y" }, { "&No", "no", "n" } }
+  elseif is_edit then
     dir = parent_dir(input.path)
     root = project_root(input.path)
     if root == dir then root = nil end
@@ -311,7 +321,7 @@ return function(name, input, ctx, call_id)
   end
   local body = preview
   local grants
-  if is_edit then
+  if is_edit and not is_protected then
     local display = require("straps.ui").display_text
     grants = { "d: always in " .. display(dir) }
     if root then grants[#grants + 1] = "p: always in this project " .. display(root) end
@@ -350,6 +360,9 @@ return function(name, input, ctx, call_id)
 
   if choice == 1 then
     return true
+  end
+  if is_protected then
+    return false, "denied by the user"
   end
 
   local function grant(key)

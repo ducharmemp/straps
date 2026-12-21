@@ -104,6 +104,7 @@ local function may_prompt(name, input, ctx)
   if not reg.child_permission(name, input, ctx) then return false end
   if reg.gated_confirm_unprompted(ctx) then return false end
   if reg.try_call("fn.readonly_policy", name, input) then return false end
+  if require("straps.protected_paths").match_tool_call(name, input) then return true end
   local cap = reg.try_call("fn.capability", name, input)
   local ok, allowed = pcall(reg.granted, ctx.bufnr)
   allowed = ok and allowed or {}
@@ -261,7 +262,8 @@ function M.run_command(cmd, stdin, ctx, opts)
 end
 
 function M.read_buffer(path, cap)
-  local full = vim.fn.fnamemodify(path, ":p")
+  local is_file, full = pcall(require("straps.state").file_path, path)
+  if not is_file then return nil, full end
   local buf
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_get_name(b) == full then buf = b break end

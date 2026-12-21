@@ -11,7 +11,7 @@ package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.pa
 vim.env.XDG_CONFIG_HOME = vim.fn.tempname()
 local tmp = vim.fn.tempname()
 local straps = require("straps").setup({ provider = "openai", session_dir = tmp, render = false })
-local small_model = require("straps.small_model")
+local model_request = require("straps.model_request")
 local provider = require("straps.provider")
 local registry = require("straps.registry")
 local transport = require("straps.provider_transport")
@@ -30,7 +30,7 @@ local message = { type = "message", role = "assistant", status = "completed", co
 local complete = event("completed", { response = { status = "completed", output = { message } } })
 local reply = { type = "message", role = "assistant", stop_reason = "end_turn", content = { { type = "text", text = "answer" } } }
 local function prepare()
-  return small_model.prepare(ctx, function() return fixture.options end)
+  return model_request.prepare(ctx, function() return fixture.options end)
 end
 local function request(validate, data)
   return prepare().request("review", data or "{}", validate or function() return true end)
@@ -288,7 +288,7 @@ it("kills the running transport once at the deadline", function()
   end
   local ok, err = pcall(request)
   vim.uv.new_timer = new_timer
-  check(not ok and err == "Small model request failed or returned no complete answer")
+  check(not ok and err == "Model request failed or returned no complete answer")
   check(delay == 60000 and table.concat(f.argv, " "):find("--max-time 60 ", 1, true) ~= nil)
   check(f.expired)
   check(resolutions == 1 and f.kills == 1 and f.sent == 1)

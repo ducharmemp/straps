@@ -2,7 +2,7 @@ local M = {}
 local registry = require("straps.registry")
 local provider = require("straps.provider")
 local api = "https://api.openai.com"
-local unavailable = "Small model unavailable: check session, stock provider, model, endpoint and credentials"
+local unavailable = "Model request unavailable: check session, stock provider, model, endpoint and credentials"
 local environments = {
   openai = { "OPENAI_API_KEY" }, anthropic = { "ANTHROPIC_API_KEY" }, llamacpp = { "LLAMACPP_API_KEY", "LLAMA_API_KEY" },
 }
@@ -228,23 +228,23 @@ function M.prepare(ctx, resolve_options)
   end
   local used = false
   local function request(instructions, data_json, validate)
-    if used then error("Small model already requested", 0) end
+    if used then error("Model request route already used", 0) end
     used = true
     local function check()
       local valid, reason = validate()
-      if valid ~= true then error(reason or "Small model inputs changed", 0) end
+      if valid ~= true then error(reason or "Model request inputs changed", 0) end
       if not current() then error(unavailable, 0) end
     end
     if not current() then error(unavailable, 0) end
     local built, argv, body = pcall(freeze, dest, instructions, data_json)
-    if not built then error("Cannot prepare small model request", 0) end
-    if #body > 32 * 1024 then error("Small model request exceeds 32 KiB", 0) end
+    if not built then error("Cannot prepare model request", 0) end
+    if #body > 32 * 1024 then error("Model request exceeds 32 KiB", 0) end
     local preview = "Send one request to " .. dest.provider .. "?\nPOST " .. dest.endpoint .. " (" .. dest.source .. ")\n" .. body
     local approved = require("straps.attention").prompt(ctx, "permission", function()
       check()
       return vim.fn.confirm(preview, "&Cancel\n&Send once", 1)
     end)
-    if approved ~= 2 then error("Small model request denied", 0) end
+    if approved ~= 2 then error("Model request denied", 0) end
     check()
     local stream = ctx.await(function(resolve)
       if not require("straps.delegation").check_provider(ctx, argv) then error(unavailable, 0) end
@@ -252,7 +252,7 @@ function M.prepare(ctx, resolve_options)
       send(ctx, argv, body, resolve)
     end)
     local parsed, text = pcall(parse, stream, dest.provider)
-    if not parsed then error("Small model request failed or returned no complete answer", 0) end
+    if not parsed then error("Model request failed or returned no complete answer", 0) end
     check()
     return text
   end

@@ -251,18 +251,75 @@ function M.utf8_cut(s, n)
   return s:sub(1, n + vim.str_utf_start(s, n + 1))
 end
 
+local URI_SCHEME = "^%a[%w+.-]*://"
+
+function M.has_uri_scheme(name)
+  return type(name) == "string" and name:match(URI_SCHEME) ~= nil
+end
+
+function M.file_path(path, tool)
+  if M.has_uri_scheme(path) then
+    error((tool and tool .. ": " or "") .. "not a file path: " .. path, 0)
+  end
+  return vim.fn.fnamemodify(path, ":p")
+end
+
+local MAX_LINKS = 40
+
+local function components(path)
+  local parts = {}
+  for part in path:gmatch("[^/]+") do
+    if part ~= "." then parts[#parts + 1] = part end
+  end
+  return parts
+end
+
+local function lexical(parts)
+  local out = {}
+  for _, part in ipairs(parts) do
+    if part == ".." then out[#out] = nil else out[#out + 1] = part end
+  end
+  return "/" .. table.concat(out, "/")
+end
+
 function M.path_key(path)
   local full = vim.fn.fnamemodify(path, ":p")
-  local real = vim.uv.fs_realpath(full)
+  if M.has_uri_scheme(full) then return path end
+  local real = uv.fs_realpath(full)
   if real then return real end
-  local parent = vim.uv.fs_realpath(vim.fn.fnamemodify(full, ":h"))
-  if parent then return parent .. "/" .. vim.fn.fnamemodify(full, ":t") end
-  return full
+  if full:sub(1, 1) ~= "/" then return full end
+  local pending, at, resolved, links, missing = components(full), 1, {}, 0, false
+  while at <= #pending do
+    local part = pending[at]
+    at = at + 1
+    if part == ".." then
+      resolved[#resolved] = nil
+      missing = false
+    elseif missing then
+      resolved[#resolved + 1] = part
+    else
+      local here = "/" .. table.concat(resolved, "/") .. (#resolved > 0 and "/" or "") .. part
+      local stat = uv.fs_lstat(here)
+      local target = stat and stat.type == "link" and uv.fs_readlink(here)
+      if target then
+        links = links + 1
+        if links > MAX_LINKS then return lexical(components(full)) end
+        if target:sub(1, 1) == "/" then resolved = {} end
+        local rest = components(target)
+        for i = at, #pending do rest[#rest + 1] = pending[i] end
+        pending, at = rest, 1
+      else
+        missing = not stat
+        resolved[#resolved + 1] = part
+      end
+    end
+  end
+  return "/" .. table.concat(resolved, "/")
 end
 
 local function file_buffer(b)
   local name = vim.api.nvim_buf_get_name(b)
-  if name == "" or name:match("^%a[%w+.-]*://") then return nil end
+  if name == "" or M.has_uri_scheme(name) then return nil end
   if vim.bo[b].buftype ~= "" then return nil end
   return name
 end

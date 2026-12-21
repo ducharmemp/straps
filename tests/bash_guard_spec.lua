@@ -210,7 +210,6 @@ it("fetch_url refuses internal/loopback/link-local hosts (SSRF guard)", function
     "http://192.168.1.1/x",
     "http://172.16.0.1/x",
     "http://[::1]/x",
-    "http://user:pass@localhost/x", -- userinfo must not hide the host
   }
   for _, url in ipairs(blocked) do
     local ok, err = pcall(registry.call, "tool.fetch_url", { url = url }, ctx)
@@ -218,6 +217,9 @@ it("fetch_url refuses internal/loopback/link-local hosts (SSRF guard)", function
     assert(tostring(err):find("internal", 1, true),
       "wrong error for " .. url .. ": " .. tostring(err))
   end
+  local userinfo_ok, userinfo_err = pcall(registry.call, "tool.fetch_url", { url = "http://user:pass@localhost/x" }, ctx)
+  assert.is_false(userinfo_ok)
+  assert.truthy(tostring(userinfo_err):find("fetch_url: refusing a URL with userinfo", 1, true), tostring(userinfo_err))
   -- A public IP reaches curl rather than the SSRF refusal.
   local ok, err = pcall(registry.call, "tool.fetch_url",
     { url = "http://93.184.216.34/x", timeout_ms = 1 }, ctx)

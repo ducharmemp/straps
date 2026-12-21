@@ -605,8 +605,18 @@ return function(input, ctx)
   local marker = "straps-run-quickfix-cwd: "
   table.insert(lines, 1, marker .. run_cwd)
   local parse_opts = { lines = lines, title = title, efm = "%D" .. marker .. "%f," .. efm }
+  local existing = {}
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do existing[b] = true end
   local parsed = vim.fn.getqflist(parse_opts)
   local all = parsed.items or {}
+  for _, it in ipairs(all) do
+    local b = it.bufnr
+    if b and b > 0 and not existing[b] and vim.api.nvim_buf_is_valid(b)
+      and require("straps.state").has_uri_scheme(vim.api.nvim_buf_get_name(b)) then
+      pcall(vim.api.nvim_buf_delete, b, { force = true })
+      it.bufnr = 0
+    end
+  end
   local valid = {}
   for _, it in ipairs(all) do
     -- valid==1 means the efm matched a real location; drop noise lines.

@@ -15,8 +15,13 @@ function M.register()
     kind = "tool",
     capability = "net",
     doc = "Fetch an http(s) URL with curl using a timeout and byte cap. It sends"
-      .. " no cookies or credentials. Hostnames are resolved first and internal"
-      .. " addresses are refused. Use for"
+      .. " no cookies or credentials, and it refuses a URL with userinfo (user:pass@host)."
+      .. " The host must be a name made of A-Z a-z 0-9 . _ - or a bracketed IPv6 address,"
+      .. " then an optional :port. Write an internationalized name in its xn-- form. An IPv6"
+      .. " zone identifier is refused. An IPv4 address must be four decimal octets; other numeric"
+      .. " forms (127.1, 0x7f.0.0.1, 2130706433) are refused. Hostnames are resolved first,"
+      .. " internal addresses are refused, and curl connects only to the checked addresses."
+      .. " No proxy is used, even when a proxy environment variable is set. Use for"
       .. " public docs or small artifacts, not secrets. Parameters: url (required);"
       .. " max_bytes (optional, default 200000, max 1000000); timeout_ms (optional,"
       .. " default 10000). Redirects are never followed: follow_redirects=true"
@@ -39,60 +44,83 @@ return function(input, ctx)
   if type(url) ~= "string" or not url:match("^https?://") then
     error("fetch_url: url must start with http:// or https://", 0)
   end
-  local function host_of(u)
-    local authority = u:match("^https?://([^/?#]+)") or ""
-    authority = authority:gsub("^[^@]*@", "")
-    return (authority:match("^%[([^%]]+)%]") or authority:match("^([^:]+)") or ""):lower()
-  end
-  local function is_internal(h)
-    if h == "" then return false end
-    if h == "localhost" or h:match("%.localhost$") then return true end
-    if h == "0.0.0.0" or h == "::1" or h == "::" then return true end
-    local a, b = h:match("^(%d+)%.(%d+)%.%d+%.%d+$")
-    a, b = tonumber(a), tonumber(b)
-    if a then
-      if a == 0 or a == 10 or a == 127 then return true end
-      if a == 169 and b == 254 then return true end
-      if a == 172 and b >= 16 and b <= 31 then return true end
-      if a == 192 and b == 168 then return true end
-    end
-    if h:match("^f[cd]") or h:match("^fe[89ab]") then return true end
-    return false
-  end
+  local net_address = require("straps.net_address")
   local function check_url(u)
-    local host = host_of(u)
-    if is_internal(host) then
+    local authority = u:match("^https?://([^/?#]*)")
+    if authority:find("@", 1, true) then
+      return nil, "fetch_url: refusing a URL with userinfo (text before @ in the host part); fetch_url sends no credentials"
+    end
+    local literal, literal_port = authority:match("^%[([^%]]*)%](.*)$")
+    local host, port = authority:match("^([A-Za-z0-9._-]+)(.*)$")
+    if literal then host, port = literal, literal_port end
+    if not host or (port ~= "" and not port:match("^:[0-9]+$")) then
+      return nil, "fetch_url: refusing host part '" .. authority .. "': the host must be a bracketed IPv6 address or a name made of"
+        .. " A-Z a-z 0-9 . _ - (write an internationalized name in its xn-- form), then an optional :port"
+    end
+    host = host:lower()
+    local family = net_address.parse(host)
+    if literal and family ~= "ipv6" then
+      return nil, "fetch_url: refusing [" .. literal .. "]: not an IPv6 address (zone identifiers are not supported)"
+    end
+    if not literal and (host:sub(1, 1) == "-" or host:sub(-1) == ".") then
+      return nil, "fetch_url: refusing host " .. host .. ": a host must not start with '-' or end with '.'"
+    end
+    if family then
+      if net_address.internal(host) then
+        return nil, "fetch_url: refusing to fetch an internal/loopback/link-local host (" .. host .. ")"
+      end
+      return true
+    end
+    local last_label = host:match("^.*%.(.*)$") or host
+    if last_label:match("^[0-9]+$") or last_label:match("^0x") then
+      return nil, "fetch_url: refusing numeric host " .. host .. ": write an IPv4 address as four decimal octets without leading zeros"
+    end
+    if host == "localhost" or host:match("%.localhost$") then
       return nil, "fetch_url: refusing to fetch an internal/loopback/link-local host (" .. host .. ")"
     end
-    if not host:match("^%d+%.%d+%.%d+%.%d+$") and not host:find(":", 1, true) then
-      if not (ctx and ctx.await) then
-        return nil, "fetch_url: requires a run ctx (ctx.await) to resolve " .. host
-      end
-      local r = ctx.await(function(resolve)
-        local ok_req, req_err = pcall(vim.uv.getaddrinfo, host, nil, { socktype = "stream" }, function(e, a)
-          resolve({ done = true, err = e, addresses = a })
-        end)
-        if not ok_req then
-          resolve({ done = true, err = req_err })
-          return
-        end
-        vim.defer_fn(function() resolve({ done = false }) end, 5000)
-        if ctx.on_cancel then ctx.on_cancel(function() resolve({ done = false }) end) end
+    if not (ctx and ctx.await) then
+      return nil, "fetch_url: requires a run ctx (ctx.await) to resolve " .. host
+    end
+    local r = ctx.await(function(resolve)
+      local ok_req, req_err = pcall(vim.uv.getaddrinfo, host, nil, { socktype = "stream" }, function(e, a)
+        resolve({ done = true, err = e, addresses = a })
       end)
-      local err, addresses = r and r.err, r and r.addresses
-      if not (r and r.done) then return nil, "fetch_url: DNS lookup timed out for " .. host end
-      if err or type(addresses) ~= "table" or #addresses == 0 then
-        return nil, "fetch_url: could not resolve " .. host .. ": " .. tostring(err)
+      if not ok_req then
+        resolve({ done = true, err = req_err })
+        return
       end
-      for _, address in ipairs(addresses) do
-        if is_internal(address.addr or "") then
-          return nil, "fetch_url: refusing internal address " .. tostring(address.addr) .. " for " .. host
-        end
+      vim.defer_fn(function() resolve({ done = false }) end, 5000)
+      if ctx.on_cancel then ctx.on_cancel(function() resolve({ done = false }) end) end
+    end)
+    local err, addresses = r and r.err, r and r.addresses
+    if not (r and r.done) then return nil, "fetch_url: DNS lookup timed out for " .. host end
+    if err or type(addresses) ~= "table" or #addresses == 0 then
+      return nil, "fetch_url: could not resolve " .. host .. ": " .. tostring(err)
+    end
+    local pinned, seen = {}, {}
+    for _, address in ipairs(addresses) do
+      local text = address.addr
+      local address_family = net_address.parse(text)
+      if not address_family then
+        return nil, "fetch_url: refusing unparseable address " .. tostring(text) .. " for " .. host
+      end
+      if net_address.internal(text) then
+        return nil, "fetch_url: refusing internal address " .. text .. " for " .. host
+      end
+      if not seen[text] then
+        seen[text] = true
+        pinned[#pinned + 1] = address_family == "ipv6" and "[" .. text .. "]" or text
       end
     end
-    return true
+    local default_port = u:match("^https://") and "443" or "80"
+    return true, nil, host .. ":" .. (port ~= "" and port:sub(2) or default_port) .. ":" .. table.concat(pinned, ",")
   end
-  local ok_url, url_err = check_url(url)
+  -- Curl cannot re-run our DNS policy before each redirect connection. Keep
+  -- redirects manual so every destination gets a fresh confirmed, checked call.
+  if input.follow_redirects then
+    error("fetch_url: redirects are not followed automatically; inspect the Location header and fetch the destination separately", 0)
+  end
+  local ok_url, url_err, pin = check_url(url)
   if not ok_url then error(url_err, 0) end
   local curl = vim.fn.exepath("curl")
   if curl == "" then
@@ -100,12 +128,9 @@ return function(input, ctx)
   end
   local max_bytes = math.min(math.max(tonumber(input.max_bytes) or 200000, 1), 1000000)
   local timeout_ms = tonumber(input.timeout_ms) or 10000
-  local cmd = { curl, "--disable", "--silent", "--show-error", "--include", "--max-time", tostring(math.ceil(timeout_ms / 1000)) }
-  -- Curl cannot re-run our DNS policy before each redirect connection. Keep
-  -- redirects manual so every destination gets a fresh confirmed, checked call.
-  if input.follow_redirects then
-    error("fetch_url: redirects are not followed automatically; inspect the Location header and fetch the destination separately", 0)
-  end
+  local cmd = { curl, "--disable", "--silent", "--show-error", "--include", "--globoff", "--proto", "=http,https", "--noproxy", "*",
+    "--max-time", tostring(math.ceil(timeout_ms / 1000)) }
+  if pin then cmd[#cmd + 1] = "--resolve"; cmd[#cmd + 1] = pin end
   cmd[#cmd + 1] = "--"; cmd[#cmd + 1] = url
   local chunks, n, capped, proc = {}, 0, false, nil
   local release = require("straps.registry").try_call("fn.subprocess_acquire", ctx,

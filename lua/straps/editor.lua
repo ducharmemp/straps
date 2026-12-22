@@ -2800,7 +2800,8 @@ end
     capability = "read",
     doc = "What is the user looking at right now? Reports every window (the"
       .. " focused one first) with its file, cursor position and visible line"
-      .. " range; the last visual selection in the user's file (with its text);"
+      .. " range, except floating windows that cannot take focus; the last"
+      .. " visual selection in the user's file (with its text);"
       .. " buffers with unsaved changes; and the alternate file. Call this when"
       .. " the user says 'this', 'here', or otherwise refers to something by"
       .. " their attention rather than by name. Read-only. No parameters.",
@@ -2812,7 +2813,9 @@ end
 return function(input, ctx)
   local lines = {}
   local cur_win = vim.api.nvim_get_current_win()
-  local wins = vim.api.nvim_list_wins()
+  local wins = vim.tbl_filter(function(win)
+    return win == cur_win or vim.api.nvim_win_get_config(win).focusable
+  end, vim.api.nvim_list_wins())
   table.sort(wins, function(a, b)
     if a == cur_win then return true end
     if b == cur_win then return false end

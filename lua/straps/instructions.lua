@@ -20,12 +20,12 @@ local function unavailable(path)
   return digest(parts)
 end
 
-function M.discover(config, cwd)
+function M.discover(config)
   if config == nil then
     local ok, straps = pcall(require, "straps")
     config = (ok and type(straps) == "table" and rawget(straps, "config")) or {}
   end
-  cwd = cwd or vim.fn.getcwd()
+  local cwd = vim.fn.getcwd()
   local cfg = vim.fn.stdpath("config")
   local home = vim.loop.os_homedir()
   local names = { "AGENTS.md", "CLAUDE.md" }

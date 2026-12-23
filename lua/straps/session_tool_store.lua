@@ -109,12 +109,4 @@ function M.admit(path, revision, allow_untrusted, fn)
   end)
 end
 
-function M.delete(path, remove_transcript)
-  return locked(path, function(side, record)
-    unlink(record)
-    unlink(side)
-    if remove_transcript then return remove_transcript(path) end
-  end)
-end
-
 return M

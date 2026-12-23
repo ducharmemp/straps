@@ -29,7 +29,6 @@ end
 
 function M.defer(bufnr, entry)
   if type(bufnr) ~= "number" or bufnr <= 0 or not vim.api.nvim_buf_is_valid(bufnr) then return nil end
-  if type(entry) == "function" then entry = { kind = "presenter", present = entry } end
   local review = require("straps.permission_review")
   entry.bufnr = bufnr
   review.add(entry)
@@ -63,7 +62,7 @@ function M.confirm(ctx, present, spec)
   local release_attention = require("straps.attention").wait(ctx, "permission")
   local ok, choice = ctx.await(function(done)
     local release
-    local entry = { kind = "confirm", spec = spec, mode = mode }
+    local entry = { spec = spec, mode = mode }
     entry.present = function()
       local success, result = pcall(present)
       release()

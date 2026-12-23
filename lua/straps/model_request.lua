@@ -40,7 +40,7 @@ end
 
 local function route(ctx, buf, cancel, resolve_options)
   assert(buf > 0 and ctx.bufnr == buf and vim.api.nvim_buf_is_loaded(buf) and registry.active_scope() == buf)
-  assert(ctx.cancelled == cancel and not cancel() and not registry.authorization_active())
+  assert(ctx.cancelled == cancel and not cancel())
   assert(not registry.scope_parent(buf) and vim.b[buf].straps_parent == nil and not registry.granted(buf)["spawn:gated"])
   for _, name in ipairs({ "provider", "provider_pref", "model_pref", "api_key_store" }) do assert(registry.is_default("fn." .. name)) end
   local opts = resolve_options()

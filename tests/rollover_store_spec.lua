@@ -8,10 +8,11 @@ local manifests = require("straps.session_tool_store")
 local store = require("straps.rollover_store")
 local function valid() return true end
 local function disk(path) return table.concat(vim.fn.readfile(path, "b"), "\n") end
-local dir, buf, path, snap
+local dir, buf, path, snap, state_dir, state_home
 local lines = {"%%[straps:system]%%", "new"}
 before_each(function()
-  dir = vim.fn.tempname()
+  dir, state_dir, state_home = vim.fn.tempname(), vim.fn.tempname(), vim.env.XDG_STATE_HOME
+  vim.env.XDG_STATE_HOME = state_dir
   require("straps").config.session_dir = dir
   buf = state.new_session()
   path = api.nvim_buf_get_name(buf)
@@ -19,7 +20,9 @@ before_each(function()
 end)
 after_each(function()
   if api.nvim_buf_is_valid(buf) then api.nvim_buf_delete(buf, {force = true}) end
+  vim.env.XDG_STATE_HOME = state_home
   vim.fn.delete(dir, "rf")
+  vim.fn.delete(state_dir, "rf")
 end)
 it("switches the same buffer, preserves draft, freezes original, and writes successor on append", function()
   state.open_draft(buf)
@@ -56,7 +59,6 @@ it("preserves pin and trusted tools with independent revisions", function()
   tools.update(buf, {})
   assert.are.same({}, manifests.read(next_path).tools)
   assert.are.same({spec}, manifests.read(path).tools)
-  manifests.delete(path); manifests.delete(next_path)
 end)
 it("refuses changed live and saved predecessors", function()
   api.nvim_buf_set_lines(buf, -1, -1, true, {"edit"})

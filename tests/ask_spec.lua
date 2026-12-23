@@ -1,4 +1,4 @@
--- tests/ask_spec.lua — :StrapsAsk in strict mode, the draft fold guard, @ file completion and @# symbol completion.
+-- tests/ask_spec.lua — :StrapsAsk, the draft fold guard, @ file completion and @# symbol completion.
 -- Run from the repo root: busted tests/ask_spec.lua </dev/null
 
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
@@ -57,7 +57,7 @@ after_each(function()
   vim.cmd("cd " .. vim.fn.fnameescape(home_cwd))
 end)
 
-describe("strict :StrapsAsk", function()
+describe(":StrapsAsk", function()
   it("puts path:2-3, a three-backtick fence with the filetype, and the text into the draft", function()
     local src = source_file("sample.lua", { "one", "two", "three", "four" })
     local buf = session_in_split()

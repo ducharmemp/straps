@@ -101,6 +101,54 @@ it("invalidates a route changed during approval, then denies stale or reused exe
   assert.same({}, started)
 end)
 
+describe("when the directory changes during route approval", function()
+  local home, other, gate_win
+  before_each(function()
+    home, other = vim.fn.getcwd(), vim.fn.resolve(vim.fn.tempname())
+    vim.fn.mkdir(other, "p")
+    vim.cmd("tabnew")
+    gate_win = vim.api.nvim_get_current_win()
+  end)
+  after_each(function()
+    vim.cmd("silent! tabonly!")
+    vim.cmd("silent! only!")
+    vim.cmd("cd " .. vim.fn.fnameescape(home))
+    vim.fn.delete(other, "rf")
+  end)
+  local function gate_after(change)
+    answer = function() change(); return 1 end
+    return gate("spawn", { task = "directory", provider = "openai" })
+  end
+  local function lcd() vim.cmd("lcd " .. vim.fn.fnameescape(other)) end
+
+  it("accepts the answer from a tab in another directory and refuses to execute there", function()
+    local accepted, why, run = gate_after(function()
+      vim.cmd("tabnew")
+      vim.cmd("tcd " .. vim.fn.fnameescape(other))
+    end)
+    assert.is_true(accepted, why)
+    assert.same({ false, "execution directory changed" }, { run(ctx) })
+    assert.same({}, started)
+  end)
+
+  it("refuses the answer when the gate window's own directory changed", function()
+    local accepted, why = gate_after(function() vim.api.nvim_win_call(gate_win, lcd) end)
+    assert.is_false(accepted)
+    assert.equals("execution directory changed", why)
+  end)
+
+  for _, case in ipairs({ { "accepts", "keeps", true }, { "refuses", "changes", false } }) do
+    it(case[1] .. " the answer when the gate window closed and the current window " .. case[2] .. " its directory", function()
+      local accepted = gate_after(function()
+        vim.cmd("split")
+        vim.api.nvim_win_close(gate_win, true)
+        if not case[3] then lcd() end
+      end)
+      assert.equals(case[3], accepted)
+    end)
+  end
+end)
+
 it("does not persist approval for a denied or cancelled call", function()
   answer = function() return 2 end
   assert.is_false(gate("spawn", { task = "denied", provider = "openai" }))

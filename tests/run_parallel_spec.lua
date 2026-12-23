@@ -131,3 +131,25 @@ it("gives each body a context that shares the run's cancel functions", function(
   wait_done(parent)
   assert.same({ cancelled = true, on_cancel = true, bufnr = true }, seen)
 end)
+
+it("gates a nested tool call from a body and refuses a body context with its own cancelled function", function()
+  registry.define({ name = "tool.rp_nested", kind = "tool", capability = "read", doc = "run_parallel fixture",
+    source = "return function() return 'nested result' end" }, { scope = "global" })
+  local results
+  local parent = run(function(_, ctx)
+    results = ctx.run_parallel({
+      function(c)
+        sleep(c, 10)
+        local allowed, reason, execute = registry.gate_tool("rp_nested", {}, c)
+        assert(allowed, reason)
+        return select(2, execute(c))
+      end,
+      function(c)
+        return select(2, registry.gate_tool("rp_nested", {}, setmetatable({ cancelled = function() return false end }, { __index = c })))
+      end,
+    })
+    return "ok"
+  end)
+  wait_done(parent)
+  assert.same({ { ok = true, value = "nested result" }, { ok = true, value = "execution context changed" } }, results)
+end)

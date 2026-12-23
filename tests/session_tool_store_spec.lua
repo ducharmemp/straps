@@ -96,20 +96,6 @@ describe("session tool store", function()
     assert.same(revision, store.admit(path, revision, false, function(s) return s.revision end))
   end)
 
-  it("revokes trust before deleting the transcript", function()
-    local revision = store.commit(path, nil, specs)
-    local backup = root .. "/backup"
-    assert(uv.fs_copyfile(side, backup))
-    store.delete(path, function(target)
-      assert.is_nil(uv.fs_stat(side))
-      assert(uv.fs_unlink(target))
-    end)
-    assert.is_nil(uv.fs_stat(path))
-    vim.fn.writefile({}, path)
-    assert(uv.fs_copyfile(backup, side))
-    refused(revision, false)
-  end)
-
   it("rejects both revisions after an interrupted trust record replacement", function()
     local old = store.commit(path, nil, specs)
     local backup = root .. "/backup"

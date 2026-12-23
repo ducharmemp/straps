@@ -5,10 +5,6 @@ local straps = require('straps').setup({ session_dir = vim.fn.tempname(), termin
 local dock, registry = require('straps.dock'), require('straps.registry')
 local ui, loop, state = require('straps.ui'), require('straps.loop'), require('straps.state')
 local api = vim.api
-local consent = require('straps.consent').connect({
-  describe = function() return { session_id = 'dock-test', task_id = 'dock-task', epoch = 1 } end,
-  validate = function() return true end,
-})
 vim.g.loaded_straps = nil
 vim.cmd.runtime('plugin/straps.lua')
 local real_confirm = vim.fn.confirm
@@ -112,28 +108,6 @@ it('defers the default gate without focus or a preview split and clears on decis
     api.nvim_del_autocmd(observer)
     api.nvim_win_close(w, false)
   end
-end)
-
-it('defers the default contextual consent dialog until explicit review', function()
-  straps.config.session_dock = true
-  straps.config.permission_review = 'modal'
-  local b, w, source = open()
-  api.nvim_set_current_win(source)
-  local decision
-  local ctx = { bufnr = b, await = function(register) register(function(status) decision = status end) end,
-    on_cancel = function() end }
-  consent.request({}, { outcome = 'ask', decision = {
-    boundary = 'edit', targets = { 'test file' }, effects = { 'write' },
-  } }, ctx)
-  check(decision == nil and api.nvim_get_current_win() == source and split_count() == 2,
-    'consent waits without opening its dialog')
-  check(border(w):find('Permission pending', 1, true) ~= nil, 'rendered border shows pending consent')
-  vim.cmd.StrapsPermission()
-  local dialog = api.nvim_get_current_buf()
-  check(api.nvim_buf_get_lines(dialog, 0, 1, false)[1]:find('Consent:', 1, true) == 1 and decision == nil,
-    'review opens consent without deciding it')
-  vim.cmd.close()
-  check(decision == 'rejected' and not dock.has_permission(b), 'closing consent rejects it and clears the pending request')
 end)
 
 it('keeps the filename visible in the dock winbar with a long title and a pending request', function()

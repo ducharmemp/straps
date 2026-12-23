@@ -3,11 +3,6 @@
 -- (straps://registry/<name>); :w re-executes them, which re-runs define.
 
 local M = {}
-local human
-require("straps.contextual_human").attach("ui", function(callbacks)
-  human = callbacks
-  return function(split_cmd, opts) return M.open_session(split_cmd, opts, callbacks) end
-end)
 
 local AUGROUP = "StrapsUI"
 local REG_AUGROUP = "StrapsRegistryBuf" -- never cleared: holds per-buffer autocmds
@@ -1023,17 +1018,15 @@ end
 ---   session (validated before anything is created); instruction = text to
 ---   seed the trailing user block with; send = true starts the run when the
 ---   seeded block is non-empty; explicit_split = true when the caller passed a
----   window modifier, which disables the startup window reuse below; data =
----   text appended to the seed after a blank line and recorded as data for a
----   contextual session (piped stdin is appended after it); data_buf = the
----   buffer data was quoted from, so stdin is not appended twice when data
----   already quotes the stdin buffer.
+---   window modifier, which disables the startup window reuse below; data_buf =
+---   the buffer that instruction quotes, so stdin is not appended when
+---   instruction already quotes the stdin buffer.
 ---   During startup (v:vim_did_enter == 0, i.e. `nvim +Straps`) the text of
 ---   the stdin buffer (`nvim -`, recorded by plugin/straps.lua) is appended to
 ---   the seed and that buffer is wiped, and the session takes over the
 ---   startup window instead of splitting when that window shows the stdin
 ---   buffer or the empty [No Name] buffer.
-function M.open_session(split_cmd, opts, captured)
+function M.open_session(split_cmd, opts)
   opts = opts or {}
   local grants = opts.grants or {}
   if #grants > 0 then
@@ -1051,29 +1044,24 @@ function M.open_session(split_cmd, opts, captured)
     stdin_buf = nil
   end
   local seed = opts.instruction or ""
-  local data = ""
-  if type(opts.data) == "string" and opts.data:match("%S") then
-    data = opts.data
-    seed = seed ~= "" and (seed .. "\n\n" .. data) or data
-  end
+  local has_piped = false
   if stdin_buf then
     local piped = table.concat(vim.api.nvim_buf_get_lines(stdin_buf, 0, -1, false), "\n")
     if piped:match("%S") and opts.data_buf ~= stdin_buf then
-      data = data ~= "" and (data .. "\n\n" .. piped) or piped
+      has_piped = true
       seed = seed ~= "" and (seed .. "\n\n" .. piped) or piped
     end
     vim.g.straps_stdin_buf = nil
   end
 
   load_registries()
-  local bufnr = captured == human and human and human.construct({}) or state.new_session()
+  local bufnr = state.new_session()
   for _, c in ipairs(grants) do
     registry.grant(bufnr, "cap:" .. c)
   end
   if seed ~= "" then
-    state.seed_user(bufnr, seed, data ~= "" and (opts.instruction or "") or nil)
+    state.seed_user(bufnr, seed, has_piped and (opts.instruction or "") or nil)
   end
-  if captured == human and human then human.draft(bufnr, opts.instruction, data, state.last_user_text(bufnr)) end
 
   local cur = vim.api.nvim_get_current_buf()
   local reuse = starting and not opts.explicit_split and (
@@ -1092,11 +1080,7 @@ function M.open_session(split_cmd, opts, captured)
 
   if opts.send then
     if (state.last_user_text(bufnr) or "") ~= "" then
-      if captured == human and human then
-        human.send(bufnr)
-      else
-        require("straps.provenance").start(bufnr, opts.instruction)
-      end
+      require("straps.provenance").start(bufnr, opts.instruction)
     else
       vim.notify("straps: nothing to send — give :Straps! an instruction after `--` or pipe stdin",
         vim.log.levels.WARN)
@@ -1122,7 +1106,6 @@ function M.resume_session(path, split_cmd, opts)
     path = sessions[1].path
   end
   local bufnr = state.open_session_file(path)
-  if human then human.resume(bufnr) end
   -- A session whose Neovim died mid-tool is on disk with an unpaired tool_use,
   -- which the API rejects; pair it up so the resumed transcript can be sent.
   local healed = opts and opts.imported and 0 or state.heal_interrupted(bufnr)
@@ -2867,7 +2850,6 @@ M.COMMAND_GROUP = {
   StrapsExport = "Session", StrapsImport = "Session",
   StrapsRename = "Session", StrapsCompact = "Session", StrapsAgents = "Session", StrapsEgg = "Session",
   StrapsPermission = "Permissions", StrapsInspect = "Permissions", StrapsAuto = "Permissions",
-  StrapsAdopt = "Permissions", StrapsAuthorization = "Permissions", StrapsTaskReset = "Permissions",
   StrapsJumpUnread = "Navigation", StrapsOutline = "Navigation", StrapsSearch = "Navigation",
   StrapsContextPreview = "Context", StrapsContextApply = "Context", StrapsContextPin = "Context",
   StrapsContextUnpin = "Context",
@@ -2876,7 +2858,6 @@ M.COMMAND_GROUP = {
   StrapsRegistry = "Registry", StrapsEdit = "Registry", StrapsPromote = "Registry", StrapsEval = "Registry", StrapsHelp = "Registry",
 }
 local COMMAND_GROUP = M.COMMAND_GROUP
-local CONTEXTUAL_COMMANDS = { "StrapsAdopt", "StrapsAuthorization", "StrapsTaskReset" }
 local CONTEXT_COMMANDS = { "StrapsContextPreview", "StrapsContextApply", "StrapsContextPin", "StrapsContextUnpin" }
 
 function M.key_reference(bufnr)
@@ -2890,9 +2871,6 @@ function M.key_reference(bufnr)
     end
   end
   local hidden = {}
-  if not human then
-    for _, name in ipairs(CONTEXTUAL_COMMANDS) do hidden[name] = true end
-  end
   if not require("straps.context_management").enabled(bufnr) then
     for _, name in ipairs(CONTEXT_COMMANDS) do hidden[name] = true end
   end
@@ -2997,10 +2975,10 @@ end
 
 function M.map_session_keys(bufnr)
   vim.keymap.set("n", "<CR>", function()
-    require("straps.steering").send(bufnr, human)
+    require("straps.steering").send(bufnr)
   end, { buffer = bufnr, desc = "straps: send / steer" })
   vim.keymap.set("n", "<S-CR>", function()
-    require("straps.steering").send(bufnr, human, true)
+    require("straps.steering").send(bufnr, true)
   end, { buffer = bufnr, desc = "straps: stop and send now" })
   vim.keymap.set("n", "g?", function()
     M.key_reference(bufnr)

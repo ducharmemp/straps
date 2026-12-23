@@ -115,18 +115,6 @@ describe("PNG submission", function()
     assert.is_true(cancelled)
     assert.is_nil(prompt)
   end)
-  it("revokes delayed picker permission when contextual UI is installed", function()
-    attach()
-    local human = require("straps.contextual_human")
-    local installed = human.installed
-    human.installed = function() return true end
-    local allowed = valid()
-    finish(); done = nil; attach()
-    human.installed = installed
-    assert.is_false(allowed)
-    assert.is_nil(prompt)
-    assert.is_nil(done)
-  end)
   it("refuses capture from active tool scope", function()
     local last = registry.set_active_scope(buf)
     attach()
@@ -158,12 +146,5 @@ describe("PNG submission", function()
     assert.equals(1, calls)
     assert.is_nil(captured)
     assert.is_true(contains(transcript(), "PNG submission changed"))
-  end)
-  it("refuses contextual selection before capture", function()
-    local old = loop.contextual_enabled
-    loop.contextual_enabled = function() return true end
-    attach()
-    loop.contextual_enabled = old
-    assert.is_nil(done)
   end)
 end)

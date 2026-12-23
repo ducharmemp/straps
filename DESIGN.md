@@ -2,7 +2,7 @@
 
 A Neovim-oriented agent harness with editable conversations and runtime registry
 tooling. Conversation state lives in buffers; private core records retain
-permission and contextual authorization state.
+permission state.
 
 Three invariants (do not violate):
 
@@ -10,11 +10,9 @@ Three invariants (do not violate):
    in a parseable format. Each turn, the loop re-parses the buffer to build API
    messages. Users and agents can edit history, system prompts, and messages;
    the buffer is canonical for conversation presentation and request content.
-   Registry entries are exposed as editable Lua buffers. Permission grants,
-   contextual instruction provenance, construction receipts, exact-call consent,
-   and capability ceilings live in private core state. Editing transcript text
-   or buffer variables cannot adopt instructions or grant authority. Core owns
-   the private records' invalidation and retirement across task/session lifetimes.
+   Registry entries are exposed as editable Lua buffers. Permission grants
+   live in private core state. Editing transcript text or buffer variables
+   cannot grant a permission.
    PNG attachments use a separate private record. A human provides a file path or invokes an optional capture command, then approves one submission to one destination. File paths never select a capture source. Core exposes no model tool for desktop capture. Only that submission can consume the bytes. The transcript keeps a text receipt; parsing, copying, or reopening the receipt cannot recover pixels. Provider preparation, context management, and registry hooks receive no PNG payload. The native image transport does not replay a failed request.
    Trusted startup code can call `require('straps.images').register_command(command, source, capture)` before trusted setup closes. The no-argument human command calls `capture(buf, done, valid)`. Check `valid()` before starting delayed work and before retrieving a result. On the main loop, call `done(bytes, nil, guard, label)` once for success or `done(nil, reason)` for failure. `guard()` must return true while the selected target remains valid; the label appears only in the local confirmation. Return an optional cancellation function to stop a pending picker and remove temporary output. Registering a command grants no model tool permission.
    Same-process Lua access is not an operating-system security boundary.
@@ -22,9 +20,8 @@ Three invariants (do not violate):
    and the key loop functions are entries in a registry, stored as *Lua source
    strings*, compiled on define, and looked up by name at every call site.
    New calls resolve the current definition, including replacements made mid-run.
-   An existing contextual approval binds its exact resolved definition identity;
-   replacement invalidates that approval and requires a new gate. Private trusted
-   authority callbacks remain outside agent registry redefinition.
+   A gate result binds its exact resolved definition identity; replacement
+   invalidates that result and requires a new gate.
    Entries resolve to a detached copy; the compiled function is reachable only
    through `call`/`try_call`/`bind`, and every tool execution passes
    `gate_tool`. One exception to redefinability: `hook.guard.*` entries are the
@@ -35,8 +32,8 @@ Three invariants (do not violate):
 3. **The agent can extend itself.** The agent has registry introspection and
    `registry_define` as tools. The tool list sent to the API is rebuilt from
    the registry on every provider call, so a tool the agent defines in turn N
-   is callable in turn N+1. Extension preserves frozen guards, private authority
-   callbacks, capability ceilings, and exact-call authorization requirements.
+   is callable in turn N+1. Extension preserves frozen guards and child
+   permission limits.
 
 Target: Neovim >= 0.11 (use `vim.system`, `vim.json`, `vim.schedule`,
 `vim.fn.confirm`). LuaJIT / Lua 5.1 semantics. Zero external dependencies
@@ -132,21 +129,22 @@ end
   For `tool.*` names: `gate_tool`, then the returned runner; a block or a tool error is
   re-raised with `error(x, 0)` so the caller sees the original value (no
   added position prefix, table errors intact). No ordinary manual confirmation callback is added;
-  child permissions and any contextual authorization still apply.
+  child permissions still apply.
 - `try_call(name, ...) -> nil | ...` — returns nil (no error) if the entry does
   not exist; used for optional hooks. Errors inside the fn still propagate;
   `tool.*` names follow `call`.
 - `gate_tool(name, input, ctx, opts) -> allowed, reason, run, discard` — the gate every
   tool execution passes: binds the execution context, checks `child_permission`, runs the
-  before-guards, performs contextual authorization when enabled, then calls
-  `opts.confirm(name, input, ctx)` if given (the loop passes
+  before-guards, then calls `opts.confirm(name, input, ctx)` if given (the loop passes
   `hook.confirm` + the `hook.before_tool` fan-out). On `allowed`, `run(ctx) ->
   ok, raw` revalidates the call and checks `child_permission` before executing the entry
-  resolved at gate time exactly once (`pcall`'d; a second call raises). Instead of executing an allowed call, `discard(reason)` invalidates the unused authorization. On refusal `run` is nil.
-  Ordinary gates bind the session and cancellation-function identity, retain the original context
-  and detect changes to its `bufnr` or `cancelled` fields, and recheck the working directory,
-  tool definition, and resolution-scope chain. A supplied execution context must match the bound
-  session and cancellation function. Private per-coroutine bindings cover the entire gate and body;
+  resolved at gate time exactly once (`pcall`'d; a second call raises). Instead of executing an allowed call, `discard()` invalidates the unused result. On refusal `run` is nil.
+  A gate binds the session and cancellation-function identity, retains the original context,
+  detects changes to its `bufnr` or `cancelled` fields, and rechecks the working directory,
+  tool definition, and resolution-scope chain. When the user answers a `spawn` provider
+  disclosure, the recheck reads the directory of the window that was current when the gate ran
+  (the current window if that one closed); at execution it reads the current window's. A supplied
+  execution context must match the bound session and cancellation function. Private per-coroutine bindings cover the entire gate and body;
   nested calls without a context inherit the original context. A new coroutine, including
   `coroutine.wrap`, may inherit an unambiguous in-flight binding matching the active session.
   Conflicting bindings or supplied context mismatches reject the call. A context-free call in a
@@ -350,28 +348,6 @@ permission gate makes no sense); `hook.on_progress` (hot path — a
 (recursion risk — it fires from inside `define()` itself). `hook.guard.*`
 fans out as a FOLD with the opposite error policy: every guard runs, a
 raising guard BLOCKS (fail closed) — see "Tool-call guards".
-
-## Contextual authorization (experimental opt-in)
-
-Contextual mode is disabled by default. `straps_classifier.setup({ contextual = { enabled = true, ... } })` runs after core setup and before any session/guard freeze. The classifier bootstrap installs private core callbacks and a late assessor factory, bypassing its own legacy guard/confirmation chain. It retains other guards and ordinary confirmation. Changing contextual mode/configuration requires restart. The straps-classifier help section `:help straps-classifier-contextual` defines the accepted `disclosure`, `route`, `limits`, `defect_threshold`, and `thresholds` shape; core setup alone does not enable this mode.
-
-`authorization.lua` stores immutable instruction events and task revisions outside editable transcript buffers. Core-owned human callbacks capture exact submissions/steering and bound question proposals/answers before queueing. Public loop source flags, transcript role labels, notices, archive receipts, summaries, and copied text do not establish authority. `instructions.lua` shares disk discovery with prompt composition. Private provider construction receipts bind the normalized stored system prompt, standing snapshot, original composition options, and composer identities. Changed stored bytes/standing/definitions suspend authorization pending adoption. Dynamic display changes alone do not confer new authority.
-
-`contextual_human.lua` connects trusted UI surfaces to adoption, submission, continuation, reset, and decision inspection. Legacy/resumed sessions, piped data, and copied fork prompts require explicit human adoption. Adoption displays exact task events and standing sources and can regenerate the prompt. Continue without text retains authority; supplied text creates an instruction event. Stop cancels run tickets while preserving task identity and rejected-family suppression. Reset and closure invalidate pending authority/consent. `questions.lua` binds human answers to the full proposal and records selected-option identity or free-text origin before resolving callbacks. Typing an option label remains free text; dismissal and stale callbacks grant nothing.
-
-`contextual.lua` coordinates synthesis, assessment, execution families, and consent. The registry freezes validated input and definition identity, preserving guard/confirmation vetoes and checking revisions, cancellation, ceilings, and target assumptions before execution. Consent displays complete arguments and classifier objections, binds the exact call, and is consumed once. A human can inspect a decision with `:StrapsAuthorization {id}` and reopen with `!`; reopening performs a fresh gate, rather than invoking a terminal original closure or retrying an unknown outcome. Rejected decision families suppress repeated automatic prompts until human reopening. Execution-started receipts retain metadata only; retained denied decisions support exact-call inspection and fresh reopening. Missing assessment denies automatic authorization with an unassessed reason instead of creating an outage prompt for every call. An adopted session can remain pending without a synthesized task specification. Human reopening can approve the displayed exact call when disclosure, synthesis, assessment, or integration is unavailable, or despite displayed classifier objections. The approval does not synthesize or activate a task. Independent guards, ordinary confirmation, readonly/allow ceilings, fresh call and target checks, and consumption once at execution still apply. An actor consent request that defers to the permission review (`permission_review = "deferred"`, inside a run, with the default display) holds the run's attention wait token from enqueue, while queued and while displayed, until approval, rejection, cancellation, closure, expiry, or display error; one shown at once holds it from display. Standalone adoption/inspection operations have no registered actor attention run; their attention ownership remains unresolved.
-
-`contextual_children.lua` attaches validated explicit subset delegation and ancestor-intersected capability ceilings before child execution. Conversation copying and inherited capability/archive grants create no task authority. In contextual mode, generic human `:StrapsFork`/`fn.fork` calls are unavailable because they lack a trusted exact invocation. An agent `fork` without delegation creates an inactive copy that requires human adoption before starting. Fork calls with explicit delegation are rejected because the copied prompt has no valid private construction receipt. Classifier consent cannot enlarge readonly/allow ceilings or bypass other guards. `:StrapsAdopt [text]` reviews/adopts task text and standing instructions; `:StrapsTaskReset` invalidates the authorization task without erasing the transcript.
-
-The contextual provider factory fixes provider/model, endpoint, account/credential generation, transport dependencies, and disclosure revision. Its current route supports the default OpenAI endpoint with API-key or existing OAuth credentials; custom providers/backends/authentication/endpoints and Codex are unavailable. Requests are isolated tool-free text JSON with bounded serialization, local schema/source checks, and independent synthesis-defect checks. Missing disclosure/dependencies denies automatic authorization as unassessed without legacy fallback. The current bootstrap labels task/standing sources as project data and exact call/evidence as unknown sensitivity. Disclosure validation rejects unknown even when an allowed-class map names it, so production per-call requests remain blocked pending approved policy and implementation. Automatic inspection cannot certify absence of secrets in arbitrary content.
-
-Contextual capability ceilings classify exact shipped definition identities through private trusted setup. Public `capability` metadata and replaceable `fn.capability` do not assign trusted ceiling categories to custom tools. Unknown/custom definitions retain exact-definition assessment and independent ceiling requirements; wider custom-category authority remains unsupported.
-
-`contextual_targets.lua` records known target facts, unresolved facts, and revalidation checks for bounded default definitions and literal shell syntax. It rechecks relied-upon path/account/directory facts, but cannot prevent filesystem races after the check, constrain shell startup, or prove executable semantics. Custom definitions and hidden executable targets may remain unresolved. The Lua process and shell are not an operating-system sandbox.
-
-Contextual consent refresh (`validate` inside the gate, reached from expiry timers, other sessions' requests, `adapter.status`, `adapter.reopen`, `consent.consume` and the presenter) compares the directory of the window that was current when the gate ran (`gate_win`, falling back to the current window when it closed) with the gate-time directory, and revalidates standing instructions and targets against that directory: `instructions.discover(config, cwd)`, `contextual_targets.resolve(binding, { cwd })`, and the provider prompt receipts take it. `registry` passes the gate directory to `validate_stamp` as an optional third argument (`validate_stamp(session, stamp, cwd)`); contextual's implementation uses it, and an implementation that ignores it compares against the current window as before. A user-supplied `resolve_targets` receives `{ cwd = cwd }` as its second argument, and a user-supplied `validate_targets` receives `cwd` in its options table; one that ignores it uses the current window, so a refresh from another tab can invalidate the consent. Execution-time validation in `run()` still uses the current window.
-
-Provider disclosure, numeric calibration against labeled/held-out cases and Matt's acceptance, default enablement, unsupported routes, and locked-public-core compatibility remain parked. Passing offline routing/module tests does not establish completed integration, live calibration, or production readiness. Progress enforcement and a structured remote-operation tool remain deferred.
 
 ## state.lua — transcript buffer format
 
@@ -608,8 +584,8 @@ loop.start(bufnr)   -- error/notify if a run is already active for bufnr; return
                    -- true once a run is admitted (even if it ends at once),
                    -- nothing when refused; raises when the first coroutine
                    -- resume fails after the run registered
-loop.can_start(bufnr) -> true | false, reason  -- "fault", "context", "replay"
-                   -- or "running": the refusals loop.start checks before it
+loop.can_start(bufnr) -> true | false, reason  -- "fault", "context" or
+                   -- "running": the refusals loop.start checks before it
                    -- looks at the transcript
 loop.stop(bufnr)    -- request cancel: flips flag, invokes registered cancel fns;
                    -- if the run coroutine is still suspended on the same await
@@ -676,8 +652,8 @@ ctx = {
                                 -- handlers cleared after each await completes
   cancelled = function() -> bool,
   run_parallel = function(bodies) -> results, -- start each body(cctx) on its
-    -- own coroutine with a child ctx (own await, the run's cancel functions,
-    -- the run's contextual family bound); the caller awaits until every body
+    -- own coroutine with a child ctx (own await, the run's cancel functions);
+    -- the caller awaits until every body
     -- returns or the run is cancelled. results[i] = { ok, value }; a body
     -- unfinished at cancel gets { ok = false, value = "run cancelled" }.
 }
@@ -813,8 +789,8 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
       in the draft during the request changes `changedtick`, so it ends the run
       "ok" without a continuation. `fn.provider` and the selected backend must
       be the defaults (and `fn.anthropic_messages` for a backend other than
-      OpenAI), and the session must not be contextual or have context management
-      enabled or pending. The loop checks the route, the `changedtick` and the
+      OpenAI), and the session must not have context management enabled or
+      pending. The loop checks the route, the `changedtick` and the
       steering queue again before it builds the continuation request and before
       it dispatches it.
    e. Run the `tool_use` blocks that step d wrote, in response order. A batch of
@@ -834,7 +810,7 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
          Inside the gate `registry.child_permission` runs before the before-guards
          (`hook.guard.*`, op `"before"`). A child-policy denial skips guards and confirmation.
          A guard's `false` blocks with `"blocked by <guard>: <reason>"` and
-         confirm is never reached. After any contextual authorization, confirm: not allowed →
+         confirm is never reached. Then confirm: not allowed →
          `"user denied: " .. (reason or "")`, or `"blocked by hook.confirm: " ..
          (reason or "")` when confirm returns `false, reason, "hook"` (a policy
          veto). A refusal becomes that block's `is_error` result. The gate run
@@ -913,7 +889,7 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
    g. `resp.stop_reason == "tool_use"` → continue loop; else break.
 3. `pcall(registry.call_hooks, "hook.on_run_end", ctx, reason)` — fan-out,
    carrying the same ending reason the log and `{type="done"}` progress events
-   get (`"ok"` | `"cancelled"` | `"max_turns"` | `"stalled"` | `"blank"` |
+   get (`"ok"` | `"cancelled"` | `"max_turns"` | `"stalled"` | `"blank"` | `"unverified"` |
    `"error"`); each subscriber error is logged as a `run_end_hook_error` event
    and the call is pcall'd so a resolution failure cannot skip the cleanup that
    follows. Then `state.ensure_trailing_user(bufnr)`;
@@ -981,18 +957,10 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   use): relative under that directory, absolute outside it. In any other window
   it is absolute. The target is `ui.resolve_session`, else the session buffer with the
   highest `b:straps_last_focus` (a counter bumped on each session `BufEnter`; a
-  clock would tie within one event-loop iteration), else a new session. Strict
-  mode appends to an existing session's draft raw (submission escapes it), seeds
+  clock would tie within one event-loop iteration), else a new session. It
+  appends to an existing session's draft raw (submission escapes it), seeds
   a new session's trailing user block with it, and `!` sends through
-  `steering.send`. Contextual mode keeps the quote as data and `text` as the
-  instruction: a new session goes through `human.open` with `opts.data`, like
-  piped stdin; an existing idle session whose trailing user block holds no
-  unsent text submits at once through `human.ask`,
-  which writes `instruction .. "\n\n" .. data` into the trailing user block,
-  records the draft split (instruction, data, displayed text, block count), and
-  only then calls `loop.start`, so a run that ends inside `loop.start` cannot
-  leave a record that refuses the next draft. A draft-based record would be
-  dropped by the stale-draft rule and bypassed by steering.
+  `steering.send`.
 - `%%[straps:draft]%%` separates the editable composer from the conversation. A
   left-gravity extmark at the start of the draft body tracks the boundary even
   when an edit deletes the separator line. The previous line is the separator
@@ -1006,23 +974,20 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
 - Normal-mode `<CR>` or `:StrapsSend` queues the draft during a run or submits
   it as the next turn when idle. `<S-CR>` or `:StrapsSendNow` requests a user
   stop and submits the captured text after the run ends. A tool that ran is
-  not undone. Submission goes through the contextual human adapter when
-  enabled. Delivery clears the draft if its text still matches the snapshot;
-  text edited while a submission is pending remains in the composer.
+  not undone. Delivery clears the draft if its text still matches the snapshot;
+  text edited while a send-now stop is pending remains in the composer.
 - `steering.deliver(bufnr, text, on_result)` is the typed-submit path without
-  the draft, for straps-messenger's phone messages. It refuses under
-  contextual authorization (`contextual_human.installed()` or
-  `loop.contextual_enabled()`), for an unloaded buffer, and for text without a
-  non-space character. A running session gets `loop.steer` with `phone =
-  true`. An idle session gets `loop.can_start`, then `provenance.append` and
+  the draft, for straps-messenger's phone messages. It refuses for an
+  unloaded buffer and for text without a non-space character. A running session
+  gets `loop.steer` with `phone = true`. An idle session gets `loop.can_start`, then `provenance.append` and
   `loop.start`; a temporary `User StrapsRunStart` autocmd for the buffer tells
   `started` from `appended` when `loop.start` raises. While a send-now stop is
   pending, deliveries wait in a per-buffer list. Both `stop_then` callbacks
   flush it: the finish callback calls the typed `submit` inside `pcall`,
   flushes, then re-raises, so the typed text starts the run and the phone text
   steers it. A waiting delivery that raises reports `refused` with
-  `error: MESSAGE`. `steering.cancel` (`BufUnload`, `:StrapsStop`,
-  `:StrapsTaskReset`) reports `dropped` for each waiting entry.
+  `error: MESSAGE`. `steering.cancel` (`BufUnload`,
+  `:StrapsStop`) reports `dropped` for each waiting entry.
 - A `User StrapsRunEnd` autocmd schedules a check: when no send-now stop is
   pending, the buffer has no run, and the queue still holds a `phone = true`
   entry, Straps notifies "straps: a phone message is queued in FILE and goes
@@ -1073,11 +1038,11 @@ The session winbar reports pending approval while the reader scrolls through ear
 
 `session_dock` defaults to `false`. When enabled, default session opens request a native seven-line split at the bottom of the tab. Explicit placement modifiers override the dock. The split displays the session buffer, so Neovim controls scrolling, resizing, undo, and draft retention. The dock's winbar keeps the conversation name and permission state visible even if another window has focus or `session_winbar = false`. The name is `ui.session_title`: the filename, after a human-set title cut to 40 cells, placed before the waiting label so a pending request does not hide it. The winbar shortens the title in the middle so the filename and the first 12 cells of the waiting label fit the dock window, and drops the title when no room is left for it. Neovim cuts the run status after the `%<` from its left, and cuts the waiting label from the right only when the label alone overflows the window.
 
-`dock.lua` tracks dock windows and registers pending presentations with `permission_review.lua`. With `permission_review = "deferred"` (the default), every default `hook.confirm` prompt made inside a run coroutine (`ctx.await` and `ctx.on_cancel` present) defers, and contextual consent defers when it uses the default display, has an awaitable context, and belongs to a valid session buffer. With `"modal"`, a non-edit prompt and consent defer only while the dock is visible, and a session-buffer file edit defers through `workbench`; every other prompt calls `vim.fn.confirm` or opens consent's split at once. Calls without a coroutine prompt at once in both modes.
+`dock.lua` tracks dock windows and registers pending presentations with `permission_review.lua`. With `permission_review = "deferred"` (the default), every default `hook.confirm` prompt made inside a run coroutine (`ctx.await` and `ctx.on_cancel` present) defers. With `"modal"`, a non-edit prompt defers only while the dock is visible, and a session-buffer file edit defers through `workbench`; every other prompt calls `vim.fn.confirm` at once. Calls without a coroutine prompt at once in both modes.
 
-Entries are typed. `{ kind = "confirm", bufnr, seq, spec, done, present, mode }` comes from `hook.confirm` through `dock.confirm` and `workbench.confirm`; `spec` carries the name, target, title, preview and keyed choices, plus `grants` (sanitized grant lines) and `fields` (the field listing) for default-hook file edits, `present` is the modal `vim.fn.confirm` closure, and `mode` is the setting at creation. `{ kind = "presenter", bufnr, seq, present, label, status, expires?, clock? }` comes from consent: a queued record registers at enqueue with no `present`, and its split presenter replaces it at display. `dock.defer(bufnr, entry)` refuses an invalid bufnr, so the caller falls back to the modal path, and takes a bare function as `{ kind = "presenter", present = fn }` for callers of its earlier `dock.defer(bufnr, present)` form. `dock.has_permission(bufnr)` reads the review entries, so the review module holds the only pending list. `seq` is a module-wide counter.
+An entry `{ bufnr, seq, spec, done, present, mode }` comes from `hook.confirm` through `dock.confirm` and `workbench.confirm`; `spec` carries the name, target, title, preview and keyed choices, plus `grants` (sanitized grant lines) and `fields` (the field listing) for default-hook file edits, `present` is the modal `vim.fn.confirm` closure, and `mode` is the setting at creation. `dock.defer(bufnr, entry)` refuses an invalid bufnr, so the caller falls back to the modal path. `dock.has_permission(bufnr)` reads the review entries, so the review module holds the only pending list. `seq` is a module-wide counter.
 
-`permission_review.lua` draws every pending entry, in `seq` order, as one sanitized row in a top-right float of the current tab (`focusable = false`, zindex 200), and a `waiting:` virtual line above the waiting session's draft marker, or before the pending batch's first `tool_use` marker when there is no draft. The float sits on the first row below the tab line, one row lower when a normal window of the current tab in that top row has a winbar and its columns overlap the float's (border included). The waiting line fits the narrowest normal window showing the session: `waiting_line` shortens the request in the middle with `…` so ` · gy review` stays, and a window too narrow for that shows `◆ gy review`. Every update re-checks the float's window and tabpage and re-opens it on a mismatch; `TabEnter`, `VimResized`, `WinEnter`, `BufEnter`, `WinNew`, `WinClosed`, `WinResized`, `OptionSet winbar` and a 30 s timer while consent rows exist trigger updates. A render error notifies and names `:StrapsPermission`. Review (`gy`, `:StrapsPermission`) resolves the target session's own entry, then a descendant's, then the oldest. A `"deferred"` confirm entry with a `spec` opens a review float (zindex 250) built from the spec, so a session shadow of `fn.render` cannot change it. When the spec has `grants` and `fields` and `workbench.review_diff(entry)` returns a diff, the float shows the grants, `path: <path>`, the diff, a blank line and the fields; `review_diff` answers only while the entry's record is pending, not deciding, and the current window's cwd equals the record's, and computes the same `diff_lines` as `:StrapsInspect` under `pcall`. The float colors only the diff rows (`Added`, `Removed`, `Changed` extmark highlights, so a field value shaped like a hunk stays uncolored), sets a window-local `showbreak`, and measures its height with `nvim_win_text_height` after `wrap` is set, again on `VimResized`; its keys are the choice letters, `i` (`workbench.inspect` beside the prior window, then the float closes with the entry still pending, so the float does not cover the diff), `<Tab>`/`<S-Tab>`, an inert `<CR>`, `q`/`<Esc>` and `gy`. Opening a request for review, or entering its review float, leaves Insert mode, because the keys are Normal-mode maps and typed text would change the displayed preview. A consent split that opens without a review keeps the current mode, so text typed for another window cannot answer it. Every other entry calls `present`. Review refuses inside the cmdline window and while `registry.tool_body_running_here()` is true: a tool body that is executing (status `running` or `normal`), or the main-thread key; bodies suspended in `ctx.await` do not block review. `workbench.pending(bufnr)` returns detached metadata (`call_id` when supplied by the provider, `name`, and `path`) from arrival through decision or cancellation. `:StrapsInspect` opens one read-only unified diff beside the originating transcript without entering the split. Closing the split does not resolve the request. The preview uses the staged batch base when available, then falls back to the live file buffer or disk. It does not authorize or apply an edit. Cancellation, the decision, and buffer wipe remove the entry. Custom confirmation and consent implementations retain their own presentation behavior; a custom `hook.confirm` can defer through `dock.confirm(ctx, present, spec)`, or through `dock.confirm(ctx, present)`, whose row reads `allow (custom hook.confirm)` and whose review calls `present`.
+`permission_review.lua` draws every pending entry, in `seq` order, as one sanitized row in a top-right float of the current tab (`focusable = false`, zindex 200), and a `waiting:` virtual line above the waiting session's draft marker, or before the pending batch's first `tool_use` marker when there is no draft. The float sits on the first row below the tab line, one row lower when a normal window of the current tab in that top row has a winbar and its columns overlap the float's (border included). The waiting line fits the narrowest normal window showing the session: `waiting_line` shortens the request in the middle with `…` so ` · gy review` stays, and a window too narrow for that shows `◆ gy review`. Every update re-checks the float's window and tabpage and re-opens it on a mismatch; `TabEnter`, `VimResized`, `WinEnter`, `BufEnter`, `WinNew`, `WinClosed`, `WinResized` and `OptionSet winbar` trigger updates. A render error notifies and names `:StrapsPermission`. Review (`gy`, `:StrapsPermission`) resolves the target session's own entry, then a descendant's, then the oldest. A `"deferred"` confirm entry with a `spec` opens a review float (zindex 250) built from the spec, so a session shadow of `fn.render` cannot change it. When the spec has `grants` and `fields` and `workbench.review_diff(entry)` returns a diff, the float shows the grants, `path: <path>`, the diff, a blank line and the fields; `review_diff` answers only while the entry's record is pending, not deciding, and the current window's cwd equals the record's, and computes the same `diff_lines` as `:StrapsInspect` under `pcall`. The float colors only the diff rows (`Added`, `Removed`, `Changed` extmark highlights, so a field value shaped like a hunk stays uncolored), sets a window-local `showbreak`, and measures its height with `nvim_win_text_height` after `wrap` is set, again on `VimResized`; its keys are the choice letters, `i` (`workbench.inspect` beside the prior window, then the float closes with the entry still pending, so the float does not cover the diff), `<Tab>`/`<S-Tab>`, an inert `<CR>`, `q`/`<Esc>` and `gy`. Opening a request for review, or entering its review float, leaves Insert mode, because the keys are Normal-mode maps and typed text would change the displayed preview. Every other entry calls `present`. Review refuses inside the cmdline window and while `registry.tool_body_running_here()` is true: a tool body that is executing (status `running` or `normal`), or the main-thread key; bodies suspended in `ctx.await` do not block review. `workbench.pending(bufnr)` returns detached metadata (`call_id` when supplied by the provider, `name`, and `path`) from arrival through decision or cancellation. `:StrapsInspect` opens one read-only unified diff beside the originating transcript without entering the split. Closing the split does not resolve the request. The preview uses the staged batch base when available, then falls back to the live file buffer or disk. It does not authorize or apply an edit. Cancellation, the decision, and buffer wipe remove the entry. A custom confirmation implementation retains its own presentation behavior; a custom `hook.confirm` can defer through `dock.confirm(ctx, present, spec)`, or through `dock.confirm(ctx, present)`, whose row reads `allow (custom hook.confirm)` and whose review calls `present`.
 
 Threat model: the review float and the corner float take their text only from the entry's sanitized fields and never from the transcript or registry renderers. The edit diff adds one source: the file text (batch base, live buffer or disk) and the agent's input, passed through `state.simulate_edit` and `vim.diff`, with each line passed through `ui.display_text` (NUL to `^@`, then `strtrans`), so a control byte or newline in the file, the input, the path or a grant directory cannot add or hide a line. The modal `confirm()` button labels pass the directories through `display_text` too, so a newline in a directory cannot add a button. Residuals: the simulation can differ from what the tool writes; the file can change between the float opening and the decision; the diff shows only when the reviewing window has the request's directory. Session titles add a second source: `ui.session_identity` reads the `.meta` title (skipping one straps-renamer generated), passes it through `display_text`, cuts it to 40 cells, and shows it with the filename, which an agent cannot change. In the corner-float rows and the review title the title follows the request text, the request keeps at least half the row (20 cells minimum), and the title appears only when the whole filename fits. In the dock winbar the title precedes the waiting label and is shortened to keep the filename visible. Residual: an agent can write `.meta` without a new prompt under `editfiles:*`, an `editdir:` grant covering `session_dir`, the category grants `cap:edit`, `cap:exec` and `cap:lua`, or an "Always this tool" grant for any tool except the path-scoped `write_file`, `edit_file` and `patch_file`, which ignore a tool grant; that covers `bash`, `eval_lua`, `run_in_terminal`, `move_file`, `move_files` and `bulk_replace` (`meta_grants_spec.lua` tests that these grants skip the prompt, not that each tool can reach `.meta`), so a forged title is possible; the filename beside it still names the session. The review does not constrain a session that has had a `lua`, `define` or `exec` call approved, once or by grant: that code can queue keys that run after the body yields, leave a timer, a `vim.schedule` callback or a coroutine that decides a later request, or drive Neovim over its RPC socket. The modal prompt has the same exposure. Deciding from a window whose `:lcd`/`:tcd` differs from the gate window resumes the run there, and the execution-time directory check refuses the approved call.
 
@@ -1103,7 +1068,7 @@ Buffer unload (`:bdelete`, `:bwipeout`, or `:bunload`) clears the session ID wit
   - `{type="tool_done", name=name, is_error=b}` after
   - `{type="steer_queued"}` from loop.steer
   - `{type="done", reason=...}` at run end (always); reason is "ok", "error",
-    "cancelled", "max_turns", "stalled" or "blank"
+    "cancelled", "max_turns", "stalled", "unverified" or "blank"
 - Default `hook.on_progress` (define_default in ui.setup()) is a thin
   adapter calling `require("straps.ui").progress(ctx.bufnr, ev)` — policy is
   the redefinable hook; mechanism lives in ui.lua:
@@ -1599,7 +1564,7 @@ gpt-6.1-sol.
   The editable transcript contains no private reasoning. The Anthropic Messages
   adapter retains thinking and redacted thinking only for tool continuation
   within the active user turn.
-  Image submissions, contextual mode and context-managed requests omit private history.
+  Image submissions and context-managed requests omit private history.
 - Public Responses history records assistant message phases separately from private reasoning. The adapter replays each recorded `phase` on its assistant item in output order. Legacy messages have no phase. Other providers omit the field. An explicit commentary-only completion sets `progress_only` and `continue_route`, and the loop continues the active run within its turn limit. A saved phase marker cannot authorize a new dispatch. The loop writes each streamed message item as its own assistant block under the marker of the `phase` its deltas carry (see loop step d).
 - Same idle watchdog and backoff scaffolding; retries HTTP 408/429/500/502/503,
   curl failures, and stream `error`/`response.failed` events whose code is
@@ -1757,7 +1722,7 @@ second backend.
 - **Secrets.** Form bodies go to curl on stdin (`fn.openai_oauth_post`), never
   argv. A failed token request reports the HTTP status and the full response
   body (capped at 2000 bytes), with any request form value of 8 or more
-  characters that the server echoes replaced by `[redacted]`. `provider_transport.system` removes authentication headers (`Authorization`, `x-api-key`, and `chatgpt-account-id`) from subprocess arguments and writes them to an exclusively created mode-600 temporary file read by curl with `--header @path`. Exit, cancellation, wait, and spawn-failure paths remove the file. Request bodies retain stdin, including compressed binary payloads. Provider curl and compression subprocesses exclude the four standard provider API-key variables from their environments; Neovim's environment remains unchanged. Curl runs with default config disabled. The contextual adapter uses the same transport with its captured process launcher and empty environment. Root, same-user file access, memory inspection, and files remaining after abrupt Neovim termination are outside this protection.
+  characters that the server echoes replaced by `[redacted]`. `provider_transport.system` removes authentication headers (`Authorization`, `x-api-key`, and `chatgpt-account-id`) from subprocess arguments and writes them to an exclusively created mode-600 temporary file read by curl with `--header @path`. Exit, cancellation, wait, and spawn-failure paths remove the file. Request bodies retain stdin, including compressed binary payloads. Provider curl and compression subprocesses exclude the four standard provider API-key variables from their environments; Neovim's environment remains unchanged. Curl runs with default config disabled. Root, same-user file access, memory inspection, and files remaining after abrupt Neovim termination are outside this protection.
 
 ### Codex login (`fn.openai_codex_*`, `lua/straps/oauth.lua`)
 
@@ -2034,9 +1999,11 @@ breakpoints so the replayed prefix becomes a server-side cache hit:
 
 For ordinary requests, Straps keeps the last complete native request’s input count and request fingerprints in memory per buffer. The count includes cache reads and writes. The provider, model, route and account must match. The previous history must remain a prefix, ignoring Anthropic cache marker placement. Straps adds a byte estimate for appended items, changed request fields and growth in reasoning replay. It takes no credit for removed fields or reduced replay. A mismatch, missing or invalid usage, a credential retry or an ineligible dispatch leaves the next check with the full request estimate.
 
-Straps uses the lower of two summary estimates when ordinary usage matches. The first estimates the full prepared summary. The second adds the ordinary token estimate to the estimated cost of the remaining summary bytes. Straps excludes each matching message text or tool result from that byte count once, in transcript order. It charges unmatched text, formatting, encoding overhead and summary instructions at the full rate. Without matching usage, Straps uses the full estimate. The successor always gets a separate full estimate. The summary estimate does not trigger rollover. An append can keep the ordinary estimate below 90% even when the whole transcript exceeds the summary allowance. If the transcript still exceeds that allowance at rollover, Straps stops on the predecessor before sending the summary.
+Rollover appends a user message requesting a historical handoff to a copy of the ordinary request. The system prompt, tools, structured history, model, effort and cache identity stay in place so the provider can reuse the prefix. The summary uses a copy of eligible reasoning replay from the ordinary conversation. It cannot commit new reasoning. Straps checks the route, request body and replay before dispatch. It rejects tool calls without executing them.
 
-An unsubmitted draft defers rollover. The summarizer receives the whole transcript in one tool-free request; refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It reads the original and latest submitted human messages once each, ignoring intermediate submission metadata. New ordinary submissions use the `editable` marker suffix. Rollover reads their current text and removes one separator before the next block. For older submissions and instructions with piped data, rollover checks the predecessor’s line count and digest. It copies the instruction into an editable block without the piped data or digest. If either required submission fails validation, rollover reports its marker line. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
+The same input estimate applies to the summary, including the extra instruction. If the request exceeds its allowance, Straps stops before sending it. The successor gets a separate full estimate.
+
+An unsubmitted draft defers rollover. A refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It reads the original and latest submitted human messages once each, ignoring intermediate submission metadata. New ordinary submissions use the `editable` marker suffix. Rollover reads their current text and removes one separator before the next block. For older submissions and instructions with piped data, rollover checks the predecessor’s line count and digest. It copies the instruction into an editable block without the piped data or digest. If either required submission fails validation, rollover reports its marker line. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
 
 When steering arrives during a successful summary request, Straps checks the saved session and requires an empty draft. Submitting a draft can change the buffer tick, modified flag and file change time. The retry check ignores those fields and compares the file identity and contents. Commit still compares the full snapshot. Straps discards the summary, drains the queue and prepares the same turn again without repeating turn hooks or tool restoration. After three retries, another interruption stops the run with the queue intact.
 
@@ -2665,8 +2632,7 @@ Default hooks registered here:
   Session grants add `agent_tool`. `read` needs no grant, including when
   `transcript_excise` lists blocks. No grant covers `define`.
   These exceptions govern dispatched direct requests, not arbitrary Lua,
-  which retains process privileges. Contextual dispatch retains ancestor
-  ceiling checks and definition identities.
+  which retains process privileges.
 - `fn.readonly_policy(name, input) -> boolean` — now a thin wrapper:
   `capability(name, input) == "read"`. Both `hook.confirm` and spawn's child
   gate consult the shared classification, including session skill definitions.
@@ -2864,9 +2830,7 @@ of redefining `fn.system_prompt` wholesale) is documented under
   (`vim.fs.find(..., {upward = true, limit = math.huge})`, reversed so the
   farthest ancestor is added first and the nearest last); (3) any explicit
   paths in `config.instructions_files` (list, default {}), last of all. A relative
-  path joins the directory discovery runs in; a `~` path is left for `fnamemodify` to expand.
-  `instructions.discover(config, cwd)` takes that directory as an optional second argument
-  (default `vim.fn.getcwd()`).
+  path joins `vim.fn.getcwd()`; a `~` path is left for `fnamemodify` to expand.
   Each distinct file is fenced with a header naming its path and included
   whole (no size cap; the user owns the budget); a path seen twice (e.g. `$HOME` is
   also an ancestor) is included once at its most general position;
@@ -3188,7 +3152,8 @@ The assistant rule of a turn with tool calls reads `· N calls`, then `· Ns` an
 `turn_extent` range from the transcript, so it survives restarts. Seconds and
 output tokens live in memory only: `ui.record_turn_stats(bufnr, key, ms, out)`
 stores them under the turn's key, the id of its first `tool_use` whose id is a
-non-empty string not starting with `straps-replay-`. A turn without such an id,
+non-empty string not starting with `straps-replay-`, a prefix that only
+transcripts saved by earlier versions contain. A turn without such an id,
 and two turns sharing a key, show `calls` only. `BufWipeout` clears the table;
 an entry whose key left the transcript is never shown.
 
@@ -3198,7 +3163,7 @@ wall time since the `thinking` event, from `vim.uv.hrtime()`, minus the growth o
 `resp.usage.output_tokens` when present. Cancelled, errored and stalled turns
 store nothing. The debounced render shows the numbers; the loop does not render.
 
-`attention.wait_ms` sums every wait on the human (permission, consent and
+`attention.wait_ms` sums every wait on the human (permission requests and
 `ask_user` questions) in `wait_totals[bufnr]`, a table separate from the
 attention record, so `:edit!` (which clears the record at BufUnload) keeps it.
 Clearing the record also fires `StrapsUnblocked` if a wait was open, and later
@@ -3207,7 +3172,7 @@ blocked state. Each `attention.wait` token increments the count and releases at
 most once.
 
 Known limitations: a run's final answer turn has no tool calls and shows no
-stats. A replay `tool_use` counts toward the preceding turn. Waits in descendant
+stats. A `straps-replay-` `tool_use` counts toward the preceding turn. Waits in descendant
 sessions are not subtracted from a parent's seconds, and the count includes
 waits from parallel `child_ctx` tool bodies. Turns from earlier Neovim
 processes show `calls` only.
@@ -3980,9 +3945,8 @@ carried no sender and was a no-op on an idle peer.
 - **Permissions.** `fn.capability` puts `send_message` in the `spawn` category
   (it writes into another agent's session: the same blast-radius class as
   starting one). The stock `spawn`, `spawn_wait`, and `send_message` identities
-  skip ordinary confirmation and contextual assessment. The registry checks
-  the local targets against the frozen call and still runs the custom confirm
-  hook, contextual stamp and ceiling checks, and exact-call consumption.
+  skip ordinary confirmation. The registry checks the local targets against
+  the frozen call and still runs the custom confirm hook.
   `spawn` requests separate approval for each resolved route other than the
   parent’s current route, once per parent session. The stock child dispatch
   rechecks its destination. A route resolves only from stock provider definitions;
@@ -4223,9 +4187,7 @@ skip a buffer whose name matches or whose `buftype` is not empty.
   replaced only after the replacement fits the limits) rather than the receipt, so
   the source bytes never enter the transcript unless the destination itself writes
   them somewhere. The review split that shows clipped input is an unnamed scratch
-  buffer, so other sessions cannot open it by name. Both tools refuse while
-  contextual authorization is active (`registry.authorization_active()`), since its
-  assessment and replay record full inputs. Tests in `tests/capture_pipe_spec.lua`.
+  buffer, so other sessions cannot open it by name. Tests in `tests/capture_pipe_spec.lua`.
 
   Lua tools that need the exit status and both streams call `pipeline.observe_command(input, ctx)`.
   It uses the same command stage without stdin or a capture handle. A normal nonzero exit returns

@@ -3,7 +3,6 @@ local api = vim.api
 local state = require("straps.state")
 local stopping = {}
 local phone = {}
-local submissions = setmetatable({}, { __mode = "v" })
 
 function M.open(bufnr)
   local win = require("straps.since_you_left").window(bufnr)
@@ -15,26 +14,16 @@ function M.open(bufnr)
   return win
 end
 
-local function submit(bufnr, human, text, active)
+local function submit(bufnr, text)
   local loop = require("straps.loop")
-  local id = {}
-  submissions[bufnr] = id
-  local function deliver()
-    if submissions[bufnr] ~= id or not api.nvim_buf_is_loaded(bufnr) then return end
-    submissions[bufnr] = nil
-    if loop.running(bufnr) then
-      if not active or not loop.steer(bufnr, text) then return end
-    else
-      require("straps.provenance").append(bufnr, text)
-    end
-    if state.draft_text(bufnr) == text then state.clear_draft(bufnr) end
-    if not active then loop.start(bufnr) end
+  local active = loop.running(bufnr)
+  if active then
+    if not loop.steer(bufnr, text) then return end
+  else
+    require("straps.provenance").append(bufnr, text)
   end
-  if human then
-    if active then return human.steer(bufnr, text, deliver) end
-    return human.send(bufnr, text, deliver)
-  end
-  return deliver()
+  if state.draft_text(bufnr) == text then state.clear_draft(bufnr) end
+  if not active then loop.start(bufnr) end
 end
 
 local function phone_queued(bufnr)
@@ -83,26 +72,24 @@ local function flush(bufnr)
   end)
 end
 
-function M.send(bufnr, human, now)
+function M.send(bufnr, now)
   local loop = require("straps.loop")
   if stopping[bufnr] then return end
   local active = loop.running(bufnr)
   local text = state.draft_text(bufnr)
   if not text or not text:find("%S") then
     if active then return end
-    if human then return human.send(bufnr) end
     return require("straps.provenance").start(bufnr)
   end
-  if not active or not now then return submit(bufnr, human, text, active) end
+  if not active or not now then return submit(bufnr, text) end
 
   local id = {}
-  submissions[bufnr] = nil
   stopping[bufnr] = id
   loop.stop_then(bufnr, function()
     if stopping[bufnr] ~= id then return end
     stopping[bufnr] = nil
     if not api.nvim_buf_is_loaded(bufnr) or loop.running(bufnr) then return flush(bufnr) end
-    local ok, err = pcall(submit, bufnr, human, text, false)
+    local ok, err = pcall(submit, bufnr, text)
     flush(bufnr)
     notice_queued(bufnr)
     if not ok then error(err, 0) end
@@ -112,11 +99,52 @@ function M.send(bufnr, human, now)
   end)
 end
 
+local function goal_ready(bufnr, appended)
+  if type(bufnr) ~= "number" or bufnr <= 0 or not api.nvim_buf_is_loaded(bufnr) or vim.b[bufnr].straps_session ~= true then
+    return nil, "open a Straps session"
+  end
+  local loop = require("straps.loop")
+  local registry = require("straps.registry")
+  if vim.b[bufnr].straps_parent or registry.scope_parent(bufnr) then return nil, "child session" end
+  if registry.granted(bufnr)["spawn:gated"] then return nil, "permission-gated session" end
+  if stopping[bufnr] then return nil, "stop pending" end
+  if require("straps.images").pending(bufnr) then return nil, "submission pending" end
+  local queue = vim.b[bufnr].straps_steering
+  if phone[bufnr] or (type(queue) == "table" and next(queue)) then return nil, "messages queued" end
+  if (state.draft_text(bufnr) or "") ~= "" then return nil, "send or clear the draft" end
+  if vim.trim(state.last_user_text(bufnr) or "") ~= (appended or "") then return nil, "unsent user message" end
+  local ready, reason = loop.can_start(bufnr)
+  if not ready then return nil, reason end
+  return true
+end
+
+function M.goal_ready(bufnr)
+  return goal_ready(bufnr)
+end
+function M.start_goal(bufnr, text, review, limit)
+  if not state.has_visible_text(text) then return nil, "empty goal" end
+  if type(review) ~= "function" then return nil, "goal review requires a function" end
+  if type(limit) ~= "number" or limit < 0 or limit > 9007199254740991 or limit % 1 ~= 0 then return nil, "expected a nonnegative integer continuation limit" end
+  local ready, reason = M.goal_ready(bufnr)
+  if not ready then return nil, reason end
+  local tick = api.nvim_buf_get_changedtick(bufnr)
+  local ok, err = pcall(state.append, bufnr, "user", nil, text)
+  local failure = "goal appended but not started"
+  if not ok then
+    if api.nvim_buf_is_loaded(bufnr) and api.nvim_buf_get_changedtick(bufnr) == tick then failure = "cannot append goal" end
+    return nil, failure .. ": " .. tostring(err)
+  end
+  ready, reason = goal_ready(bufnr, vim.trim(text))
+  if not ready then return nil, failure .. ": " .. reason end
+  local started
+  ok, started = pcall(require("straps.loop").start, bufnr, { goal = { review = review, remaining = limit } })
+  if not ok then return nil, failure .. ": " .. tostring(started) end
+  if not started then return nil, failure end
+  return true
+end
+
 function M.deliver(bufnr, text, on_result)
   local loop = require("straps.loop")
-  if require("straps.contextual_human").installed() or loop.contextual_enabled() then
-    return on_result("refused", "contextual authorization mode")
-  end
   if not api.nvim_buf_is_loaded(bufnr) then return on_result("refused", "session not open") end
   if type(text) ~= "string" or not text:find("%S") then return on_result("refused", "empty message") end
   if stopping[bufnr] then
@@ -148,7 +176,7 @@ function M.stranded_phone(bufnr)
 end
 
 function M.cancel(bufnr)
-  stopping[bufnr], submissions[bufnr] = nil, nil
+  stopping[bufnr] = nil
   local queued = phone[bufnr]
   phone[bufnr] = nil
   each_result(queued, function(entry) entry.on_result("dropped", "session stopped") end)

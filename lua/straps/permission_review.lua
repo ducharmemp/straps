@@ -7,7 +7,6 @@ local list = {}
 local review = {}
 local ns = api.nvim_create_namespace("straps_permission_review")
 local marked = {}
-local timer
 local scheduled = false
 local lifecycle = false
 
@@ -29,21 +28,7 @@ local function session_label(bufnr)
   return single_line(require("straps.ui").session_label(bufnr))
 end
 
-local function minutes_left(entry)
-  if type(entry.expires) ~= "number" or type(entry.clock) ~= "function" then return nil end
-  local ok, now = pcall(entry.clock)
-  if not ok or type(now) ~= "number" then return nil end
-  return math.max(0, math.ceil((entry.expires - now) / 60000))
-end
-
 local function request_text(entry)
-  if entry.kind == "presenter" then
-    local parts = { "consent " .. single_line(entry.label or "call") }
-    if entry.status == "queued" then parts[#parts + 1] = "queued" end
-    local minutes = minutes_left(entry)
-    if minutes then parts[#parts + 1] = ("expires in %dm"):format(minutes) end
-    return table.concat(parts, " · ")
-  end
   local spec = entry.spec
   if type(spec) == "table" and spec.name ~= nil then
     local text = "allow " .. single_line(spec.name)
@@ -253,25 +238,9 @@ local function render_lines()
   end
 end
 
-local function consent_timer()
-  local needed = false
-  for _, entry in ipairs(entries) do
-    if entry.kind == "presenter" and entry.expires then needed = true end
-  end
-  if needed and not timer then
-    timer = vim.uv.new_timer()
-    timer:start(30000, 30000, function() M.changed() end)
-  elseif not needed and timer then
-    timer:stop()
-    timer:close()
-    timer = nil
-  end
-end
-
 local function render()
   render_list()
   render_lines()
-  consent_timer()
 end
 
 local function notify_failure(err)
@@ -610,21 +579,6 @@ open_entry = function(entry)
   if not entry then return false end
   if in_cmdwin() then return true end
   vim.cmd.stopinsert()
-  if entry.kind == "presenter" then
-    if entry.status == "queued" then
-      for _, other in ipairs(entries) do
-        if other.kind == "presenter" and other.present and other ~= entry then
-          pcall(vim.notify, "straps: this consent is queued behind the active consent; opening that one",
-            vim.log.levels.INFO)
-          return run_present(other)
-        end
-      end
-      pcall(vim.notify, "straps: this consent is queued behind a consent already displayed", vim.log.levels.INFO)
-      return true
-    end
-    if entry.present then return run_present(entry) end
-    return false
-  end
   if entry.mode == "deferred" and reviewable_spec(entry.spec) and entry.done then
     close_review()
     return open_review(entry)

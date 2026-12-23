@@ -235,3 +235,21 @@ it("collapses a repeated slash in a relative entry, as fnamemodify :p does with 
   assert.equals(expected, result.sources[1].path)
   assert.equals("nested", result.sources[1].text)
 end)
+
+it("joins relative paths to the working directory and expands home paths", function()
+  vim.fs.find, vim.loop.os_homedir = original.find, original.home
+  local dir, home, saved = tmp .. "/explicit", tmp .. "/home", vim.env.HOME
+  write(dir .. "/AGENTS.md", "agents")
+  write(dir .. "/sub/notes.md", "notes")
+  write(home .. "/x", "home note")
+  vim.env.HOME = home
+  vim.fn.getcwd = function() return dir .. "/sub" end
+  local ok, result = pcall(discover, { instructions_files = { "notes.md", "~/x" } })
+  vim.env.HOME = saved
+  assert(ok, tostring(result))
+  local texts = {}
+  for _, source in ipairs(result.sources) do texts[source.path] = source.text end
+  assert.equals("agents", texts[dir .. "/AGENTS.md"])
+  assert.equals("notes", texts[dir .. "/sub/notes.md"])
+  assert.equals("home note", texts[home .. "/x"])
+end)

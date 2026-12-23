@@ -186,8 +186,8 @@ end)
 
 it("a nil ctx or a non-number bufnr skips accounting", function()
   assert.has_no.errors(function()
-    attention.wait(nil, "consent")()
-    attention.wait({ bufnr = "x" }, "consent")()
+    attention.wait(nil, "question")()
+    attention.wait({ bufnr = "x" }, "question")()
   end)
 end)
 

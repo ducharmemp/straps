@@ -167,16 +167,11 @@ it("rejects session overrides before credential resolution", function()
   end
 end)
 
-it("rejects child and contextual sessions without the plugin guard", function()
+it("rejects child sessions without the plugin guard", function()
   local prepared = prepare()
   vim.b[buf].straps_parent = 1
   check(not prepared.current() and not pcall(prepare))
-  vim.b[buf].straps_parent = nil
-  local active = registry.authorization_active
-  registry.authorization_active = function() return true end
-  local current, ok = prepared.current(), pcall(prepare)
-  registry.authorization_active = active
-  check(not current and not ok and fixture.sent == 0)
+  check(fixture.sent == 0)
 end)
 
 it("checks current options against the frozen selection", function()

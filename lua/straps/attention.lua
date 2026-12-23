@@ -112,7 +112,7 @@ function M.permission_wait(bufnr)
   local record = records[bufnr]
   if not record or not record.run then return end
   for token in pairs(record.waits) do
-    if token.kind == "permission" or token.kind == "consent" then return true end
+    if token.kind == "permission" then return true end
   end
   return false
 end
@@ -127,7 +127,7 @@ function M.wait_label(bufnr, dock)
 end
 
 local function redraw_permission(kind)
-  if kind == "permission" or kind == "consent" or kind == "question" then
+  if kind == "permission" or kind == "question" then
     pcall(vim.cmd, "redrawstatus!")
     pcall(vim.cmd, "redrawtabline")
   end

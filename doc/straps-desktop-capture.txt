@@ -18,12 +18,12 @@ setup and before opening the first session: >lua
 ==============================================================================
 CAPTURE A REGION					*:StrapsCaptureRegion*
 
-Use an idle, non-contextual Straps session with a destination that supports
-PNG input. Type the exact request in a single trailing user block and leave
-the composer empty. Run :StrapsCaptureRegion with no arguments. Drag across
-the region to select it. Press Escape to cancel. Review the separate Straps
-confirmation, including image dimensions and destination, before choosing to
-share. Verify that cancelling leaves your request unsent.
+Use an idle Straps session with a destination that supports PNG input. Type
+the exact request in a single trailing user block and leave the composer
+empty. Run :StrapsCaptureRegion with no arguments. Drag across the region to
+select it. Press Escape to cancel. Review the separate Straps confirmation,
+including image dimensions and destination, before choosing to share. Verify
+that cancelling leaves your request unsent.
 
 The provider receives the captured PNG once, after you choose to share it; see
 |straps-privacy|.

@@ -542,24 +542,6 @@ end
 
 -- --------------------------------------------------------------------- tools
 
---- The gate every tool execution passes: the before-guards, then
---- opts.confirm(name, input, ctx) if given (the loop supplies hook.confirm
---- plus the before_tool fan-out; direct callers are never confirmed).
---- opts.confirm returning false, reason, "hook" marks a hook veto: the
---- refusal reads "blocked by hook.confirm: <reason>"; any other refusal
---- reads "user denied: <reason>".
---- Returns allowed, reason, run. On allowed, `run(ctx) -> ok, raw` executes
---- the entry resolved HERE exactly once (pcall'd; never raises for a tool
---- error). On refusal, run is nil.
-local authorization
-local families = setmetatable({}, { __mode = "k" })
-local family_records = setmetatable({}, { __mode = "k" })
-local body_families = setmetatable({}, { __mode = "k" })
-local calls = setmetatable({}, { __mode = "k" })
-local next_call = 0
-local executing_calls = setmetatable({}, { __mode = "k" })
-local data_copy
-
 function M.tool_body_running_here()
   for co in pairs(executing_name) do
     if co == "main" then return true end
@@ -571,10 +553,6 @@ function M.tool_body_running_here()
   return false
 end
 
-function M.authorization_active()
-  return authorization ~= nil
-end
-
 function M.any_tool_executing()
   for _, set in pairs(executing_for) do if next(set) then return true end end
   return next(executing_name) ~= nil
@@ -584,89 +562,7 @@ function M.trusted_setup_allowed()
   return not M.any_tool_executing() and not guards_frozen and next(scopes) == nil
 end
 
-function M.setup_authorization(config)
-  assert(not authorization and M.trusted_setup_allowed(), "authorization setup must precede sessions and guard freeze")
-  for _, key in ipairs({ "assess", "execution_stamp", "validate_stamp" }) do
-    assert(type(config[key]) == "function", "missing authorization callback: " .. key)
-  end
-  local ceilings = require("straps.ceilings").new(resolve_in)
-  authorization = {
-    assess = config.assess, execution_stamp = config.execution_stamp, validate_stamp = config.validate_stamp,
-    invalidate = config.invalidate, consume = config.consume, ceilings = ceilings, input_limits = config.input_limits,
-  }
-  local controller = {}
-  function controller.begin_family(ctx)
-    assert(type(ctx) == "table" and type(ctx.bufnr) == "number", "family requires session context")
-    M.ensure_scope(ctx.bufnr)
-    local handle = {}
-    family_records[handle] = { session = ctx.bufnr, cancelled = false }
-    families[ctx] = handle
-    return handle
-  end
-  function controller.bind_context(handle, ctx)
-    local family = family_records[handle]
-    assert(family and not family.cancelled and ctx.bufnr == family.session, "invalid execution family")
-    families[ctx] = handle
-  end
-  function controller.cancel_family(handle)
-    assert(family_records[handle], "invalid execution family").cancelled = true
-    local pending = {}
-    for call_handle, call in pairs(calls) do if call.family == handle then pending[#pending + 1] = call_handle end end
-    for _, call_handle in ipairs(pending) do
-      if authorization.invalidate then pcall(authorization.invalidate, call_handle, "execution family cancelled") end
-      calls[call_handle] = nil
-    end
-  end
-  for _, key in ipairs({ "install", "narrow", "classify", "subset", "retire" }) do
-    local operation = ceilings[key]
-    controller[key .. "_ceiling"] = function(...)
-      return operation(...)
-    end
-  end
-  function controller.describe(handle)
-    local call = calls[handle]
-    return call and vim.deepcopy(call.description) or nil
-  end
-  function controller.validate(handle, binding)
-    local call = calls[handle]
-    if not call or not vim.deep_equal(binding, call.description) then return false end
-    return call.validate()
-  end
-  controller.describe_call = controller.describe
-  controller.current_call = controller.validate
-  local child_plans = setmetatable({}, { __mode = "k" })
-  function controller.prepare_child(action, source, normalized_opts)
-    local call = executing_calls[current_co()]
-    assert(call and (action == "fork" or action == "spawn") and call.name == action and call.session == source,
-      "child action requires exact executing call")
-    assert(call.valid(), "child action call is stale")
-    local expected = data_copy(call.input)
-    expected.readonly = expected.readonly and true or nil
-    if action == "fork" then
-      expected.relation, expected.focus = "child", false
-      expected.split = expected.show and "botright vsplit" or nil
-      expected.show = nil
-    end
-    assert(vim.deep_equal(data_copy(normalized_opts), expected), "child action options differ from approved input")
-    local plan = {}
-    child_plans[plan] = { call = call, options = expected }
-    return plan
-  end
-  function controller.attach_child(plan, child)
-    local pending = child_plans[plan]
-    assert(pending and pending.call == executing_calls[current_co()], "invalid child action plan")
-    child_plans[plan] = nil
-    assert(pending.call.valid(), "child action call is stale")
-    assert(type(child) == "number" and child ~= pending.call.session, "invalid child session")
-    M.ensure_scope(child, pending.call.session)
-    ceilings.install(child, { parent = pending.call.session, readonly = pending.options.readonly,
-      allow = pending.options.allow }, pending.call.session)
-    return true
-  end
-  return controller
-end
-
-data_copy = function(value, seen)
+local function data_copy(value, seen)
   local kind = type(value)
   if kind == "nil" or kind == "string" or kind == "boolean" then return value end
   if kind == "number" and value == value and value ~= math.huge and value ~= -math.huge then return value end
@@ -724,39 +620,6 @@ local function immediate(fn, ...)
   return result, reason
 end
 
-local function bounded_input(value, limits)
-  if not limits then return true end
-  local bytes, items, active = 0, 0, {}
-  local function visit(item, depth)
-    items = items + 1
-    if items > limits.max_items or depth > limits.max_depth then error("tool input structural overflow", 0) end
-    local kind = type(item)
-    if kind == "string" then
-      if #item > limits.max_bytes then error("tool input byte overflow", 0) end
-      bytes = bytes + #vim.json.encode(item)
-    elseif kind == "table" then
-      if active[item] then error("tool input must be acyclic", 0) end
-      active[item] = true
-      bytes = bytes + 2
-      for key, child in pairs(item) do visit(key, depth + 1); visit(child, depth + 1); bytes = bytes + 2 end
-      active[item] = nil
-    elseif kind == "number" or kind == "boolean" or kind == "nil" then bytes = bytes + #tostring(item)
-    else error("tool input must be data-only", 0) end
-    if bytes > limits.max_bytes then error("tool input byte overflow", 0) end
-  end
-  visit(value, 1)
-  return true
-end
-
-local function preflight_tool_input(input)
-  if authorization and authorization.input_limits then
-    local bounded, reason = pcall(bounded_input, input, authorization.input_limits)
-    if not bounded then return false, reason end
-  end
-  return true
-end
-M.preflight_tool_input = preflight_tool_input
-
 function M.gated_confirm_unprompted(ctx)
   local session = ctx and ctx.bufnr
   if not (session and grants[session] and grants[session]["spawn:gated"]) then return false end
@@ -800,19 +663,20 @@ function M.child_permission(name, input, ctx)
   return false, "subagent: " .. tostring(name) .. " is not covered by this child's grants (" .. table.concat(names, ", ") .. ")"
 end
 
+--- The gate every tool execution passes: the before-guards, then
+--- opts.confirm(name, input, ctx) if given (the loop supplies hook.confirm
+--- plus the before_tool fan-out; direct callers are never confirmed).
+--- opts.confirm returning false, reason, "hook" marks a hook veto: the
+--- refusal reads "blocked by hook.confirm: <reason>"; any other refusal
+--- reads "user denied: <reason>".
+--- Returns allowed, reason, run. On allowed, `run(ctx) -> ok, raw` executes
+--- the entry resolved HERE exactly once (pcall'd; never raises for a tool
+--- error). On refusal, run is nil.
 local function gate_tool(name, input, ctx, opts)
   local full = "tool." .. name
-  local bounded, reason = preflight_tool_input(input)
-  if not bounded then return false, reason end
   local copied, frozen = pcall(data_copy, input)
   if not copied then return false, frozen end
-  local inherited = body_families[current_co()]
-  local family_handle = (ctx and families[ctx]) or inherited
-  local family = family_handle and family_records[family_handle]
-  if authorization and (not family or family.cancelled or (ctx and ctx.bufnr ~= family.session)) then
-    return false, "authorization requires a trusted execution family"
-  end
-  local session = family and family.session or (ctx and ctx.bufnr)
+  local session = ctx and ctx.bufnr
   local scope = session or active
   local scope_chain = {}
   local cursor = scope
@@ -820,7 +684,7 @@ local function gate_tool(name, input, ctx, opts)
     scope_chain[#scope_chain + 1] = { cursor, scopes[cursor], scopes[cursor].parent }
     cursor = scopes[cursor].parent
   end
-  local handle, stamp, ceiling_revision, delegation_facts
+  local delegation_facts
   local prev_active = active
   if ctx and ctx.bufnr then active = ctx.bufnr end
   local entry = resolve(full)
@@ -829,7 +693,7 @@ local function gate_tool(name, input, ctx, opts)
     return false, ("straps.registry: no entry named %q"):format(full)
   end
   local stock = default_identities[full] == entry.identity and require("straps.delegation").includes(name)
-  local managed = stock and (authorization or opts and opts.confirm or require("straps.delegation").is_session(session))
+  local managed = stock and (opts and opts.confirm or require("straps.delegation").is_session(session))
   local confirm_entry = stock and resolve_in(scope, "hook.confirm")
   local function delegation_current()
     if not delegation_facts then return true end
@@ -845,11 +709,7 @@ local function gate_tool(name, input, ctx, opts)
   local gate_win = vim.api.nvim_get_current_win()
   local gate_ctx = ctx and { bufnr = ctx.bufnr, cancelled = ctx.cancelled } or nil
   local used = false
-  local function invalidate(reason)
-    used = true
-    if authorization and handle and authorization.invalidate then pcall(authorization.invalidate, handle, reason) end
-    if handle then calls[handle] = nil end
-  end
+  local function invalidate() used = true end
   local function gate_window_cwd() return M.window_cwd(gate_win) end
   local function valid(run_ctx, executing, refresh)
     if used and not executing then return false, "gate result already used" end
@@ -857,38 +717,14 @@ local function gate_tool(name, input, ctx, opts)
     if not permitted then return false, permission_reason end
     if ctx and (ctx.bufnr ~= gate_ctx.bufnr or ctx.cancelled ~= gate_ctx.cancelled) then return false, "execution context changed" end
     if gate_ctx and gate_ctx.cancelled and gate_ctx.cancelled() then return false, "execution cancelled" end
-    if (family and family.cancelled) or (run_ctx and run_ctx.cancelled and run_ctx.cancelled()) then return false, "execution cancelled" end
+    if run_ctx and run_ctx.cancelled and run_ctx.cancelled() then return false, "execution cancelled" end
     if (refresh and gate_window_cwd() or vim.fn.getcwd()) ~= gate_cwd then return false, "execution directory changed" end
     if run_ctx and (run_ctx.bufnr ~= session or run_ctx.cancelled ~= (gate_ctx and gate_ctx.cancelled)) then return false, "execution context changed" end
-    if authorization and ctx and families[ctx] ~= family_handle then return false, "execution context changed" end
-    if authorization and run_ctx and families[run_ctx] ~= family_handle then return false, "execution context changed" end
     if resolve_in(scope, full) ~= entry then return false, "tool definition changed" end
     for _, link in ipairs(scope_chain) do
       if scopes[link[1]] ~= link[2] or scopes[link[1]].parent ~= link[3] then return false, "resolution scope changed" end
     end
-    local target_ok, target_reason = delegation_current()
-    if not target_ok then return false, target_reason end
-    if not authorization then return true end
-    if authorization.ceilings.revision(session) ~= ceiling_revision then return false, "capability ceiling changed" end
-    local ceiling_ok, why = authorization.ceilings.check(session, view(entry), frozen)
-    if not ceiling_ok then return false, why end
-    if refresh then return immediate(authorization.validate_stamp, session, vim.deepcopy(stamp), gate_cwd) end
-    return immediate(authorization.validate_stamp, session, vim.deepcopy(stamp))
-  end
-  if authorization then
-    handle = {}
-    next_call = next_call + 1
-    local stamp_ok, value = pcall(authorization.execution_stamp, session)
-    if not stamp_ok or type(value) ~= "table" then active = prev_active return false, "authorization stamp unavailable" end
-    stamp = data_copy(value)
-    ceiling_revision = authorization.ceilings.revision(session)
-    calls[handle] = {
-      family = family_handle,
-      description = { call_id = next_call, session = session, session_id = stamp.session_id, task_id = stamp.task_id,
-        epoch = stamp.epoch, scope = scope, cwd = gate_cwd, input = vim.deepcopy(frozen),
-        definition = view(entry), stamp = vim.deepcopy(stamp), ceiling_revision = ceiling_revision },
-      validate = function() return valid(ctx, nil, true) end,
-    }
+    return delegation_current()
   end
 
   -- Guards and confirm may raise (reentrancy, a broken confirm); the active
@@ -902,18 +738,6 @@ local function gate_tool(name, input, ctx, opts)
       local why
       delegation_facts, why = require("straps.delegation").targets(name, session, frozen)
       if not delegation_facts then return true, why end
-    end
-    if authorization then
-      local allowed, why = valid(ctx)
-      if not allowed then return true, why end
-      local description = vim.deepcopy(calls[handle].description)
-      local decision = authorization.assess(handle, description, ctx, stock == true)
-      local current_call = calls[handle]
-      if not current_call then return true, "execution family cancelled" end
-      if not vim.deep_equal(description, current_call.description) then return true, "assessment mutated call" end
-      if type(decision) ~= "table" or decision.decision ~= "allow" then
-        return true, type(decision) == "table" and type(decision.reason) == "string" and decision.reason or "contextual authorization denied"
-      end
     end
     local confirm = opts and opts.confirm
     if managed and not confirm and confirm_entry and confirm_entry.identity ~= default_identities["hook.confirm"] then
@@ -942,31 +766,23 @@ local function gate_tool(name, input, ctx, opts)
     return false
   end)
   active = prev_active
-  if not ok then invalidate(refused) error(refused, 0) end
-  if refused then invalidate(reason) return false, reason end
+  if not ok then error(refused, 0) end
+  if refused then return false, reason end
 
   local function run(run_ctx, attempt)
-    local function denied(reason, fallback)
-      invalidate(reason)
+    local function denied(reason)
+      invalidate()
       if attempt then
         local current = resolve_in(scope, full)
         reports.refuse(attempt, current and current.identity)
       end
-      return false, reason or fallback
+      return false, reason
     end
     if used then error("straps.registry: gate result already used", 0) end
     local valid_ok, valid_reason = immediate(valid, run_ctx)
     if not valid_ok then return denied(valid_reason) end
-    if authorization and authorization.consume then
-      local consumed, why = immediate(authorization.consume, handle)
-      if not consumed then return denied(why, "consent unavailable") end
-      local still_valid, changed = immediate(valid, run_ctx)
-      if not still_valid then return denied(changed) end
-    end
     used = true
     local co = current_co()
-    local outer_family = body_families[co]
-    body_families[co] = family_handle
     local outer = executing_name[co]
     executing_name[co] = name
     local set
@@ -980,9 +796,6 @@ local function gate_tool(name, input, ctx, opts)
     end
     local scope_before = active
     if session then active = session end
-    local outer_call = executing_calls[co]
-    executing_calls[co] = authorization and { name = name, session = session, input = data_copy(frozen),
-      valid = function() return valid(run_ctx, true) end } or nil
     local matched = attempt and reports.body(attempt, entry.identity)
     local outer_defining = defining_for[co]
     defining_for[co] = name == "registry_define" and default_identities[full] == entry.identity and (opts and opts.confirm) and active or nil
@@ -1000,21 +813,15 @@ local function gate_tool(name, input, ctx, opts)
     local observed = ok_run and (read or (builtin and name == "glob" and extra)) or nil
     defining_for[co] = outer_defining
     if matched then reports.outcome(attempt, ok_run and "returned" or "raised") end
-    executing_calls[co] = outer_call
-    body_families[co] = outer_family
     active = scope_before
     if set then
       set[co] = set[co] - 1
       if set[co] == 0 then set[co] = nil end
     end
     executing_name[co] = outer
-    if handle then calls[handle] = nil end
     return ok_run, raw, matched and attempt or nil, observed
   end
-  local function discard(reason)
-    if not used then invalidate(reason) end
-  end
-  return true, nil, run, discard
+  return true, nil, run, invalidate
 end
 
 function M.gate_tool(name, input, ctx, opts)

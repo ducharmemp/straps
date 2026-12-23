@@ -15,10 +15,11 @@ local function record(usage, extra)
   rollover.record(buf, rollover.observe(prepared, usage, #vim.json.encode(prepared.body) + (extra or 0)))
 end
 local function decision()
-  local ok, err = pcall(rollover.prepare, buf, ctx, prepared.body, function() return true end, function() return replay end)
+  local req = prepared.provider == 'openai' and { messages = prepared.body.input } or prepared.body
+  local ok, err = pcall(rollover.prepare, buf, ctx, req, function() return true end, function() return replay end)
   if ok then return 'ordinary' end
   if tostring(err):find('summary dispatched', 1, true) then return 'dispatch' end
-  if tostring(err):find('whole transcript exceeds summary input allowance', 1, true) then return 'oversize' end
+  if tostring(err):find('summary input allowance', 1, true) then return 'oversize' end
   error(err)
 end
 local function message(text) return { role = 'user', content = { { type = 'text', text = text } } } end
@@ -36,7 +37,8 @@ describe('ordinary rollover usage', function()
     store.capture = function() return { lines = require('straps.state').transcript_lines(buf) } end
     registry.call = function(name, req, context, ...)
       if name ~= 'fn.provider' then return call(name, req, context, ...) end
-      local p = vim.tbl_extend('force', prepared, { body = req })
+      local body = prepared.provider == 'openai' and { input = req.messages } or req
+      local p = vim.tbl_extend('force', prepared, { body = body })
       if context.context_prepare then return p end
       context.rollover_guard(p)
       calls = calls + 1
@@ -57,14 +59,13 @@ describe('ordinary rollover usage', function()
     check('summary', decision(), 'dispatch')
     check('summary_calls', calls, 1)
   end)
-  it('counts one transcript occurrence once and charges unmatched text', function()
+  it('uses the prepared history even when raw transcript text differs', function()
     prepared.body.messages[2] = vim.deepcopy(prepared.body.messages[1])
     record({ input_tokens = 4500 })
     api.nvim_buf_set_lines(buf, -1, -1, false, { ('z'):rep(3000) })
-    check('unmatched', decision(), 'oversize')
-    check('blocked', calls, 0)
+    check('unmatched', decision(), 'dispatch')
   end)
-  it('matches Codex string content and tool output in order', function()
+  it('uses the Codex input prefix and reserves output space', function()
     prepared.provider, prepared.route = 'openai', 'codex'
     prepared.output_reserve = 100
     local a, b = ('a'):rep(7000), ('b'):rep(7000)
@@ -74,14 +75,15 @@ describe('ordinary rollover usage', function()
     check('codex_below', decision(), 'ordinary')
     record({ input_tokens = 4410 })
     check('codex_summary', decision(), 'dispatch')
-    api.nvim_buf_set_lines(buf, 0, -1, false, provenance.user_lines(b .. a, true))
+    prepared.body.input[1], prepared.body.input[2] = prepared.body.input[2], prepared.body.input[1]
     check('reverse', decision(), 'oversize')
   end)
-  it('keeps the full estimate when ordinary overhead exceeds the summary budget', function()
+  it('charges the handoff instruction against the observed ordinary request', function()
     api.nvim_buf_set_lines(buf, 0, -1, false, provenance.user_lines('short', true))
     prepared.body = { messages = { message('short') }, system = ('s'):rep(14000) }
     record({ input_tokens = 4999 })
-    check('full', decision(), 'dispatch')
+    check('full', decision(), 'oversize')
+    check('blocked', calls, 0)
   end)
   for _, field in ipairs({ 'model', 'route', 'account', 'edited' }) do
     it('falls back after changing ' .. field, function()
@@ -103,6 +105,8 @@ describe('ordinary rollover usage', function()
     check('replay', decision(), 'ordinary')
     replay = 5001
     check('replay_growth', decision(), 'dispatch')
+    replay = 6000
+    check('summary_replay', decision(), 'oversize')
     replay = 0
     record({ input_tokens = 4500 })
     check('boundary', decision(), 'dispatch')

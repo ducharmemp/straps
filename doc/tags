@@ -4,11 +4,9 @@ $LLAMA_API_KEY	straps.txt	/*$LLAMA_API_KEY*
 $OPENAI_API_KEY	straps.txt	/*$OPENAI_API_KEY*
 .straps.lua	straps.txt	/*.straps.lua*
 :Straps	straps.txt	/*:Straps*
-:StrapsAdopt	straps.txt	/*:StrapsAdopt*
 :StrapsAgents	straps.txt	/*:StrapsAgents*
 :StrapsAsk	straps.txt	/*:StrapsAsk*
 :StrapsAttachImage	straps.txt	/*:StrapsAttachImage*
-:StrapsAuthorization	straps.txt	/*:StrapsAuthorization*
 :StrapsAuto	straps.txt	/*:StrapsAuto*
 :StrapsCaptureRegion	straps-desktop-capture.txt	/*:StrapsCaptureRegion*
 :StrapsCompact	straps.txt	/*:StrapsCompact*
@@ -42,7 +40,6 @@ $OPENAI_API_KEY	straps.txt	/*$OPENAI_API_KEY*
 :StrapsSendNow	straps.txt	/*:StrapsSendNow*
 :StrapsSteer	straps.txt	/*:StrapsSteer*
 :StrapsStop	straps.txt	/*:StrapsStop*
-:StrapsTaskReset	straps.txt	/*:StrapsTaskReset*
 StrapsBlocked	straps.txt	/*StrapsBlocked*
 StrapsFanout	straps.txt	/*StrapsFanout*
 StrapsRunEnd	straps.txt	/*StrapsRunEnd*
@@ -244,7 +241,6 @@ straps-config-tools_expanded	straps.txt	/*straps-config-tools_expanded*
 straps-config-watch_wake_limit	straps.txt	/*straps-config-watch_wake_limit*
 straps-contents	straps.txt	/*straps-contents*
 straps-context-management	straps.txt	/*straps-context-management*
-straps-contextual-authorization	straps.txt	/*straps-contextual-authorization*
 straps-dashboard	straps.txt	/*straps-dashboard*
 straps-data	straps.txt	/*straps-data*
 straps-decorators	straps.txt	/*straps-decorators*

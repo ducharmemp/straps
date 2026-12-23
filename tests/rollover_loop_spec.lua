@@ -51,19 +51,23 @@ local function exercise(during_summary, empty_queue_during_summary)
   local buf = fixture_session()
   local original, latest = 'ORIGINAL HUMAN REQUEST', 'LATEST HUMAN STEERING'
   local sources = { 'FIRST FULL RESULT ' .. string.rep('a', 70000), 'SECOND FULL RESULT ' .. string.rep('b', 70000) }
-  local calls, paths, requests, summary_inputs, saved, effects, expected_inputs = {}, {}, {}, {}, {}, {}, {}
+  local calls, paths, requests, summary_inputs, saved, effects, summaries = {}, {}, {}, {}, {}, {}, {}
   _G.chain_record = function(n) effects[#effects + 1] = n; return sources[n] end
   local system = vim.system
   local ok, err = pcall(function()
     vim.system = function(argv, opts, done)
       assert.equals(vim.fn.exepath('curl'), argv[1])
       local body = vim.json.decode(opts.stdin)
-      local is_summary = #(body.tools or {}) == 0
+      local last = body.messages[#body.messages]
+      local tail = last.content[1]
+      local is_summary = last.role == 'user' and #last.content == 1 and tail.type == 'text'
+        and vim.startswith(tail.text, 'Write a historical handoff')
       calls[#calls + 1] = is_summary and 'summary' or 'main'
       local n, part
       if is_summary then
-        summary_inputs[#summary_inputs + 1] = body.messages[1].content[1].text
-        expected_inputs[#expected_inputs + 1] = table.concat(state.transcript_lines(buf), '\n')
+        table.remove(body.messages)
+        summary_inputs[#summary_inputs + 1] = vim.json.encode(body.messages)
+        summaries[#summaries + 1] = { body = body, ordinary = requests[#requests], messages = state.parse(buf).messages }
         saved[#saved + 1] = disk(paths[#paths])
         part = { type = 'text', text = 'CHAIN-SUMMARY-' .. #summary_inputs }
       else
@@ -86,6 +90,11 @@ local function exercise(during_summary, empty_queue_during_summary)
   end)
   vim.system, _G.chain_record = system, nil
   assert(ok, err)
+  for i, summary in ipairs(summaries) do
+    check('summary-tools-' .. i, summary.body.tools, summary.ordinary.tools)
+    check('summary-system-' .. i, summary.body.system, summary.ordinary.system)
+    check('summary-prefix-' .. i, summary.body.messages, summary.messages)
+  end
   if during_summary then
     return { buf = buf, calls = calls, paths = paths, effects = effects, requests = requests, inputs = summary_inputs, saved = saved }
   end
@@ -98,7 +107,7 @@ local function exercise(during_summary, empty_queue_during_summary)
     local archived = disk(paths[i])
     check('immutable-predecessor-' .. i, archived, saved[i])
     check('archived-result-' .. i, has(archived, sources[i]), true)
-    check('whole-summary-input-' .. i, summary_inputs[i], expected_inputs[i])
+    check('summary-result-' .. i, has(summary_inputs[i], sources[i]), true)
     local continuation = vim.json.encode(requests[i + 1].messages)
     local roles = {}
     for _, msg in ipairs(requests[i + 1].messages) do roles[#roles + 1] = msg.role end
@@ -177,6 +186,15 @@ it('runs first-turn hooks and tool restoration once across a retry', function()
   check('first-start', starts, 1)
 end)
 
+it('rejects a summary tool call without executing it or creating a successor', function()
+  local run = exercise(function(_, _, part)
+    part.type, part.id, part.name, part.input, part.text = 'tool_use', 'summary-tool', 'record', { n = 2 }, nil
+  end)
+  check('summary-tool-dispatch', run.calls, { 'main', 'summary' })
+  check('summary-tool-effects', run.effects, { 1 })
+  check('summary-tool-no-successor', vim.fn.globpath(dir, '*.straps', false, true), run.paths)
+  check('summary-tool-rejected', has(table.concat(state.transcript_lines(run.buf), '\n'), 'rollover: incomplete summary'), true)
+end)
 for _, reason in ipairs({ 'limit', 'cancel', 'edit', 'saved', 'draft', 'invalid' }) do
   it('keeps steering and stops rollover on ' .. reason, function()
     local run = exercise(function(buf, i, part)

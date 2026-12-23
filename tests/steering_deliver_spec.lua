@@ -9,8 +9,6 @@ local steering, provenance, registry = require("straps.steering"), require("stra
 local management = require("straps.context_management")
 local api = vim.api
 vim.cmd.source(vim.fn.fnameescape(root .. "/plugin/straps.lua"))
-local operation
-loop.install_human_operations(function(op) operation = op end)
 
 local function check(label, actual, expected)
   if vim.env.STRAPS_DELIVER_COUNTERFACTUAL == label then expected = { counterfactual = label } end
@@ -40,15 +38,15 @@ return function(req, ctx)
 end
 ]] })
   saved = {
-    stop_then = loop.stop_then, contextual_enabled = loop.contextual_enabled, append = provenance.append,
+    stop_then = loop.stop_then, append = provenance.append,
     ensure_scope = registry.ensure_scope, begin = require("straps.images").begin,
-    has_pending = management.has_pending, snapshot_pending = management.snapshot_pending,
+    has_pending = management.has_pending, preview = management.preview, snapshot_pending = management.snapshot_pending,
   }
 end)
 
 after_each(function()
   vim.notify = notify
-  loop.stop_then, loop.contextual_enabled, provenance.append = saved.stop_then, saved.contextual_enabled, saved.append
+  loop.stop_then, provenance.append, management.preview = saved.stop_then, saved.append, saved.preview
   registry.ensure_scope, require("straps.images").begin = saved.ensure_scope, saved.begin
   management.has_pending, management.snapshot_pending = saved.has_pending, saved.snapshot_pending
   pcall(registry.remove, "hook.on_turn_start")
@@ -187,34 +185,23 @@ it("steers a running session with a phone entry", function()
   settle(buf)
 end)
 
-it("refuses under contextual authorization mode", function()
-  loop.contextual_enabled = function() return true end
-  local buf = session()
-  local results, on_result = recorder()
-  steering.deliver(buf, "phone contextual", on_result)
-  check("contextual-result", results, { { "refused", "contextual authorization mode" } })
-  check("contextual-transcript", provenance.get(buf).latest, nil)
-end)
-
-it("refuses when the contextual human adapter is installed", function()
-  local human = require("straps.contextual_human")
-  local installed = human.installed
-  human.installed = function() return true end
-  local buf = session()
-  local results, on_result = recorder()
-  steering.deliver(buf, "phone human", on_result)
-  human.installed = installed
-  check("human-result", results, { { "refused", "contextual authorization mode" } })
-end)
-
 it("refuses during a context reservation", function()
   local buf = session()
   local release
-  assert(operation(buf, function(ctx) ctx.await(function(resolve) release = resolve end) end, false, true))
+  vim.b[buf].straps_context_management = { enabled = true }
+  management.preview = function(_, ctx)
+    ctx.await(function(resolve) release = resolve end)
+    error("preview released", 0)
+  end
+  assert(require("straps.context_ui").preview(buf, {}))
+  assert(release, "preview did not suspend")
   local results, on_result = recorder()
   steering.deliver(buf, "phone context", on_result)
   check("context-result", results, { { "refused", "context" } })
+  check("context-transcript", provenance.get(buf).latest, nil)
   release()
+  drain()
+  check("context-released", loop.can_start(buf), true)
 end)
 
 it("notifies when a steered phone entry is left queued because the typed send-now submit raised", function()
@@ -247,18 +234,6 @@ it("refuses an unloaded session", function()
   local results, on_result = recorder()
   steering.deliver(buf, "phone unloaded", on_result)
   check("unloaded-result", results, { { "refused", "session not open" } })
-end)
-
-it("refuses during a replay reservation and leaves the transcript", function()
-  local buf = session()
-  local release
-  assert(operation(buf, function(ctx) ctx.await(function(resolve) release = resolve end) end, true))
-  local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
-  local results, on_result = recorder()
-  steering.deliver(buf, "phone reserved", on_result)
-  check("reservation-result", results, { { "refused", "replay" } })
-  check("reservation-transcript", api.nvim_buf_get_lines(buf, 0, -1, false), lines)
-  release()
 end)
 
 it("leaves a stranded phone entry after a fault without a run-end notice and refuses later messages", function()

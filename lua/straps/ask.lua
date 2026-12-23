@@ -63,32 +63,12 @@ local function fill_draft(bufnr, text)
   api.nvim_buf_set_lines(bufnr, row + 1, -1, false, existing)
 end
 
-local function warn(msg)
-  vim.notify("straps: " .. msg, vim.log.levels.WARN)
-end
-
-function M.run(opts, human, split, explicit_split)
+function M.run(opts, split, explicit_split)
   split = split or "split"
   local src = api.nvim_get_current_buf()
   local data = M.quote(src, opts.line1, opts.line2)
   local text = vim.trim(opts.args or "")
   local bufnr = M.target(src)
-  local loop = require("straps.loop")
-  if human then
-    if not bufnr then
-      return human.open(split, { instruction = text ~= "" and text or nil, data = data, send = opts.bang,
-        explicit_split = explicit_split, data_buf = src })
-    end
-    if text == "" then return warn(":StrapsAsk needs an instruction in contextual mode (:StrapsAsk explain this)") end
-    if loop.running(bufnr) then return warn(":StrapsAsk needs an idle session in contextual mode; wait for the run to end") end
-    if (require("straps.state").last_user_text(bufnr) or ""):match("%S") then
-      return warn(":StrapsAsk needs the session's unsent request sent or cleared first in contextual mode")
-    end
-    show(bufnr, split)
-    return human.ask(bufnr, text, data, function(composition)
-      require("straps.state").add_to_trailing_user(bufnr, composition)
-    end)
-  end
   local composed = text ~= "" and (data .. "\n" .. text) or data
   if not bufnr then
     return require("straps.ui").open_session(split, { instruction = composed, send = opts.bang,
@@ -96,7 +76,7 @@ function M.run(opts, human, split, explicit_split)
   end
   fill_draft(bufnr, composed)
   show(bufnr, split)
-  if opts.bang then require("straps.steering").send(bufnr, nil) end
+  if opts.bang then require("straps.steering").send(bufnr) end
 end
 
 local ns = api.nvim_create_namespace("straps_ask_symbols")

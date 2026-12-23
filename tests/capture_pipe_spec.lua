@@ -149,14 +149,8 @@ describe("observe_command", function()
     assert.are.same({}, _G.cp_confirms)
   end)
 
-  it("refuses contextual authorization, filtered bash and a session override", function()
+  it("refuses filtered bash and a session override", function()
     local buf, ctx = session()
-    local real = registry.authorization_active
-    registry.authorization_active = function() return true end
-    local ok, why = pcall(observe, { command = "true" }, ctx)
-    registry.authorization_active = real
-    assert.is_false(ok)
-    assert.are.equal("observe_command: unavailable under contextual authorization", why)
     vim.b[buf].straps_tool_filter = { "read_file" }
     assert.has_error(function() observe({ command = "true" }, ctx) end, "observe_command: session does not offer bash")
     vim.b[buf].straps_tool_filter = nil
@@ -1015,22 +1009,6 @@ describe("cancellation", function()
     assert.is_false(ok)
     assert.truthy(out:find("cp_raise started, so its effects may have happened", 1, true))
     assert.are.equal(1, _G.cp_raises)
-  end)
-end)
-
-describe("contextual authorization", function()
-  it("both tools refuse while contextual authorization is active", function()
-    local _, ctx = session()
-    local real = registry.authorization_active
-    registry.authorization_active = function() return true end
-    local ok, out = call("capture", { command = "true" }, ctx)
-    local piped, piped_out = call("pipe", { command = "printf x", to = "cp_collect", field = "content" }, ctx)
-    registry.authorization_active = real
-    assert.is_false(ok)
-    assert.truthy(out:find("capture: unavailable under contextual authorization", 1, true))
-    assert.is_false(piped)
-    assert.truthy(piped_out:find("pipe: unavailable under contextual authorization", 1, true))
-    assert.are.same({}, _G.cp_collected)
   end)
 end)
 

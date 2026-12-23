@@ -88,6 +88,13 @@ function M.prepare(s, route, req, rows)
   return entries, s.version
 end
 
+function M.snapshot(buf, route, messages)
+  local s = buffers[buf]
+  if not s or not vim.deep_equal(s.route, route) then return {}, false end
+  local copy = vim.deepcopy(s)
+  local entries, version = M.prepare(copy, route, { messages = messages }, s.rows)
+  return entries, version == s.version
+end
 function M.replay_bytes(buf, route, replacements)
   local s = buffers[buf]
   local total = 0

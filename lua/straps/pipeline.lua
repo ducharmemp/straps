@@ -1,4 +1,4 @@
-local M = {}
+local M = { strict_observation = true }
 
 M.limits = {
   capture_bytes = 16 * 1024 * 1024,
@@ -198,10 +198,10 @@ function M.run_command(cmd, stdin, ctx, opts)
   local out, err = {}, {}
   local total = 0
   local overflow, finished, timed_out = false, false, false
-  local proc
+  local proc, read_error
   local release = registry().try_call("fn.subprocess_acquire", ctx, { tool = opts.tool, bufnr = ctx.bufnr, cmd = cmd })
     or function() end
-  if opts.check then
+  if opts.check and not opts.strict then
     local ok, current, why = pcall(opts.check)
     if not ok or not current then
       release()
@@ -213,7 +213,12 @@ function M.run_command(cmd, stdin, ctx, opts)
     local ok = pcall(function() assert(vim.uv.kill(-proc.pid, sig)) end)
     if not ok then pcall(function() proc:kill(sig) end) end
   end
-  local function take(dst, chunk)
+  local eof = {}
+  local function take(dst, failure, chunk)
+    if opts.strict then
+      if failure or eof[dst] then read_error = true end
+      if chunk == nil then eof[dst] = true end
+    end
     if not chunk or chunk == "" or overflow then return end
     if total + #chunk > cap then
       overflow = true
@@ -224,12 +229,22 @@ function M.run_command(cmd, stdin, ctx, opts)
     dst[#dst + 1] = chunk
   end
   local res = ctx.await(function(resolve)
-    local ok_spawn, spawned = pcall(vim.system, { require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd }, {
-      cwd = vim.fn.getcwd(-1, -1),
+    local cwd = vim.fn.getcwd(-1, -1)
+    local bash = require("straps.executable")("bash", cwd)
+    if opts.strict then
+      local ok, current, why = pcall(opts.check)
+      if not ok or not current then
+        release()
+        resolve({ stale = ok and why or "command validation failed" })
+        return
+      end
+    end
+    local ok_spawn, spawned = pcall(vim.system, { bash, "-lc", cmd }, {
+      cwd = cwd,
       detach = true,
       stdin = stdin or false,
-      stdout = function(_, chunk) take(out, chunk) end,
-      stderr = function(_, chunk) take(err, chunk) end,
+      stdout = function(failure, chunk) take(out, failure, chunk) end,
+      stderr = function(failure, chunk) take(err, failure, chunk) end,
     }, function(r)
       finished = true
       release()
@@ -251,6 +266,8 @@ function M.run_command(cmd, stdin, ctx, opts)
     end, timeout_ms)
   end)
   return {
+    stale = res.stale,
+    read_error = opts.strict and (read_error or not eof[out] or not eof[err]),
     code = res.code,
     signal = res.signal,
     spawn_error = res.spawn_error,
@@ -428,23 +445,24 @@ local function check_tool_name(name, what, bufnr)
   return true
 end
 
-local assessment = {}
+local assessment, strict_observation = {}, {}
 
-local function call_tool(name, args, ctx, review, private, exact)
+local function call_tool(name, args, ctx, review, private, exact, strict)
   local inner = isolated(ctx)
   local run, discard, refusal = gate(name, args, inner, review, private)
   if not run then return nil, discard, false, refusal end
   if cancelled(ctx) then
-    discard("cancelled")
+    discard()
     return nil, "cancelled before " .. name .. " ran"
   end
   if exact then
     local current, why = exact()
     if not current then
-      discard(why)
+      discard()
       return nil, why
     end
     inner[assessment] = exact
+    inner[strict_observation] = strict
   end
   local ran, ok, raw = pcall(run, inner)
   if not ran then return nil, name .. " raised", true end
@@ -477,7 +495,7 @@ local function produce(input, ctx, s, cap, kinds)
     end
     local run, discard = gate("read_file", args, isolated(ctx))
     if not run then return nil, discard end
-    discard("read privately by capture/pipe")
+    discard()
     if cancelled(ctx) then return nil, "cancelled" end
     local why
     data, why = M.read_buffer(input.buffer, cap)
@@ -518,29 +536,34 @@ local function produce(input, ctx, s, cap, kinds)
   if data then
     review = { { "command", input.command }, { ("stdin (%d bytes from %s)"):format(#data, label), data } }
   end
+  local strict = rawget(ctx, strict_observation)
+  if strict and not strict(args.command, args.timeout_ms) then return nil, "assessment command or timeout changed" end
   local stamp = policy_stamp("bash")
   local run, discard, refusal = gate("bash", args, isolated(ctx), review, data ~= nil)
   if not run then return nil, discard, refusal and { error = refusal } end
-  discard("run privately by capture/pipe")
+  discard()
   if cancelled(ctx) then return nil, "cancelled before the command started" end
   local function check()
     if cancelled(ctx) then return false, "cancelled before the command started" end
     if policy_stamp("bash") ~= stamp then return false, "permission policy changed before the command started" end
+    if strict and not strict(args.command, args.timeout_ms) then return false, "assessment command or timeout changed" end
     local current = rawget(ctx, assessment)
     if current then return current() end
     return true
   end
   local ok_run, r = pcall(M.run_command, input.command, data, ctx,
-    { cap = cap, timeout_ms = timeout_ms, tool = "pipe", check = check })
+    { cap = cap, timeout_ms = timeout_ms, tool = "pipe", check = check, strict = strict ~= nil })
   if not ok_run then return nil, "command: " .. tostring(r) end
   if r.stale then return nil, r.stale end
   if cancelled(ctx) then return nil, "cancelled; output discarded" end
   if r.spawn_error then return nil, "command could not start" end
+  if strict and r.read_error then return nil, "command stream read failed; output discarded" end
   if r.overflow then return nil, "command output exceeded " .. limit_text(cap) .. "; output discarded" end
   if r.timed_out then return nil, ("command exceeded its timeout of %d ms; output discarded"):format(timeout_ms) end
   local stdout, out_ok = post("bash", args, r.stdout, true, isolated(ctx))
   local stderr, err_ok = post("bash", args, r.stderr, true, isolated(ctx))
   if not (out_ok and err_ok) then return nil, "bash: output withheld by a guard" end
+  if strict and (stdout ~= r.stdout or stderr ~= r.stderr) then return nil, "bash: guard changed command output" end
   local result = {
     streams = { stdout = stdout, stderr = stderr },
     code = r.code,
@@ -580,9 +603,6 @@ local function receipt(id, produced)
 end
 
 local function guard_session(ctx, tool)
-  if registry().authorization_active() then
-    error(tool .. ": unavailable under contextual authorization", 0)
-  end
   if type(ctx) ~= "table" or type(ctx.bufnr) ~= "number" or ctx.bufnr <= 0 then
     error(tool .. ": requires a session", 0)
   end
@@ -594,12 +614,11 @@ function M.assessment_guard(ctx, check_source, assess_source, validate)
   local sources = { collab_goal_check = check_source, collab_goal_assess = assess_source }
   local names = { "collab_goal_assess", "collab_goal_check", "bash" }
   local stamps = {}
-  local function current()
+  local function policy_current()
     if ctx.bufnr ~= buf or ctx.cancelled ~= cancel or not vim.api.nvim_buf_is_loaded(buf) then
       return false, "assessment session changed"
     end
     if cancelled(ctx) then return false, "assessment cancelled" end
-    if reg.authorization_active() then return false, "assessment unavailable under contextual authorization" end
     if reg.scope_parent(buf) or vim.b[buf].straps_parent ~= nil or reg.granted(buf)["spawn:gated"] then
       return false, "assessment requires a parentless session"
     end
@@ -614,7 +633,14 @@ function M.assessment_guard(ctx, check_source, assess_source, validate)
       end
       if policy_stamp(name) ~= stamps[name] then return false, "assessment permission policy changed" end
     end
-    return validate()
+    return true
+  end
+  local function current()
+    local valid, why = policy_current()
+    if not valid then return false, why end
+    valid, why = validate()
+    if valid ~= true then return false, why end
+    return policy_current()
   end
   local previous = reg.set_active_scope(buf)
   for _, name in ipairs(names) do stamps[name] = policy_stamp(name) end
@@ -629,13 +655,18 @@ function M.assessment_guard(ctx, check_source, assess_source, validate)
   end
 end
 
-function M.assess_check(input, ctx, check_source, assess_source, validate)
+function M.assess_check(input, ctx, check_source, assess_source, validate, expected)
+  local strict
+  if expected then
+    local command, timeout_ms = expected.command, expected.timeout_ms
+    strict = function(cmd, timeout) return cmd == command and timeout == timeout_ms end
+  end
   local current = M.assessment_guard(ctx, check_source, assess_source, validate)
   local valid, why = current()
   if not valid then error(why, 0) end
   local reg = registry()
   local previous = reg.set_active_scope(ctx.bufnr)
-  local ok, packet, reason = pcall(call_tool, "collab_goal_check", input, ctx, nil, true, current)
+  local ok, packet, reason = pcall(call_tool, "collab_goal_check", input, ctx, nil, true, current, strict)
   reg.set_active_scope(previous)
   if not ok then error("collab_goal_check raised", 0) end
   valid, why = current()

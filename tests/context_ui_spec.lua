@@ -2,7 +2,7 @@ local here = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(here, ":p:h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
-local registry, loop, ui, state, management, straps, buf, human, context, resolve
+local registry, loop, ui, state, management, straps, buf, resolve
 local seen, contexts, reports, applied, generates, original_preview, original_apply
 local assertion, assertion_failure = 0, nil
 local fsync = vim.uv.fs_fsync
@@ -28,7 +28,6 @@ before_each(function()
   require("straps.provider").register()
   ui = require("straps.context_ui")
   ui.setup()
-  loop.install_human_operations(function(fn) human = fn end)
   seen, contexts, reports, applied, generates = {}, {}, {}, {}, 0
   _G.context_ui_seen = seen
   define("fn.build_tools", "return function() _G.context_ui_seen.scope = require('straps.registry').active_scope(); return {{name='actual-tool'}} end")
@@ -40,7 +39,10 @@ before_each(function()
     contexts[#contexts + 1] = ctx
     seen.tools, seen.note = opts.tools, opts.note
     if opts.generate then generates = generates + 1 end
-    if seen.suspend then ctx.await(function(done) resolve = done end) end
+    if seen.suspend then
+      ctx.on_cancel(function() seen.cancelled = (seen.cancelled or 0) + 1 end)
+      ctx.await(function(done) resolve = done end)
+    end
     assert(not ctx.cancelled(), "cancelled")
     local report = { lines = { "proposed" }, needs_generation = straps.config.context_management.mode == "summary" and not opts.generate }
     reports[#reports + 1] = report
@@ -169,34 +171,30 @@ it("never enables disabled sessions or generates without bang", function()
   ui.preview(buf, { args = "summary", bang = true })
   check(generates == 1)
 end)
-it("reserves the whole asynchronous preview against runs and human operations", function()
+it("reserves the whole asynchronous preview against runs and other context operations", function()
   seen.suspend = true
   ui.preview(buf, { bang = true })
   check(type(resolve) == "function")
-  check(not human(buf, function() error("must not run") end))
+  check(not ui.preview(buf, {}))
+  check(vim.b[buf].straps_context_control.reason == "a context operation is active")
+  check(select(2, loop.can_start(buf)) == "context")
   loop.start(buf)
   check(not loop.running(buf))
+  seen.suspend = false
   resolve()
   drain()
-  check(human(buf, function() seen.human = true end))
-  check(seen.human == true)
-end)
-it("refuses context scheduling after an ordinary asynchronous human operation", function()
-  local release
-  human(buf, function(ctx) ctx.await(function(done) release = done end) end)
-  check(not ui.preview(buf, {}))
-  check(#reports == 0)
-  release()
-  drain()
+  check(#reports == 1)
+  check(loop.can_start(buf))
   check(ui.preview(buf, {}))
+  check(#reports == 2)
 end)
 it("cancels by preview closure and releases the reservation", function()
   seen.suspend = true
   ui.preview(buf, { bang = true })
   vim.api.nvim_buf_delete(vim.api.nvim_get_current_buf(), { force = true })
   drain()
-  check(human(buf, function() seen.released = true end))
-  check(seen.released and #reports == 0)
+  check(loop.can_start(buf))
+  check(#reports == 0)
 end)
 it("cancels with Stop without adopting a late summary", function()
   seen.suspend = true
@@ -206,7 +204,7 @@ it("cancels with Stop without adopting a late summary", function()
   resolve()
   drain()
   check(#reports == 0 and #applied == 0)
-  check(human(buf, function() end))
+  check(loop.can_start(buf))
 end)
 it("cancels session wipe and ignores late completions", function()
   seen.suspend = true
@@ -218,14 +216,21 @@ it("cancels session wipe and ignores late completions", function()
   drain()
   check(#reports == 0 and #applied == 0)
 end)
-it("keeps ordinary human concurrency unchanged without a context reservation", function()
-  local finish
-  check(human(buf, function(ctx) ctx.await(function(done) finish = done end) end))
-  check(human(buf, function() seen.concurrent = true end))
-  check(seen.concurrent == true)
-  finish()
-  drain()
-end)
+for name, act in pairs({
+  ["Stop"] = function() loop.stop(buf) end,
+  ["session wipe"] = function() vim.api.nvim_buf_delete(buf, { force = true }) end,
+  ["Neovim exit"] = function() vim.api.nvim_exec_autocmds("VimLeavePre", { group = "straps_loop_exit" }) end,
+}) do
+  it("runs a suspended operation's cancel handler once on " .. name, function()
+    seen.suspend = true
+    ui.preview(buf, {})
+    check(seen.cancelled == nil)
+    act()
+    check(seen.cancelled == 1)
+    drain()
+    check(seen.cancelled == 1)
+  end)
+end
 it("refuses context operations while a provider run is suspended", function()
   straps.config.context_management.enabled = false
   _G.context_ui_provider = function(_, ctx)
@@ -236,6 +241,7 @@ it("refuses context operations while a provider run is suspended", function()
   check(loop.running(buf))
   straps.config.context_management.enabled = true
   check(not ui.preview(buf, {}))
+  check(vim.b[buf].straps_context_control.reason == "context controls require an idle session")
   check(#reports == 0)
   loop.stop(buf)
   resolve({ stop_reason = "end_turn", content = {} })
@@ -348,11 +354,11 @@ for _, failure in ipairs({ "conflict", "ambiguous" }) do
     check(vim.deep_equal(initial, vim.api.nvim_buf_get_lines(buf, 0, -1, false)))
     local disk_after = vim.fn.readfile(path)
     if failure == "conflict" then check(vim.deep_equal(disk_after, { "external saved source" })) end
-    local accepted, reason = human(buf, function() seen.escaped = true end)
-    check(not accepted and reason == "context transaction requires reconciliation" and not seen.escaped)
+    check(select(2, loop.can_start(buf)) == "fault")
     loop.start(buf)
     check(not loop.running(buf))
     check(not ui.preview(buf, {}))
+    check(vim.b[buf].straps_context_control.reason == "context transaction requires reconciliation")
     drain()
     check(vim.deep_equal(disk_after, vim.fn.readfile(path)))
   end)

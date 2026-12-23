@@ -1,4 +1,4 @@
--- tests/permission_review_spec.lua — the deferred permission review: corner float, review float, virtual line, consent.
+-- tests/permission_review_spec.lua — the deferred permission review: corner float, review float, virtual line.
 -- Run from the repo root: busted tests/permission_review_spec.lua
 
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
@@ -9,11 +9,6 @@ local straps = require("straps").setup({ session_dir = vim.fn.tempname(), termin
 local api = vim.api
 local registry, loop, ui, state = require("straps.registry"), require("straps.loop"), require("straps.ui"), require("straps.state")
 local review, attention, workbench = require("straps.permission_review"), require("straps.attention"), require("straps.workbench")
-local consent = require("straps.consent").connect({
-  describe = function(handle) return handle.binding end,
-  validate = function(handle) return handle.valid ~= false end,
-  expiry_ms = 600000,
-})
 vim.cmd("filetype plugin on")
 vim.g.loaded_straps = nil
 vim.cmd.runtime("plugin/straps.lua")
@@ -81,14 +76,6 @@ end
 
 local function finished(buf)
   return vim.wait(3000, function() return not loop.running(buf) end, 10)
-end
-
-local function refresh_timers()
-  local n = 0
-  vim.uv.walk(function(handle)
-    if handle:get_type() == "timer" and handle:is_active() and handle:get_repeat() == 30000 then n = n + 1 end
-  end)
-  return n
 end
 
 local function notes(fn, restore)
@@ -708,7 +695,7 @@ describe("review", function()
   it("inside the command-line window, review notifies and calls no presenter", function()
     local other = session({}, true)
     local presented = false
-    local fake = { kind = "presenter", present = function() presented = true end, label = "read_file" }
+    local fake = { present = function() presented = true end }
     local release = require("straps.dock").defer(other, fake)
     local buf, win = session({ bash("w1", "true") })
     loop.start(buf)
@@ -890,13 +877,13 @@ describe("review float details", function()
     assert(finished(buf))
   end)
 
-  it("<Tab> onto a presenter entry closes the review float before presenting", function()
+  it("<Tab> onto a request without a spec closes the review float before presenting", function()
     local buf, win = session({ bash("tp1", "true") })
     loop.start(buf)
     arrive(buf)
     local other = session({}, true)
     local float_open_at_present
-    local release = require("straps.dock").defer(other, { kind = "presenter", label = "read_file",
+    local release = require("straps.dock").defer(other, {
       present = function() float_open_at_present = review.review_window() ~= nil end })
     settle()
     api.nvim_set_current_win(win)
@@ -1368,147 +1355,7 @@ describe("directory pin", function()
   end)
 end)
 
-describe("consent", function()
-  local serial, handles = 0, {}
-
-  local function ask(buf, context)
-    serial = serial + 1
-    local handle = { binding = { session_id = "s" .. serial, task_id = "t", epoch = 1,
-      definition = { name = "tool.read_file" } } }
-    handles[#handles + 1] = handle
-    local result = {}
-    local ctx = context
-    if ctx == nil and buf then
-      ctx = { bufnr = buf, on_cancel = function() end,
-        await = function(register) register(function(status) result.status = status end) end }
-    end
-    local status = consent.request(handle, { outcome = "ask", decision = {
-      boundary = "boundary-" .. serial, targets = { "target" }, effects = { "read" } } }, ctx or nil)
-    if status then result.status = status end
-    return result, handle
-  end
-
-  local function grows(buf)
-    local before = attention.wait_ms(buf)
-    vim.uv.sleep(25)
-    return attention.wait_ms(buf) - before >= 20
-  end
-
-  local function consent_window()
-    for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
-      local line = api.nvim_buf_get_lines(api.nvim_win_get_buf(w), 0, 1, false)[1] or ""
-      if line:find("Consent:", 1, true) == 1 then return w end
-    end
-  end
-
-  after_each(function()
-    for _, handle in ipairs(handles) do consent.invalidate(handle, "test cleanup") end
-    handles = {}
-    settle()
-  end)
-
-  it("lists a deferring consent with its expiry, holds one wait, and opens its split on review", function()
-    local buf = session({}, true)
-    local result = ask(buf)
-    settle()
-    assert.is_nil(result.status)
-    assert.is_nil(consent_window())
-    assert(list_lines()[1]:find("consent read_file · expires in 10m", 1, true), list_lines()[1])
-    assert.are.equal(1, refresh_timers())
-    assert.is_true(grows(buf))
-    vim.cmd("StrapsPermission")
-    local split = consent_window()
-    assert(split and api.nvim_get_current_win() == split)
-    vim.cmd("wincmd p")
-    vim.cmd("StrapsPermission")
-    assert.are.equal(split, api.nvim_get_current_win())
-    assert.are.equal(split, consent_window())
-    press("y")
-    assert.are.equal("approved", result.status)
-    assert.is_false(grows(buf))
-    settle()
-    assert.are.equal(0, refresh_timers())
-  end)
-
-  it("inside the command-line window, a consent entry is not presented from :StrapsPermission, gy or <Tab>", function()
-    local cbuf = session({}, true)
-    local result = ask(cbuf)
-    local buf, win = session({ bash("cw1", "true") })
-    loop.start(buf)
-    arrive(buf)
-    local real = vim.fn.getcmdwintype
-    local function in_cmdwin(fn)
-      vim.fn.getcmdwintype = function() return ":" end
-      local ok, seen = pcall(notes, fn)
-      vim.fn.getcmdwintype = real
-      assert(ok, tostring(seen))
-      return seen
-    end
-    local seen = in_cmdwin(function() vim.cmd("StrapsPermission") end)
-    assert(seen[1] and seen[1].msg:find("command-line window", 1, true), vim.inspect(seen))
-    assert.is_nil(consent_window())
-    api.nvim_set_current_win(win)
-    seen = in_cmdwin(function() press("gy") end)
-    assert(seen[1] and seen[1].msg:find("command-line window", 1, true), vim.inspect(seen))
-    assert.is_nil(review.review_window())
-    press("gy")
-    assert(review.review_window())
-    seen = in_cmdwin(function() press("<Tab>") end)
-    assert(seen[1] and seen[1].msg:find("command-line window", 1, true), vim.inspect(seen))
-    assert.is_nil(consent_window())
-    assert.is_nil(result.status)
-    press("n")
-    assert(finished(buf))
-  end)
-
-  it("a consent with no context opens its split at once", function()
-    local result = ask(nil, false)
-    assert.are.equal("displayed", result.status)
-    local split = consent_window()
-    assert(split)
-    api.nvim_set_current_win(split)
-    press("q")
-    assert.is_nil(consent_window())
-  end)
-
-  it("a queued consent is listed and counted, and becomes reviewable after the first is decided", function()
-    local a = session({}, true)
-    local b = session({}, true)
-    local first = ask(a)
-    local second = ask(b)
-    settle()
-    local lines = list_lines()
-    assert(lines[2]:find("queued", 1, true), lines[2])
-    assert(not lines[1]:find("queued", 1, true), lines[1])
-    assert.is_true(grows(b))
-    local seen = notes(function() assert.is_true(review.review(b)) end)
-    assert(seen[1] and seen[1].msg:find("queued behind the active consent", 1, true), vim.inspect(seen))
-    local split = consent_window()
-    assert(split)
-    press("y")
-    assert.are.equal("approved", first.status)
-    settle()
-    assert(not list_lines()[1]:find("queued", 1, true), list_lines()[1])
-    assert.is_true(review.review(b))
-    press("y")
-    assert.are.equal("approved", second.status)
-    assert.is_false(grows(a))
-    assert.is_false(grows(b))
-  end)
-
-  it("a queued consent behind an undeferred consent only notifies", function()
-    local b = session({}, true)
-    ask(nil, false)
-    local split = consent_window()
-    ask(b)
-    settle()
-    assert(list_lines()[1]:find("queued", 1, true), list_lines()[1])
-    local seen = notes(function() review.review(b) end)
-    assert(seen[1] and seen[1].msg:find("queued behind a consent already displayed", 1, true), vim.inspect(seen))
-    api.nvim_set_current_win(split)
-    press("q")
-  end)
-
+describe("session wipe", function()
   it("wiping a session with a deferred permission open raises no error and leaves no wait total", function()
     local buf = session({ bash("wipe1", "true") }, true)
     loop.start(buf)
@@ -1652,24 +1499,11 @@ describe("review float under unusual input", function()
 
   it("a presenter that raises gives a warning naming the failure", function()
     local buf = session({})
-    local release = require("straps.dock").defer(buf, { kind = "presenter", present = function() error("boom") end })
+    local release = require("straps.dock").defer(buf, { present = function() error("boom") end })
     local seen = notes(function() vim.cmd("StrapsPermission") end)
     release()
     assert(seen[1] and seen[1].msg:find("presenter failed", 1, true) and seen[1].msg:find("boom", 1, true), vim.inspect(seen))
     assert.are.equal(vim.log.levels.WARN, seen[1].level)
-  end)
-
-  it("dock.defer takes a bare function as a presenter entry", function()
-    local buf = session({})
-    local calls = 0
-    local release = require("straps.dock").defer(buf, function() calls = calls + 1 end)
-    assert(release)
-    local entry = pending_for(buf)
-    assert(entry and entry.kind == "presenter")
-    vim.cmd("StrapsPermission")
-    assert.are.equal(1, calls)
-    release()
-    assert.is_nil(pending_for(buf))
   end)
 
   it("a second review from another tab opens the float in that tab and stays there", function()
@@ -1813,7 +1647,7 @@ describe("dock.review_permission", function()
     local owner = session({})
     local other = session({})
     local calls = 0
-    local release = require("straps.dock").defer(owner, function() calls = calls + 1 end)
+    local release = require("straps.dock").defer(owner, { present = function() calls = calls + 1 end })
     local ok = require("straps.dock").review_permission(other)
     release()
     assert.is_false(ok)
@@ -1921,9 +1755,9 @@ describe("review float and corner float edge cases", function()
     local wiped = api.nvim_create_buf(false, true)
     api.nvim_buf_delete(wiped, { force = true })
     for _, bufnr in ipairs({ 0, wiped }) do
-      assert.is_nil(dock.defer(bufnr, { kind = "presenter", present = function() end }))
+      assert.is_nil(dock.defer(bufnr, { present = function() end }))
     end
-    assert.is_nil(dock.defer(nil, { kind = "presenter", present = function() end }))
+    assert.is_nil(dock.defer(nil, { present = function() end }))
     assert.are.equal(0, #review.entries())
   end)
 
@@ -2581,7 +2415,7 @@ describe("review from insert mode", function()
   local function add_confirm()
     lua([[
       require("straps.dock").defer(vim.api.nvim_win_get_buf(vim.g.session_win), {
-        kind = "confirm", mode = "deferred", present = function() end,
+        mode = "deferred", present = function() end,
         done = function(index) vim.g.decided = index end,
         spec = { name = "bash", target = "ls", title = "allow bash", preview = "ls -la",
           choices = { { key = "y", label = "yes", index = 1 }, { key = "n", label = "no", index = 2 } } },
@@ -2616,7 +2450,7 @@ describe("review from insert mode", function()
 
   it("a presenter opened from the review starts in normal mode", function()
     lua([[
-      require("straps.dock").defer(vim.api.nvim_win_get_buf(vim.g.session_win), { kind = "presenter", present = function()
+      require("straps.dock").defer(vim.api.nvim_win_get_buf(vim.g.session_win), { present = function()
         vim.cmd("new")
         vim.bo.modifiable = false
       end })

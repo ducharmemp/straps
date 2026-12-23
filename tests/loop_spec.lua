@@ -2543,3 +2543,47 @@ describe("writing a response to the transcript", function()
     assert.are.same({ "%%[straps:assistant_message]%%", "Zq-silent" }, turn_lines(bufnr))
   end)
 end)
+
+it("drops a delta emitted after the run ended", function()
+  local late
+  _G.straps_test_provider = function(_, ctx)
+    late = ctx
+    ctx.emit({ type = "text_delta", text = "final answer" })
+    return { stop_reason = "end_turn", content = { { type = "text", text = "final answer" } } }
+  end
+  define("fn.provider", "fn", "test: keep the run's context", "return function(...) return _G.straps_test_provider(...) end")
+  local bufnr = new_session_with_prompt("answer")
+  loop.start(bufnr)
+  wait_done(bufnr)
+  local ended = buf_text(bufnr)
+  assert(ended:find("final answer", 1, true), ended)
+  late.emit({ type = "text_delta", text = "stale bytes" })
+  vim.wait(200, function() return buf_text(bufnr) ~= ended end, 10)
+  assert.are.equal(ended, buf_text(bufnr))
+end)
+
+it("cancels a run once when its session buffer is wiped", function()
+  local cancelled, run_ctx, release = 0, nil, nil
+  _G.straps_test_provider = function(_, ctx)
+    run_ctx = ctx
+    ctx.await(function(resolve)
+      release = resolve
+      ctx.on_cancel(function() cancelled = cancelled + 1; resolve() end)
+    end)
+    return { stop_reason = "end_turn", content = {} }
+  end
+  define("fn.provider", "fn", "test: wait for a cancel", "return function(...) return _G.straps_test_provider(...) end")
+  define("tool.after_wipe", "tool", "test: must not run", "return function() return 'ran' end")
+  local bufnr = new_session_with_prompt("wait")
+  loop.start(bufnr)
+  assert(release, "provider did not start")
+  vim.api.nvim_buf_delete(bufnr, { force = true })
+  assert.are.equal(1, cancelled)
+  loop.stop(bufnr)
+  release()
+  wait_done(bufnr)
+  assert.are.equal(1, cancelled)
+  assert.is_true(run_ctx.cancelled())
+  local _, _, execute = registry.gate_tool("after_wipe", {}, run_ctx)
+  assert.are.same({ false, "execution cancelled" }, { execute(run_ctx) })
+end)

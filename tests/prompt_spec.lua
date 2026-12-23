@@ -756,8 +756,7 @@ it("# Self-extension states registry_define permissions the model can act on", f
     "keeps an entry out of sessions other than this one and its subagents",
     "full process privileges",
   })
-  for _, gone in ipairs({ "Contextual dispatch", "Transcript excision", "Manual combined approval",
-      "Session scope is the sandbox" }) do
+  for _, gone in ipairs({ "Transcript excision", "Manual combined approval", "Session scope is the sandbox" }) do
     assert(not selfext:find(gone, 1, true), "removed text still present: " .. gone)
   end
 end)

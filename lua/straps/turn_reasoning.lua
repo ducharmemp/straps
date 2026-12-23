@@ -51,13 +51,24 @@ local function continues(prefix, messages, progress, guard)
   return true
 end
 
-function M.replay_bytes(buf, s, prepared, messages, system, guard)
-  local route = prepared.replay_route
-  local replacements = {}
+local function native_replay(s, route, messages, system, guard)
   if s and s.prefix and s.system == system and vim.deep_equal(s.route, route)
     and (not s.memory or s.memory.version == s.version) and continues(s.prefix, messages, s.progress, guard) then
-    replacements = s.native
+    return s.native
   end
+  return {}
+end
+
+function M.snapshot(buf, s, route, messages, system, guard)
+  local retained, valid = {}, true
+  if route.provider == 'openai' then retained, valid = memory.snapshot(buf, route, messages) end
+  local native = valid and native_replay(s, route, messages, system, guard) or {}
+  return { route = vim.deepcopy(route), native = vim.deepcopy(native), retained = retained }
+end
+
+function M.replay_bytes(buf, s, prepared, messages, system, guard)
+  local route = prepared.replay_route
+  local replacements = native_replay(s, route, messages, system, guard)
   local bytes = memory.replay_bytes(buf, route, replacements)
   for i, native in pairs(replacements) do
     local starts = prepared.input_starts
@@ -68,7 +79,15 @@ function M.replay_bytes(buf, s, prepared, messages, system, guard)
   return bytes
 end
 
+local function summary_replay(ctx, route)
+  local replay = ctx and ctx.context_summary and ctx.rollover_replay
+  if replay then assert(vim.deep_equal(replay.route, route), 'rollover: reasoning route changed') end
+  return replay
+end
+
 function M.retained(ctx, req, route)
+  local replay = summary_replay(ctx, route)
+  if replay then return replay.retained end
   local b = binding(ctx, req)
   if not b or not b.rows then return {} end
   if b.tick ~= vim.api.nvim_buf_get_changedtick(ctx.bufnr) then
@@ -111,6 +130,8 @@ function M.stage(ctx, req, visible, insertions)
 end
 
 function M.lookup(ctx, req, route)
+  local replay = summary_replay(ctx, route)
+  if replay then return vim.deepcopy(replay.native) end
   local b = binding(ctx, req)
   if not b then return {} end
   local s = b.state

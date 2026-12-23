@@ -1290,7 +1290,13 @@ return function(req, ctx, opts, image)
     if sent then sent.body = vim.json.decode(payload) end
     local t0 = vim.uv.hrtime()
     if ctx.continue_guard then assert(ctx.continue_guard(route) == true, "progress continuation route changed") end
-    if ctx.rollover_guard then ctx.rollover_guard(prepared) end
+    if ctx.rollover_guard then
+      local checked = prepared
+      if replaying and ctx.context_summary then
+        checked = vim.tbl_extend('force', prepared, { body = vim.tbl_extend('force', body, { messages = ordinary }) })
+      end
+      ctx.rollover_guard(checked)
+    end
     local res = ctx.await(start_request)
     if image and not (res and (res.ok or res.cancelled)) then error("PNG request failed", 0) end
     local u = type(res.usage) == "table" and res.usage or {}
@@ -3421,8 +3427,8 @@ your tool calls and streamed text live as you work.
   matching event, and is then removed with all its events; call it again
   to keep watching. A run_end watch on your own child sends a notice beside
   the subagent completion notice; only the watch starts you when idle.
-  blocked means the session started waiting on the user for a permission,
-  consent or question answer, and does not start your run; the wait may
+  blocked means the session started waiting on the user for a permission
+  or question answer, and does not start your run; the wait may
   have ended by the time you read the notice. On a blocked notice, tell
   the user which agent waits and on what; do not send_message it to retry
   or work around the prompt.
@@ -4116,275 +4122,8 @@ return function(opts)
 end
 ]==]
 
-local prompt_capture
-local prompt_receipts = {}
-local prompt_shapes = {}
-local prompt_receipts_installed = false
-
 function M.project_prompt()
-  local snapshot = require("straps.instructions").discover()
-  if prompt_capture then
-    prompt_capture.count = prompt_capture.count + 1
-    prompt_capture.standing = vim.deepcopy(snapshot)
-  end
-  return snapshot.presentation
-end
-
-local prompt_expected_sources
-local prompt_divergent
-
-function M.install_divergent()
-  local registry = require("straps.registry")
-  assert(registry.trusted_setup_allowed(), "divergent prompt attestation requires trusted setup")
-  local divergent = package.loaded["straps-divergent"]
-  if divergent and type(divergent.install_contextual) == "function" then
-    divergent.install_contextual(function(validate) prompt_divergent = validate end)
-  end
-end
-
-local function prompt_default_sources()
-  local registry = require("straps.registry")
-  local defaults = {
-      ["fn.system_prompt"] = SYSTEM_PROMPT_SRC,
-      ["fn.system_prompt_project"] = SYSTEM_PROMPT_PROJECT_SRC,
-      ["fn.system_prompt_core"] = SYSTEM_PROMPT_CORE_SRC,
-      ["fn.system_prompt_env"] = SYSTEM_PROMPT_ENV_SRC,
-      ["fn.system_prompt_skills"] = SYSTEM_PROMPT_SKILLS_SRC,
-      ["fn.system_prompt_layer.core"] = SYSTEM_PROMPT_LAYER_CORE_SRC,
-      ["fn.system_prompt_layer.env"] = SYSTEM_PROMPT_LAYER_ENV_SRC,
-      ["fn.system_prompt_layer.skills"] = SYSTEM_PROMPT_LAYER_SKILLS_SRC,
-      ["fn.system_prompt_layer.project"] = SYSTEM_PROMPT_LAYER_PROJECT_SRC,
-    }
-    for _, dependency in ipairs({ { "selfext", "register", "fn.discover_skills" }, { "agents", "register_spawn", "fn.spawn_depth_limit" } }) do
-      local builtin = require("straps.layers." .. dependency[1])
-      local filename = debug.getinfo(builtin[dependency[2]], "S").source:sub(2)
-      local chunk = assert(loadfile(filename))
-      local expected
-      setfenv(chunk, setmetatable({ require = function(name)
-        if name ~= "straps.registry" then return require(name) end
-        return { define_default = function(spec)
-          if spec.name == dependency[3] then expected = spec.source end
-        end }
-      end }, { __index = _G }))
-      chunk()[dependency[2]]()
-      defaults[dependency[3]] = assert(expected)
-    end
-    for _, layer in ipairs({ "files", "search", "exec", "selfext", "net", "agents", "permissions", "session", "editor" }) do
-      local name = "fn.system_prompt_layer." .. layer
-      if registry.get(name) then defaults[name] = 'return function() return "" end' end
-    end
-  return defaults
-end
-
-local function prompt_definitions(scope)
-  local registry = require("straps.registry")
-  local previous = registry.set_active_scope(scope)
-  local ok, result, reason = pcall(function()
-    local defaults = assert(prompt_expected_sources, "prompt receipts not installed")
-    local identities, layers = {}, {}
-    local divergent = prompt_divergent and prompt_divergent()
-    if divergent then
-      identities["fn.system_prompt_layer.divergent"] = divergent["fn.system_prompt_layer.divergent"]
-      identities["fn.fork"] = divergent["fn.fork"]
-      identities["fn.fork_section"] = divergent["fn.fork_section"]
-    end
-    for name, source in pairs(defaults) do
-      local entry = registry.get(name)
-      if not entry or entry.source ~= source then return nil, "unattested prompt definition: " .. name end
-      identities[name] = { identity = entry.identity, source = entry.source, scope = entry.scope }
-    end
-    for _, name in ipairs(registry.names_by_seq("fn")) do
-      if name:match("^fn%.system_prompt_layer%.") then
-        if not defaults[name] and not identities[name] then return nil, "unattested prompt layer: " .. name end
-        layers[#layers + 1] = name
-      end
-    end
-    return { definitions = identities, layers = layers }
-  end)
-  registry.set_active_scope(previous)
-  if not ok then return nil, "prompt definitions unavailable: " .. tostring(result) end
-  return result, reason
-end
-
-local function prompt_immediate(fn, ...)
-  local co = coroutine.create(fn)
-  local ok, value, reason = coroutine.resume(co, ...)
-  if not ok or coroutine.status(co) ~= "dead" then return nil, "prompt operation failed or yielded" end
-  return value, reason
-end
-
-local function prompt_hash(bufnr)
-  if not vim.api.nvim_buf_is_valid(bufnr) then return nil end
-  local ok, parsed = pcall(require("straps.state").parse, bufnr)
-  return ok and type(parsed.system) == "string" and vim.fn.sha256(parsed.system) or nil
-end
-
-local function prompt_record_current(record, scope, standing, cwd)
-  if prompt_hash(record.bufnr) ~= record.hash then return false, "stored system prompt changed" end
-  if not vim.deep_equal(record.standing, standing)
-      or not vim.deep_equal(standing, require("straps.instructions").discover(nil, cwd)) then
-    return false, "standing instructions changed"
-  end
-  local definitions = prompt_definitions(scope)
-  if not definitions or not vim.deep_equal(definitions, record.definitions) then return false, "prompt definitions changed" end
-  return true
-end
-
-function M.contextual_composition_identity(bufnr, cwd)
-  local record = prompt_receipts[bufnr]
-  if not record or not prompt_record_current(record, bufnr, record.standing, cwd) then return nil end
-  return vim.deepcopy({ definitions = record.definitions, options = record.options, hash = record.hash })
-end
-
-function M.contextual_validate_prompt(bufnr, standing, cwd)
-  local record = prompt_receipts[bufnr]
-  if not record then return false, "trusted prompt receipt unavailable" end
-  return prompt_immediate(prompt_record_current, record, bufnr, standing, cwd)
-end
-
-function M.install_prompt_receipts(consumer)
-  local registry = require("straps.registry")
-  assert(not prompt_receipts_installed and registry.trusted_setup_allowed(), "prompt receipts require trusted setup")
-  assert(type(consumer) == "function", "prompt receipt consumer required")
-  M.install_divergent()
-  prompt_expected_sources = prompt_default_sources()
-  prompt_receipts_installed = true
-  local pending, adoptions = {}, {}
-  local function generate(options, scope, construct)
-    local definitions, why = prompt_definitions(scope)
-    if not definitions then return nil, why end
-    local previous = registry.set_active_scope(scope)
-    local capture = { count = 0 }
-    local outer = prompt_capture
-    prompt_capture = capture
-    local result, reason = prompt_immediate(construct, vim.deepcopy(options))
-    prompt_capture = outer
-    registry.set_active_scope(previous)
-    if result == nil then return nil, reason end
-    if capture.count ~= 1 or not vim.deep_equal(definitions, prompt_definitions(scope)) then
-      return nil, "prompt generation was not attested"
-    end
-    return { result = result, standing = capture.standing, definitions = definitions, options = vim.deepcopy(options) }
-  end
-  local callbacks = {}
-  function callbacks.discard_adoption(token)
-    local existed = adoptions[token] ~= nil
-    adoptions[token] = nil
-    return existed
-  end
-  function callbacks.discard_construction(token)
-    local existed = pending[token] ~= nil
-    pending[token] = nil
-    return existed
-  end
-  function callbacks.close(bufnr)
-    prompt_receipts[bufnr] = nil
-    prompt_shapes[bufnr] = nil
-    for token, record in pairs(pending) do if record.bufnr == bufnr then pending[token] = nil end end
-    for token, record in pairs(adoptions) do if record.bufnr == bufnr then adoptions[token] = nil end end
-  end
-  function callbacks.construct_fork(opts, scope, fork)
-    local definitions, why = prompt_definitions(scope)
-    if not definitions then return nil, why end
-    if not definitions.definitions["fn.fork_section"] then return nil, "unattested fork section" end
-    if type(fork) ~= "table" or fork.source ~= scope then return nil, "invalid fork composition" end
-    local child = require("straps.state").new_session(opts)
-    prompt_shapes[child] = { options = vim.deepcopy(opts), fork = vim.deepcopy(fork),
-      section = vim.deepcopy(definitions.definitions["fn.fork_section"]) }
-    return child
-  end
-  function callbacks.construct(opts, scope)
-    local record, why = generate(opts, scope, require("straps.state").new_session)
-    if not record then return nil, why end
-    record.bufnr, record.result = record.result, nil
-    record.hash = prompt_hash(record.bufnr)
-    record.scope = scope
-    local token = {}
-    pending[token] = record
-    return record.bufnr, token
-  end
-  function callbacks.commit(token, final_scope)
-    local record = pending[token]
-    pending[token] = nil
-    if not record or final_scope ~= record.bufnr then return false, "invalid prompt construction token or final scope" end
-    local valid, why = prompt_immediate(prompt_record_current, record, final_scope, record.standing)
-    if not valid then return false, why end
-    prompt_receipts[record.bufnr] = record
-    return true
-  end
-  callbacks.identity = M.contextual_composition_identity
-  callbacks.validate = M.contextual_validate_prompt
-  function callbacks.prepare_adoption(bufnr, opts, scope)
-    for token, record in pairs(adoptions) do if record.bufnr == bufnr then adoptions[token] = nil end end
-    if not vim.api.nvim_buf_is_valid(bufnr) then return nil, "session unavailable" end
-    local original = prompt_receipts[bufnr]
-    local shape = prompt_shapes[bufnr]
-    if shape then opts = shape.options elseif original then opts = original.options end
-    local record, why = generate(opts, scope, function(options)
-      local system = registry.call("fn.system_prompt", options)
-      if shape then
-        local definitions = prompt_definitions(scope)
-        if not definitions or not vim.deep_equal(shape.section, definitions.definitions["fn.fork_section"]) then
-          return nil, "fork section definition changed"
-        end
-        system = system .. "\n\n" .. registry.call("fn.fork_section", shape.fork.source, bufnr, shape.fork.upto,
-          { relation = shape.fork.relation, depth = shape.fork.depth })
-      end
-      return system
-    end)
-    if not record then return nil, why end
-    record.bufnr, record.scope = bufnr, scope
-    record.lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    record.tick = vim.api.nvim_buf_get_changedtick(bufnr)
-    record.blocks = vim.deepcopy(require("straps.state").list_blocks(bufnr))
-    if not record.blocks[1] or record.blocks[1].kind ~= "system" then return nil, "system block unavailable" end
-    record.view = { bufnr = bufnr, options = vim.deepcopy(opts), scope = scope, standing = vim.deepcopy(record.standing),
-      definitions = vim.deepcopy(record.definitions), transcript = table.concat(record.lines, "\n"), system = record.result }
-    local token = {}
-    adoptions[token] = record
-    return vim.deepcopy(record.view), token
-  end
-  function callbacks.adopt(token, validate_current)
-    local record = adoptions[token]
-    adoptions[token] = nil
-    if not record or type(validate_current) ~= "function" then return false, "invalid prompt adoption token" end
-    return prompt_immediate(function()
-      local function unchanged()
-        return vim.api.nvim_buf_is_valid(record.bufnr) and vim.api.nvim_buf_get_changedtick(record.bufnr) == record.tick
-          and vim.deep_equal(record.lines, vim.api.nvim_buf_get_lines(record.bufnr, 0, -1, false))
-          and vim.deep_equal(record.standing, require("straps.instructions").discover())
-          and vim.deep_equal(record.definitions, prompt_definitions(record.scope))
-      end
-      if not unchanged() then return false, "displayed prompt adoption changed" end
-      if prompt_immediate(validate_current, vim.deepcopy(record.view)) ~= true or not unchanged() then
-        return false, "displayed task adoption changed"
-      end
-      local block = record.blocks[1]
-      local normalized = vim.split(record.result, "\n", { plain = true })
-      while #normalized > 0 and normalized[1]:match("^%s*$") do table.remove(normalized, 1) end
-      while #normalized > 0 and normalized[#normalized]:match("^%s*$") do table.remove(normalized) end
-      local expected_hash = vim.fn.sha256(table.concat(normalized, "\n"))
-      local lines = { "%%[straps:system]%%" }
-      for _, line in ipairs(normalized) do lines[#lines + 1] = require("straps.state").escape_line(line) end
-      lines[#lines + 1] = ""
-      local expected_lines = vim.list_slice(record.lines, 1, block.marker_lnum - 1)
-      vim.list_extend(expected_lines, lines)
-      vim.list_extend(expected_lines, vim.list_slice(record.lines, block.last_lnum + 1))
-      vim.api.nvim_buf_set_lines(record.bufnr, block.marker_lnum - 1, block.last_lnum, false, lines)
-      if prompt_hash(record.bufnr) ~= expected_hash
-          or not vim.deep_equal(expected_lines, vim.api.nvim_buf_get_lines(record.bufnr, 0, -1, false))
-          or not vim.deep_equal(record.standing, require("straps.instructions").discover())
-          or not vim.deep_equal(record.definitions, prompt_definitions(record.scope)) then
-        prompt_receipts[record.bufnr] = nil
-        return false, "adopted prompt changed during replacement"
-      end
-      record.hash = expected_hash
-      record.result, record.lines, record.blocks, record.view = nil, nil, nil, nil
-      prompt_receipts[record.bufnr] = record
-      return true
-    end)
-  end
-  consumer(callbacks)
+  return require("straps.instructions").discover().presentation
 end
 
 --- Register the provider-side defaults. Uses define_default so re-running
@@ -4547,12 +4286,6 @@ function M.send_image(req, ctx, destination, claim, metadata)
   return result
 end
 function M.register()
-  M.contextual_auth_sources = {
-    ["fn.openai_api_key"] = OPENAI_API_KEY_SRC,
-    ["fn.openai_oauth_credential"] = OPENAI_OAUTH_CREDENTIAL_SRC,
-    ["fn.openai_codex_credential"] = OPENAI_CODEX_CREDENTIAL_SRC,
-    ["fn.api_key_store"] = API_KEY_STORE_SRC,
-  }
   M.context_sources = {
     ["fn.provider"] = PROVIDER_SRC, ["fn.provider_anthropic"] = PROVIDER_ANTHROPIC_SRC,
     ["fn.provider_openai"] = PROVIDER_OPENAI_SRC, ["fn.provider_llamacpp"] = PROVIDER_LLAMACPP_SRC,
@@ -4814,7 +4547,7 @@ function M.register()
   define({
     name = "fn.provider",
     kind = "fn",
-    doc = "Dispatch to fn.provider_anthropic, fn.provider_openai or fn.provider_llamacpp by vim.b straps_provider, else config.provider, else fn.provider_pref, else \"anthropic\"; raises on an unknown name. Resolves the model once (provider.resolve_model) and passes ctx.provider, ctx.model and ctx.model_entry to the backend. After a successful, uncancelled request it pins the session's provider, the model sent (result.model, else ctx.model) and its list entry (state.set_session_pin), unless the session's provider or model variable changed during the request. (req, ctx) -> { content, stop_reason, usage?, model?, complete?, refused?, progress_only?, continue_route? }; a missing complete counts as complete, except that progress continuation and rollover require complete = true. The loop acts on progress_only and continue_route only while fn.provider and the selected backend are the defaults and, for a backend other than OpenAI, fn.anthropic_messages is the default; a continuation also requires that the buffer changed during the request only through the loop's writes, that every streamed item is matched by a content text block with the same text (a rest the loop inserted into the item's block counts as the same), and that the matched items come in content in the order in which they opened, with no other block written before one of them. A backend streams text with ctx.emit({ type = 'text_delta', text, output_index, content_index, phase }): each output_index names one item, a missing one counts as 0, the loop does not read content_index, and phase ('commentary' or 'final_answer') is optional; the loop keeps the first string phase that an item's deltas carry and ignores a later, different one, and when that phase arrives after the item's block opened it corrects the block's marker line in place. Streamed text is transcript text: at an item's first non-space text the loop appends an assistant block under the marker of its phase, with the whitespace received before it, and writes the item's later deltas at the end of that block, also for an earlier item after a later item opened; it finds a block by its marker line, and when that line is not found (it was edited or deleted, or the buffer was reloaded) it opens a new assistant block at the transcript end for the newest item and drops a delta for an earlier item; it drops deltas still queued when the run is stopped. A backend emits only the text blocks that start before the response's first tool_use block and returns later text in content only. The result must be a table, and content must be nil or a list of tables and holds every text and tool_use block in response order. A text block can carry output_index, the index its deltas were emitted under; the built-in backends set it. After the request the loop walks the text blocks that hold a non-space character: a block with output_index matches the streamed item of that index, a block without one matches, in order, the next streamed item that no indexed block names, and a block whose item was not streamed, or was already matched, is appended at the transcript end. For a matched block, equal text adds nothing, a block that starts with the streamed text has its rest inserted at the end of the item's block, any other difference leaves the streamed text and the block's text is not written, and a phase that differs is corrected on the item's marker line in place; the loop appends each tool_use block where the walk reaches it. The loop deletes no transcript line, and a failed or cancelled request leaves its streamed text in the transcript.",
+    doc = "Dispatch to fn.provider_anthropic, fn.provider_openai or fn.provider_llamacpp by vim.b straps_provider, else config.provider, else fn.provider_pref, else \"anthropic\"; raises on an unknown name. Resolves the model once (provider.resolve_model) and passes ctx.provider, ctx.model and ctx.model_entry to the backend. After a successful, uncancelled request it pins the session's provider, the model sent (result.model, else ctx.model) and its list entry (state.set_session_pin), unless the session's provider or model variable changed during the request. (req, ctx) -> { content, stop_reason, usage?, model?, complete?, refused?, progress_only?, continue_route? }; a missing complete counts as complete, except that goal runs, progress continuation and rollover require complete = true. The loop acts on progress_only and continue_route only while fn.provider and the selected backend are the defaults and, for a backend other than OpenAI, fn.anthropic_messages is the default; a continuation also requires that the buffer changed during the request only through the loop's writes, that every streamed item is matched by a content text block with the same text (a rest the loop inserted into the item's block counts as the same), and that the matched items come in content in the order in which they opened, with no other block written before one of them. A backend streams text with ctx.emit({ type = 'text_delta', text, output_index, content_index, phase }): each output_index names one item, a missing one counts as 0, the loop does not read content_index, and phase ('commentary' or 'final_answer') is optional; the loop keeps the first string phase that an item's deltas carry and ignores a later, different one, and when that phase arrives after the item's block opened it corrects the block's marker line in place. Streamed text is transcript text: at an item's first non-space text the loop appends an assistant block under the marker of its phase, with the whitespace received before it, and writes the item's later deltas at the end of that block, also for an earlier item after a later item opened; it finds a block by its marker line, and when that line is not found (it was edited or deleted, or the buffer was reloaded) it opens a new assistant block at the transcript end for the newest item and drops a delta for an earlier item; it drops deltas still queued when the run is stopped. A backend emits only the text blocks that start before the response's first tool_use block and returns later text in content only. The result must be a table, and content must be nil or a list of tables and holds every text and tool_use block in response order. A text block can carry output_index, the index its deltas were emitted under; the built-in backends set it. After the request the loop walks the text blocks that hold a non-space character: a block with output_index matches the streamed item of that index, a block without one matches, in order, the next streamed item that no indexed block names, and a block whose item was not streamed, or was already matched, is appended at the transcript end. For a matched block, equal text adds nothing, a block that starts with the streamed text has its rest inserted at the end of the item's block, any other difference leaves the streamed text and the block's text is not written, and a phase that differs is corrected on the item's marker line in place; the loop appends each tool_use block where the walk reaches it. The loop deletes no transcript line, and a failed or cancelled request leaves its streamed text in the transcript.",
     source = PROVIDER_SRC,
   })
 end

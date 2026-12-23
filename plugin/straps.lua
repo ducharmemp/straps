@@ -6,13 +6,6 @@ if vim.g.loaded_straps then
 end
 vim.g.loaded_straps = true
 
-if require("straps.contextual_human").attached("plugin") then
-  return
-end
-
-local human
-require("straps.contextual_human").attach("plugin", function(callbacks) human = callbacks end)
-
 local function resolve_session()
   return require("straps.ui").require_session(vim.api.nvim_get_current_buf())
 end
@@ -84,8 +77,7 @@ end
 
 command("Straps", function(opts)
   local cats, instruction = parse_straps_args(opts.args)
-  local open = human and human.open or require("straps.ui").open_session
-  open(split_cmd_of(opts.smods), {
+  require("straps.ui").open_session(split_cmd_of(opts.smods), {
     grants = cats,
     instruction = instruction,
     send = opts.bang,
@@ -105,7 +97,7 @@ end, {
 })
 
 command("StrapsAsk", function(opts)
-  require("straps.ask").run(opts, human, split_cmd_of(opts.smods), opts.smods.split ~= "" or opts.smods.vertical)
+  require("straps.ask").run(opts, split_cmd_of(opts.smods), opts.smods.split ~= "" or opts.smods.vertical)
 end, {
   nargs = "*",
   range = true,
@@ -203,12 +195,12 @@ command("StrapsSend", function()
   if not bufnr then
     return
   end
-  require("straps.steering").send(bufnr, human)
+  require("straps.steering").send(bufnr)
 end, { desc = "straps: send the trailing user block (or steer if a run is active)" })
 
 command("StrapsSendNow", function()
   local bufnr = resolve_session()
-  if bufnr then require("straps.steering").send(bufnr, human, true) end
+  if bufnr then require("straps.steering").send(bufnr, true) end
 end, { desc = "straps: stop the active run, then send the draft as a new turn" })
 command("StrapsSteer", function(opts)
   local bufnr = resolve_session()
@@ -217,7 +209,6 @@ command("StrapsSteer", function(opts)
   end
   local text = opts.args
   if text == "" then return require("straps.steering").open(bufnr) end
-  if human then return human.steer(bufnr, text) end
   if not require("straps.loop").steer(bufnr, text) then
     require("straps.state").add_to_trailing_user(bufnr, text)
     vim.notify("straps: no active run; added the text to the trailing user block (send it with :StrapsSend)",
@@ -277,29 +268,10 @@ command("StrapsContinue", function(opts)
       vim.log.levels.WARN)
     return
   end
-  if human then return human.continue(bufnr, opts.args) end
   if opts.args ~= "" then require("straps.provenance").append(bufnr, opts.args)
   else require("straps.state").append(bufnr, "user", nil, "[straps] Continue where you left off.") end
   loop.start(bufnr)
 end, { nargs = "?", desc = "straps: continue a stopped/interrupted run (optional instruction)" })
-
-command("StrapsAdopt", function(opts)
-  local bufnr = resolve_session()
-  if bufnr and human then human.adopt(bufnr, opts.args) end
-end, { nargs = "*", desc = "straps: review and adopt exact current task text and standing instructions" })
-
-command("StrapsAuthorization", function(opts)
-  local bufnr = resolve_session()
-  if bufnr and human then human.authorization(bufnr, opts.args, opts.bang) end
-end, { nargs = 1, bang = true, desc = "straps: inspect a decision; ! requests a fresh authorization review" })
-
-command("StrapsTaskReset", function()
-  local bufnr = resolve_session()
-  if bufnr and human then
-    require("straps.steering").cancel(bufnr)
-    human.reset(bufnr)
-  end
-end, { desc = "straps: invalidate the current authorization task" })
 
 command("StrapsCompact", function()
   local bufnr = resolve_session()

@@ -117,7 +117,7 @@ function M.confirm(name, input, ctx, call_id, present, spec)
       redraw(bufnr)
       done(success, result)
     end
-    local entry = { kind = "confirm", spec = spec, mode = require("straps.permission_review").mode() }
+    local entry = { spec = spec, mode = require("straps.permission_review").mode() }
     record.entry = entry
     by_entry[entry] = record
     entry.present = function()

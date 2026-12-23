@@ -1,44 +1,25 @@
 local M = {}
 
 M.KEY_DESC = "straps: ask_user"
-local prepare, answer
-
-function M.install_contextual(adapter)
-  assert(answer == nil and require("straps.registry").trusted_setup_allowed(), "questions setup sealed")
-  assert(type(adapter) == "table" and type(adapter.prepare) == "function" and type(adapter.answer) == "function", "missing question callbacks")
-  prepare, answer = adapter.prepare, adapter.answer
-end
 
 function M.ask(input, ctx)
   input = vim.deepcopy(input)
-  local proposal = vim.deepcopy(input)
-  if proposal.options == nil then proposal.options = {} end
   if input.options ~= nil and type(input.options) ~= "table" then error("ask_user: options must be a table", 0) end
   local question = input.question
   if type(question) ~= "string" or question == "" then error("ask_user: question is required", 0) end
   local bufnr = ctx.bufnr
   if bufnr == 0 or bufnr == nil then bufnr = vim.api.nvim_get_current_buf() end
-  local ticket = prepare and prepare(bufnr, vim.deepcopy(proposal), ctx)
   local function cancelled()
     return type(ctx.cancelled) == "function" and ctx.cancelled()
   end
-  local function complete(text, resolve, selection)
-    if answer and not cancelled() and vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].straps_session then
-      answer(ticket, text, resolve, ctx, selection)
-    else
-      resolve()
-    end
-  end
-  local options, previews, source_indices = {}, {}, {}
+  local options, previews = {}, {}
   local default_ft = (type(input.filetype) == "string" and input.filetype ~= "") and input.filetype or nil
   if type(input.options) == "table" then
-    for index, o in ipairs(input.options) do
+    for _, o in ipairs(input.options) do
       if type(o) == "string" and o ~= "" then
         options[#options + 1] = o
-        source_indices[#options] = index
       elseif type(o) == "table" and type(o.label) == "string" and o.label ~= "" then
         options[#options + 1] = o.label
-        source_indices[#options] = index
         if type(o.preview) == "string" and o.preview ~= "" then
           local ft = (type(o.filetype) == "string" and o.filetype ~= "") and o.filetype or default_ft
           previews[#options] = { text = o.preview, ft = ft }
@@ -56,7 +37,7 @@ function M.ask(input, ctx)
         resolved = true
         release()
         if type(v) == "string" and v ~= "" and not cancelled() then
-          complete(v, function() resolve(v) end, { kind = "free_text" })
+          resolve(v)
         else
           resolve(nil)
         end
@@ -239,12 +220,7 @@ function M.ask(input, ctx)
       if resolved then return end
       resolved = true
       release()
-      if v.idx and not cancelled() then
-        local index = source_indices[v.idx]
-        complete(options[v.idx], function() resolve(v) end, { kind = "option", index = index, option = vim.deepcopy(proposal.options[index]) })
-      else
-        resolve(v)
-      end
+      resolve(v)
     end
     local function map(lhs, fn)
       vim.keymap.set("n", lhs, function()

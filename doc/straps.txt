@@ -31,22 +31,21 @@ CONTENTS                              *straps-contents* *straps* *straps.nvim*
 	10. Subagents ................................. |straps-subagents|
 	     Fanout ...................................... |straps-fanout|
 	11. Multiplayer ............................. |straps-multiplayer|
-	12. Contextual authorization ... |straps-contextual-authorization|
-	13. Data and privacy ............................ |straps-privacy|
-	14. Extensions ............................... |straps-extensions|
-	15. Health ....................................... |straps-health|
-	16. Highlight groups ......................... |straps-highlights|
-	17. Events ....................................... |straps-events|
-	18. The registry ............................... |straps-registry|
+	12. Data and privacy ............................ |straps-privacy|
+	13. Extensions ............................... |straps-extensions|
+	14. Health ....................................... |straps-health|
+	15. Highlight groups ......................... |straps-highlights|
+	16. Events ....................................... |straps-events|
+	17. The registry ............................... |straps-registry|
 	     Persistent entries .............. |straps-persistent-entries|
 	     Tool permissions .................. |straps-tool-permissions|
-	19. Tools ......................................... |straps-tools|
+	18. Tools ......................................... |straps-tools|
 	     Capture and pipe ...................... |straps-capture-pipe|
-	20. Hooks ......................................... |straps-hooks|
+	19. Hooks ......................................... |straps-hooks|
 	     Guards ...................................... |straps-guards|
-	21. Core functions (fn.*) ............................ |straps-fn|
+	20. Core functions (fn.*) ............................ |straps-fn|
 	     Subprocess gate ....................... |straps-subprocesses|
-	22. API for extension authors ....................... |straps-api|
+	21. API for extension authors ....................... |straps-api|
 	     CSV and JSON sources ....................... |straps-tabular|
 	     Transcript decorators ................... |straps-decorators|
 	     Statusline and winbar ................... |straps-statusline|
@@ -387,10 +386,10 @@ hand-opened `*.straps` file:
 	gy	Review the pending permission request (|:StrapsPermission|).
 	g?	List the session keys, then the `:Straps*` commands grouped
 		by task (Session, Permissions, Navigation, Context,
-		Configuration, Registry, Extensions), in a float. Commands
-		for contextual authorization and context management appear
-		only while those features are enabled. On a narrow screen a
-		command's description starts on the line below its name.
+		Configuration, Registry, Extensions), in a float. Context
+		commands appear only while context management is enabled. On
+		a narrow screen a command's description starts on the line
+		below its name.
 		`q` or `<Esc>` closes it. Shadows the built-in |g?| (rot13)
 		in session buffers.
 	gE	Jump to the original tool-result quote when the cursor is on
@@ -495,8 +494,8 @@ from the affected point onward. Replay requires the same model, endpoint,
 credential and effective instructions. The model determines whether to use
 prior reasoning. Retention has no size limit. Use :bunload on the session to
 release its items. Saved transcripts and forks contain only visible history.
-Anthropic thinking replay ends with the user turn. Image submissions,
-contextual mode and context-managed requests omit private reasoning history.
+Anthropic thinking replay ends with the user turn. Image submissions
+and context-managed requests omit private reasoning history.
 
 OpenAI and Codex distinguish assistant progress messages (`commentary`)
 from final messages (`final_answer`). Straps saves each public phase with
@@ -587,23 +586,20 @@ With `permission_review = "deferred"` (the default), a run's permission
 requests wait without taking focus. Each pending request, from any session,
 is a row in the corner float at the top right of the current tab:
 	◆ allow <tool> <target> · <session>
-	◆ consent <tool> · expires in <n>m · <session>
-	◆ consent <tool> · queued · expires in <n>m · <session>
 <session> is the transcript filename, or `<title> (<filename>)` for a title
 set with |:StrapsRename| (the rows skip generated titles). The target and
 <session> show control characters as printable text and a newline as `^@`;
-the tool name and the consent label show their first line. A row too wide
-for the screen shortens the request in the middle to no less than half the
-row (at least 20 cells), then shortens the title, then drops it, and last
-shortens the filename. The float cannot be focused, is outside |CTRL-W_w|,
+the tool name shows its first line. A row too wide for the screen shortens
+the request in the middle to no less than half the row (at least 20
+cells), then shortens the title, then drops it, and last shortens the
+filename. The float cannot be focused, is outside |CTRL-W_w|,
 sits one row lower when it would cover a top-row window's 'winbar', moves
 to the current tab on |TabEnter|, and re-opens on the next update when |:only|
 or |:tabclose| closes it. The waiting session shows
 `◆ waiting: allow <tool> <target> · gy review` above its draft, or before the
 pending batch when it has no draft. Straps shortens a request wider than the
 window in the middle with `…`; a window too narrow for the suffix shows
-`◆ gy review`. For contextual consent the line reads
-`◆ waiting: consent <tool> · expires in <n>m · gy review`.
+`◆ gy review`.
 
 `gy` in a session buffer and |:StrapsPermission| from any window open the
 review float: the session's own request, then one from its subagents, then
@@ -631,24 +627,16 @@ the review float:
 	q <Esc>		Close the float; the request stays pending.
 	gy		Resolve again from the session you came from, and
 			switch when that gives another request.
-Contextual consent opens its own split on review. In that split `y` allows
-once; `s`, when offered, approves the amended boundary the split displays,
-which needs a fresh assessment before the call can run; and `q`, <Esc> or
-closing the split rejects. Unlike the review float, closing the consent
-split decides the request, and a rejected decision family stays denied until
-a fresh review (|:StrapsAuthorization| with !) reopens it. Only one
-consent is active at a time; a queued consent becomes reviewable after the
-active one is decided. A consent expires five minutes after the request,
-displayed or not; the call is then refused and its row goes. Review is
-refused inside the |cmdwin| and from a running tool body.
+Review is refused inside the |cmdwin| and from a running tool body.
 
 Deciding from a window whose |:lcd| or |:tcd| differs from the window that
 made the request resumes the run there, and the gate refuses the approved
 call with "execution directory changed". A grant chosen in that decision
-stays recorded. A pending contextual consent is revalidated against the
-directory of the window that made the request, so a |:tcd| in another tab
-does not invalidate it; once that window closes, the current window's
-directory is compared.
+stays recorded. When you answer a `spawn` provider disclosure, the gate
+compares the directory of the window that made the request. It accepts the
+answer after a |:tcd| in another tab and refuses it after a directory change
+in that window. If that window closed, the gate compares the current
+window's directory.
 
 Temporary limitation: a `spawn_wait` or `fanout` deadline keeps counting while
 a child waits on a deferred review, so the deadline can expire and stop the
@@ -657,10 +645,10 @@ larger `timeout_ms` when it spawns the child. `fanout` workers are always
 gated children (default `allow = { "edit" }`) and never wait on a review.
 
 With `permission_review = "modal"`, a confirmation prompts with |confirm()|
-and contextual consent opens its split when the request arrives, except a
-file edit in a session buffer and any request while the session dock is
-visible; those wait for |:StrapsPermission|. Requests made
-outside a run prompt at once in both modes.
+when the request arrives, except a file edit in a session buffer and any
+request while the session dock is visible; those wait for
+|:StrapsPermission|. Requests made outside a run prompt at once in both
+modes.
 
 In both modes a custom |hook.confirm| controls its own display. Inside a run,
 a custom hook can list and defer its request by calling
@@ -738,9 +726,6 @@ Permissions~
 	|:StrapsPermission|       Review a pending permission request.
 	|:StrapsInspect|          Open a pending edit's diff.
 	|:StrapsAuto|             Grant permission categories.
-	|:StrapsAdopt|            Adopt task text (contextual mode).
-	|:StrapsAuthorization|    Inspect a decision (contextual mode).
-	|:StrapsTaskReset|        Reset the task (contextual mode).
 Navigation~
 	|:StrapsJumpUnread|       Jump to the first unread output.
 	|:StrapsOutline|          Open an outline reading tab.
@@ -832,14 +817,6 @@ SESSION COMMANDS~
 			starts with it as its request. ! sends it (steering
 			when a run is active). From a session buffer the
 			quote is the transcript's own lines.
-			In contextual mode the quote is data and {text} is the
-			instruction, and the request reads {text}, a blank
-			line, then the quote. A new session records them
-			separately, like piped stdin. An existing session
-			must be idle with no unsent request, and {text} is
-			required; the request submits at once
-			with the composition in the trailing user block, and
-			the draft is left untouched.
 
 							*:StrapsAttachImage*
 :StrapsAttachImage {path}
@@ -864,9 +841,8 @@ SESSION COMMANDS~
 			claude-sonnet-5, claude-sonnet-4-6, and
 			claude-haiku-4-5-20251001. The allowlist does not
 			establish live model availability. PNG requests use
-			request_timeout_ms as a total deadline. Contextual
-			sessions, custom endpoints and llama.cpp cannot
-			receive attachments.
+			request_timeout_ms as a total deadline. Custom
+			endpoints and llama.cpp cannot receive attachments.
 
 			To attach a screenshot, leave the composer empty and
 			write your question in the transcript's trailing user
@@ -1030,27 +1006,6 @@ PERMISSION COMMANDS~
 			editdir: and per-tool grants intact). Completion
 			offers `off`, `all` and the grantable categories. See
 			|straps-auto| and |fn.capability|.
-
-			*:StrapsAdopt*
-:StrapsAdopt [{text}]
-			In contextual mode, review and adopt exact task text
-			and standing instructions. Without {text}, use the
-			trailing request, or retained events when no request
-			is present. Adoption can regenerate the prompt. See
-			|straps-contextual-authorization|.
-
-			*:StrapsAuthorization*
-:StrapsAuthorization[!] {id}
-			In contextual mode, inspect the named decision for
-			this session. With !, request a fresh authorization
-			review through the human scheduler. This does not
-			execute the original denied closure or repeat an
-			unknown outcome.
-
-			*:StrapsTaskReset*
-:StrapsTaskReset		In contextual mode, invalidate the
-			authorization task and pending decisions. This does
-			not erase the transcript.
 
 NAVIGATION COMMANDS~
 
@@ -1503,11 +1458,11 @@ session_dock		(boolean) false. Open the session buffer in a shallow,
 			separator; resizing preserves the draft. Explicit
 			window placement overrides the dock. In
 			`permission_review = "modal"` the default tool
-			confirmation and contextual consent wait for
-			|:StrapsPermission| while the dock is visible. In
-			either mode the dock's winbar shows the session name
-			and `Permission pending (gy / :StrapsPermission)`
-			while a confirmation or consent waits, or
+			confirmation waits for |:StrapsPermission| while the
+			dock is visible. In either mode the dock's winbar
+			shows the session name and
+			`Permission pending (gy / :StrapsPermission)` while a
+			confirmation waits, or
 			`Permission pending (gy / :StrapsInspect /
 			:StrapsPermission)` while a file edit waits; with
 			`session_winbar` on, any session window shows the
@@ -1557,12 +1512,11 @@ Permissions~
 permission_review	("deferred"|"modal") "deferred". How a run's
 			permission requests reach you; see
 			|straps-permission-review|. "deferred": every default
-			|hook.confirm| prompt and contextual consent inside a
-			run waits in the corner float for `gy` or
-			|:StrapsPermission|. "modal": a confirmation prompts
-			with |confirm()| and consent opens its split when the
-			request arrives, except session-buffer file edits and
-			requests while the dock is visible. A request made
+			|hook.confirm| prompt inside a run waits in the corner
+			float for `gy` or |:StrapsPermission|. "modal": a
+			confirmation prompts with |confirm()| when the request
+			arrives, except session-buffer file edits and requests
+			while the dock is visible. A request made
 			outside a run prompts at once in both modes. An entry
 			keeps the mode it was created in.
 
@@ -1611,10 +1565,8 @@ Skills and instructions~
 instructions_files	(list) {}. Extra memory files included in the system
 			prompt after AGENTS.md/CLAUDE.md. A relative entry
 			resolves against the directory discovery runs in (the
-			window's |getcwd()|, or the gate window's directory
-			when contextual consent revalidates); a `~` entry,
-			or `~user` for an existing user, expands to that home
-			directory.
+			window's |getcwd()|); a `~` entry, or `~user` for an
+			existing user, expands to that home directory.
                                                *straps-config-skill_discovery*
 skill_discovery		(boolean) true. false turns off SKILL.md discovery
 			(|straps-skill-files|).
@@ -1650,9 +1602,16 @@ Rollover needs no setup.
 
 Straps checks the estimated request size before sending a file-backed session
 request. At 90% of the active route and model's usable input allowance, Straps
-requests a tool-free summary of the whole transcript. Usage charges may apply
-to each summary request; see your provider's pricing. Unknown allowances skip
-rollover. There is no user setting for the threshold.
+requests a summary. Usage charges may apply to each request. See your
+provider's pricing. Unknown allowances skip rollover. There is no user
+setting for the threshold. Overrides of the provider dispatcher, active
+backend or request builder disable rollover.
+
+Straps appends a handoff instruction to the ordinary conversation. It
+keeps the system prompt, tool definitions, model, effort and eligible
+reasoning replay so the provider can reuse a cached prefix. Cache hits
+depend on the provider and cache lifetime. If the model requests a tool,
+Straps rejects the summary without running the tool.
 
 Straps uses the last complete request's reported input count, including cached
 tokens, while the buffer retains the same history prefix, provider, model,
@@ -1660,15 +1619,9 @@ route and account. It estimates additions, changed request fields and growth
 in reasoning replay. Without a match or valid usage, or after a credential
 retry, Straps estimates the whole request.
 
-When usage matches, Straps takes the smaller of the full summary estimate and
-the ordinary estimate plus the cost of unmatched transcript text, formatting
-and summary instructions. It counts each matching passage once in transcript
-order. Without a match, Straps estimates the whole summary. Straps estimates
-the successor in full.
-
-The transcript can outgrow the summary allowance before the ordinary request
-reaches 90%. If the summary exceeds its allowance at rollover, Straps stops
-on the current transcript without sending the summary.
+The summary estimate uses the same rules and includes the extra instruction.
+If the request exceeds the summary input allowance, Straps stops on the
+current transcript before sending it. Straps estimates the successor in full.
 
 If steering arrives during summarization, Straps discards the stale summary
 and retries with the new messages up to three times per turn. A fourth
@@ -1795,7 +1748,7 @@ CONTEXT COMMANDS~
 The context commands (|:StrapsContextPreview|, |:StrapsContextApply|,
 |:StrapsContextPin|, |:StrapsContextUnpin|) use the current or sole visible
 session and never enable context management. Context operations reserve the
-session against runs and ordinary human operations until async completion.
+session against runs and other context operations until async completion.
 Closing the preview, wiping the session, or |:StrapsStop| cancels pending
 work. b:straps_context_control records status and reasons.
 
@@ -1998,8 +1951,7 @@ or registry_define tool-name grant bypass. Global tools an agent defines use
 replacement of `tool.registry_define` use `define` in both scopes.
 
 These rules classify dispatched direct requests. Arbitrary Lua retains
-Neovim process privileges; the rules do not sandbox it. Contextual dispatch
-retains ancestor ceiling checks and definition identities.
+Neovim process privileges; the rules do not sandbox it.
 
 Grant categories to the current session with |:StrapsAuto|: >vim
 	:StrapsAuto edit,exec   " allow edits and shell commands
@@ -2286,7 +2238,7 @@ shared `instruction`, the entry's path:line and the entry's text.
 
 Parameters:
 	model		(required) The provider's model id for every worker.
-	provider, effort, tools, delegation, timeout_ms
+	provider, effort, tools, timeout_ms
 			Passed to every `spawn` unchanged. Without
 			`provider` or `effort`, a worker inherits the
 			session's, as with `spawn`.
@@ -2434,7 +2386,7 @@ watch_agent	Tool. Subscribe to another session's lifecycle: `to` is its
 		then removed. A stopped run (by you, its parent's stop, or a
 		`spawn_wait` timeout) notifies nobody and leaves the watch
 		armed. `blocked` fires on |StrapsBlocked|, when the session
-		starts waiting on you for a permission, consent or question
+		starts waiting on you for a permission or question
 		answer; its notice reads `blocked (<kind>): it started
 		waiting on the user`, and it never starts the watcher's run.
 		Like any event, it removes the whole watch, so a watch on
@@ -2471,83 +2423,7 @@ All of this is same-instance only: agents in a DIFFERENT Neovim share nothing
 but disk, where the only signal is a file changing underneath you.
 
 ==============================================================================
-12. CONTEXTUAL AUTHORIZATION		*straps-contextual-authorization*
-
-Contextual authorization is an experimental mode in which straps-classifier
-decides whether each tool call fits the task you gave, and asks you when it
-does not. It is disabled by default. Enable it with an explicit
-`contextual = { enabled = true, ... }` table in
-`require("straps_classifier").setup()`, from trusted configuration, after core
-setup and before opening sessions (the guard chain freezes when the first
-session opens). |straps-classifier-contextual|
-describes the full table: the disclosure, route, limits, synthesis-defect
-threshold and authorization threshold fields. Restart Neovim to change the
-mode or its configuration. Contextual setup bypasses only the legacy
-classifier chain. Ordinary confirmation, other guards, and child ceilings
-remain. Auto grants do not establish task authority.
-
-Core keeps private instruction events outside the editable transcript. Trusted
-human submission, steering, and full bound question answers revise authority
-before work queues run. Standing snapshots and private prompt construction
-receipts bind adoption to exact sources and the stored prompt. Transcript
-edits, user-role labels, notices, summaries, and copied text grant nothing.
-Changed standing instructions or prompt definitions require renewed adoption.
-Legacy/resumed sessions, piped data, and copied fork prompts need adoption,
-which can regenerate the prompt. Continue without text retains the task;
-supplied text revises it. Stop cancels run tickets and retains task identity
-and rejected-family suppression. Question answers record selected-option
-identity or free-text origin; typing an option label remains free text.
-
-Use |:StrapsAdopt| to review task text/standing sources; |:StrapsTaskReset|
-invalidates the task and pending decisions. |:StrapsAuthorization| inspects a
-known decision ID. With !, it requests a fresh review through the human
-scheduler. Exact-call consent binds input, tool definition, task revisions and
-target assumptions, and consumes once at execution. Changed input or context
-invalidates approval. Rejected decision families remain suppressed until human
-reopening. A fresh review does not invoke the original denied closure or retry
-an unknown execution outcome. Execution-started receipts retain metadata only;
-retained denied decisions support exact-call inspection and fresh reopening.
-Classifier consent cannot bypass other guards
-or enlarge readonly/allow ceilings. Children receive only validated explicit
-subset delegation; copied conversation and archive access confer no authority.
-In contextual mode, generic human `:StrapsFork` and `fn.fork` calls (from
-straps-divergent) are unavailable:
-they lack a trusted exact invocation. Agent fork without delegation creates an
-inactive copy requiring human adoption before starting. Explicit fork
-delegation is rejected because the copied prompt has no valid private
-construction receipt.
-
-An adopted session can remain pending without a synthesized task
-specification. Automatic authorization stays denied when disclosure,
-synthesis, assessment, or integration is unavailable. Human reopening can
-approve the displayed exact call despite that unavailability or displayed
-classifier objections. The approval does not synthesize or activate a task.
-Independent guards, ordinary confirmation, readonly/allow ceilings, fresh call
-and target checks, and consumption once at execution still apply.
-
-Missing disclosure, failed synthesis/assessment, and unavailable dependencies
-deny automatic authorization as unassessed, without repeated consent prompts.
-Current bootstrap call inputs and observed evidence have unknown sensitivity;
-validation refuses unknown even if an allowed-class map names it. Production
-per-call provider requests remain blocked pending approved sensitivity and
-disclosure policy and implementation. Arbitrary inputs are not certified free
-of secrets. The contextual adapter supports the default OpenAI endpoint with
-API-key or existing OAuth credentials; other providers, custom routes, and
-Codex remain unavailable.
-
-Contextual ceilings trust private classification of exact shipped definition
-identities. Public capability metadata and fn.capability replacements do not
-grant trusted categories to custom tools; exact-definition assessment and
-independent ceilings remain required.
-
-Target revalidation cannot eliminate filesystem races after a check or enforce
-shell/executable behavior. Same-process Lua is no operating-system boundary.
-Disclosure, numeric calibration/acceptance, default enablement, and
-locked-core compatibility remain parked. Offline tests do not establish
-completed integration or live calibration.
-
-==============================================================================
-13. DATA AND PRIVACY                            *straps-privacy* *straps-data*
+12. DATA AND PRIVACY                            *straps-privacy* *straps-data*
 
 This section lists what Straps sends off the machine and what it keeps on
 disk. Extensions add their own recipients; see each extension's help.
@@ -2577,8 +2453,8 @@ Sent to the provider~
 - OpenAI and Codex requests can include encrypted reasoning items from
   earlier turns of the same loaded session, and send the `commentary` and
   `final_answer` labels back with their messages.
-- Near the input limit, rollover sends a summary request that covers the
-  whole transcript (|straps-rollover|). Summary mode of context management
+- Near the input limit, rollover sends the ordinary request with an extra
+  handoff instruction (|straps-rollover|). Summary mode of context management
   sends requests over the spans it summarizes (|straps-context-management|).
   Usage charges may apply to both; see your provider's pricing.
 - `spawn` asks once per parent session before it sends a child's task and
@@ -2640,7 +2516,7 @@ Kept on disk~
 - The JSONL event log at `log_file`, when you set it.
 
 ==============================================================================
-14. EXTENSIONS						*straps-extensions*
+13. EXTENSIONS						*straps-extensions*
 
 Extensions are separate Neovim plugins that add tools, commands and displays
 to Straps through the registry. Straps runs without any of them.
@@ -2704,7 +2580,7 @@ The help tags above resolve once the extension is installed. To write an
 extension, see |straps-registry| and |straps-api|.
 
 ==============================================================================
-15. HEALTH						*straps-health*
+14. HEALTH						*straps-health*
 
 				*straps-checkhealth* *straps-troubleshooting*
 >vim
@@ -2727,7 +2603,7 @@ The tree-sitter section reports whether the optional `straps` parser is
 installed. |straps-parser| gives the build steps.
 
 ==============================================================================
-16. HIGHLIGHT GROUPS					*straps-highlights*
+15. HIGHLIGHT GROUPS					*straps-highlights*
 
 All groups link by default (`hi default link`) to standard groups, so they
 follow your colorscheme; a user `hi link` wins and survives a re-apply.
@@ -2765,7 +2641,7 @@ The `@straps.marker.*` and `@straps.esc` tree-sitter captures mirror these for
 the parser-based highlighting engine.
 
 ==============================================================================
-17. EVENTS						*straps-events*
+16. EVENTS						*straps-events*
 
 						*b:straps_status*
 b:straps_status		"running" while a run is active in the session
@@ -2773,7 +2649,7 @@ b:straps_status		"running" while a run is active in the session
 
 						*b:straps_run_reason*
 b:straps_run_reason	The last observed run-ending reason: "ok",
-			"cancelled", "max_turns", "stalled", "blank", or
+			"cancelled", "max_turns", "stalled", "blank", "unverified", or
 			"error". Cleared when a new run starts. This value
 			belongs to the loaded buffer and is not persisted.
 
@@ -2792,7 +2668,7 @@ StrapsRunStart		A run started. `data = { bufnr }`.
 						*StrapsRunEnd*
 StrapsRunEnd		A run ended. `data = { bufnr, reason, turns,
 			cancelled }`. `reason` is "ok", "cancelled",
-			"max_turns", "stalled", "blank" or "error";
+			"max_turns", "stalled", "blank", "unverified" or "error";
 			`turns` is the number of turns the run took;
 			`cancelled` is true when the run was stopped.
 						*StrapsStatusChanged*
@@ -2803,8 +2679,8 @@ StrapsStatusChanged	Fired right after each |b:straps_status| change,
 			that starts another run sees no stale idle event.
 						*StrapsBlocked*
 StrapsBlocked		The session's run started waiting on the user.
-			`data = { bufnr, kind }`; `kind` is "permission",
-			"consent" or "question". Fires when a wait opens
+			`data = { bufnr, kind }`; `kind` is "permission"
+			or "question". Fires when a wait opens
 			while none is open; a second wait, or another
 			kind while one is open, fires nothing.
 						*StrapsUnblocked*
@@ -2841,7 +2717,7 @@ StrapsFanout		A |straps-fanout| entry changed status.
 			silences it.
 
 |StrapsBlocked| and |StrapsUnblocked| come from the waits that the built-in
-permission, consent and question prompts record through `straps.attention`;
+permission and question prompts record through `straps.attention`;
 a replacement `hook.confirm` or question UI that does not call
 `attention.wait` fires neither. Waits raised under a pipeline stage's or a
 parallel batch tool's context count for the owning run. When an unload
@@ -2876,7 +2752,7 @@ Example: notify when an agent finishes, and a bufferline component: >lua
 <
 
 ==============================================================================
-18. THE REGISTRY					*straps-registry*
+17. THE REGISTRY					*straps-registry*
 
 The registry is the heart of the plugin. Every tool, hook and core function is
 an entry: a Lua source string, compiled on define, looked up by name at every
@@ -2990,7 +2866,7 @@ the default |hook.confirm| prompts again, a subagent's gate denies. A scope's
 parent is fixed when the scope is created.
 
 ==============================================================================
-19. TOOLS							*straps-tools*
+18. TOOLS							*straps-tools*
 
 Tools are what the agent calls. Every one is a registry entry (|:StrapsEdit
 tool.NAME|) and every write goes through |hook.confirm|. The defaults:
@@ -3141,8 +3017,7 @@ cancellation, or output past the limit keeps nothing. Limits: 16 MiB per
 capture, 64 MiB and 32 handles
 per session (`require("straps.pipeline").limits`). Handles belong to the
 session that made them and are dropped when its buffer unloads; `release`
-frees one handle or `"all"`. Both tools refuse to run while contextual
-authorization is active (|straps-contextual-authorization|).
+frees one handle or `"all"`.
 
 Permission to capture output does not authorize the transform or the
 destination. Straps does not retry a failed or uncertain execution. A receipt
@@ -3157,8 +3032,12 @@ checks as `capture`. It takes no stdin and creates no handle. On a normal
 exit, including a nonzero exit, the call returns `command`, `exit`, `stdout`
 and `stderr` in a table. Guards can edit or withhold either stream. The
 combined streams must fit the capture limit before and after guards.
-The call raises an error on refusal, contextual authorization, failure to
-start, timeout, cancellation, overflow or a signal that kills the shell.
+The call raises an error on refusal, failure to start, timeout,
+cancellation, overflow or a signal that kills the shell.
+
+Goal reviews require `straps.pipeline.strict_observation`. Straps rejects
+incomplete command output, stream errors and guard rewrites for these
+reviews. Ordinary `observe_command` calls still accept guarded edits.
 
 `run_in_terminal` runs its command in a |terminal| buffer that has no window,
 so agents running terminals do not change your layout. The result names the
@@ -3178,7 +3057,7 @@ Run |:StrapsRegistry| for the live list with one-line docs, or `registry_list`
 from the agent side.
 
 ==============================================================================
-20. HOOKS							*straps-hooks*
+19. HOOKS							*straps-hooks*
 
 Hooks are the "always do X" seams. Each is a registry entry you can redefine
 (|:StrapsEdit hook.NAME|). Redefining "always"-shaped behavior into a hook
@@ -3351,7 +3230,7 @@ hook.on_run_start(ctx)
 hook.on_run_end(ctx, reason)
 		Called when a run ends, always, including error and cancel.
 		`reason` is the ending the loop named: "ok", "cancelled",
-		"max_turns", "stalled", "blank", or "error". This base entry
+		"max_turns", "stalled", "blank", "unverified", or "error". This base entry
 		is a no-op. Fanned out (|straps-hooks-fanout|), and the one
 		fan-out whose subscriber errors are logged (as
 		`run_end_hook_error` events, see `log_file`).
@@ -3436,7 +3315,7 @@ hook.on_define(entry)
 		Single entry (not fanned out). Not registered by default.
 
 ==============================================================================
-21. CORE FUNCTIONS (fn.*)					*straps-fn*
+20. CORE FUNCTIONS (fn.*)					*straps-fn*
 
 The machinery itself, exposed as redefinable entries.
 
@@ -4052,7 +3931,7 @@ fn.subprocess_acquire({ctx}, {info})
 		priority or per-session fairness.
 
 ==============================================================================
-22. API FOR EXTENSION AUTHORS					*straps-api*
+21. API FOR EXTENSION AUTHORS					*straps-api*
 
 These Lua modules serve plugins that build on Straps. Registry entries
 (|straps-registry|), hooks (|straps-hooks|) and events (|straps-events|) are
@@ -4061,7 +3940,7 @@ the other extension points.
 							*straps-model-request*
 ONE REQUEST WITHOUT TOOLS OR HISTORY~
 
-From a Lua tool in a parentless session outside contextual mode, call
+From a Lua tool in a parentless session, call
 `require('straps.model_request').prepare(ctx, resolve_options)`. Use the tool's
 `ctx`. Select the provider and model from trusted plugin settings. Keep
 routing options out of the tool arguments. >lua
@@ -4182,9 +4061,8 @@ unless `deliver` raises:
   ended at once.
 - `appended`: the text is in the transcript and no run started; `reason`
   holds the start error, if any. The next send carries the text.
-- `refused`: nothing changed. `reason` is `contextual authorization mode`
-  (|straps-contextual-authorization| is enabled), `session not open` (the
-  buffer is not loaded), `empty message` (no non-space character), the
+- `refused`: nothing changed. `reason` is `session not open` (the buffer is
+  not loaded), `empty message` (no non-space character), the
   `loop.can_start` reason below, or `error: MESSAGE` when a delivery that
   waited for a |:StrapsSendNow| stop raises.
 - `dropped`: the text waited for a |:StrapsSendNow| stop, and you stopped or
@@ -4204,20 +4082,26 @@ A context transaction fault ends a run without events, so
 and a `phone = true` entry is still queued; the caller reports it.
 
 `require("straps.loop").can_start(bufnr)` returns `true`, or `false` and a
-reason: `fault` (a context transaction fault), `context` or `replay` (a
-context or replay operation holds the session), or `running`.
+reason: `fault` (a context transaction fault), `context`
+(a context operation holds the session), or `running`.
 `loop.start(bufnr)` returns `true` once it admits a run, even when the run
 ends at once, and returns nothing when it refuses. It still raises when the
 run's first step raises after Straps registered the run.
+
+For goal runs, `steering.goal_ready` checks admission before the extension
+creates a notebook. `steering.start_goal` starts a run with a finish
+callback. The callback reviews the visible final answer before success and
+can request another attempt in the same run. |:StrapsStop| cancels the run.
+Later sends do not resume the review.
 
 							*straps-statusline*
 STATUSLINE AND WINBAR COMPONENTS~
 
 `ui.agents_status()` returns `🤖 <n>` for running top-level sessions, `+<n>`
 for running subagents, and ` ◆<n>` for running sessions that wait for you
-(permission, consent or a question): `🤖 2+1 ◆1`. It is "" when nothing runs.
-Straps redraws the statusline and the tabline when a permission, consent or
-question wait starts or ends.
+(a permission or a question): `🤖 2+1 ◆1`. It is "" when nothing runs.
+Straps redraws the statusline and the tabline when a permission or question
+wait starts or ends.
 
 Own components. `ui.session_info(bufnr)` returns the session's RESOLVED state
 (provider, model, model_label, effort, overridden, status, parent, usage,

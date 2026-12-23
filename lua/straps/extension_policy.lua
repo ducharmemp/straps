@@ -13,7 +13,8 @@ function M.scheduling_error(spec)
     end
   end
 end
-function M.definition_category(input)
+
+local function definition_category(input)
   if type(input) ~= "table" or type(input.name) ~= "string" or type(input.source) ~= "string"
     or (input.scope ~= nil and input.scope ~= "session") then return "define" end
   local kind = input.kind
@@ -41,7 +42,7 @@ function M.core_category(name)
 end
 
 local resolvers = {
-  registry_define = M.definition_category,
+  registry_define = definition_category,
   indexed_edit = function(input)
     return type(input) == "table" and input.index ~= nil and "edit" or "read"
   end,

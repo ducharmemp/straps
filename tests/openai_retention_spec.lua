@@ -92,10 +92,15 @@ end
 it('counts encrypted replay for pressure and refuses a completed mixed-text refusal handoff', function()
   local path = vim.api.nvim_buf_get_name(buf)
   local models = straps.config.openai_models
-  straps.config.openai_models = { { id = 'test', input_limit = 200000 } }
+  local limit = 300000
+  straps.config.openai_models = { { id = 'test', input_limit = limit } }
   output = function(n)
     local answer = items(n)
-    if n == 1 then answer[1].encrypted_content = 'private-pressure/' .. ('x'):rep(500000); return answer end
+    if n == 1 then
+      local target_bytes = math.floor(limit * 0.95 * 3 / 1.3)
+      answer[1].encrypted_content = 'private-pressure/' .. ('x'):rep(target_bytes - wire_sizes[1])
+      return answer
+    end
     answer[2].content[2] = { type = 'refusal', refusal = 'refused handoff' }
     return { answer[2] }
   end
@@ -106,8 +111,9 @@ it('counts encrypted replay for pressure and refuses a completed mixed-text refu
       assert(vim.wait(3000, function() return not loop.running(buf) end))
     end
     assert.equals(2, #bodies)
-    assert.is_truthy(bodies[2].instructions:find('Write a historical handoff', 1, true))
-    assert.is_nil(vim.json.encode(bodies[2]):find('private-pressure/', 1, true))
+    local input = bodies[2].input
+    assert.is_truthy(input[#input].content:find('Write a historical handoff', 1, true))
+    assert.is_truthy(input[2].encrypted_content:find('private-pressure/', 1, true))
     assert.matches('rollover: incomplete summary', table.concat(state.transcript_lines(buf), '\n'), 1, true)
     assert.equals(path, vim.api.nvim_buf_get_name(buf))
   end)

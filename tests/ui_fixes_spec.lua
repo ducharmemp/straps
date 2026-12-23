@@ -590,7 +590,6 @@ it("g? groups commands, drops the straps: prefix, and hides commands for disable
     assert(text:find(heading, 1, true), heading .. " heading missing:\n" .. text)
   end
   assert.is_nil(text:find("straps:", 1, true), text)
-  assert.is_nil(text:find(":StrapsAdopt ", 1, true), text)
   assert.is_nil(text:find(":StrapsContextPin ", 1, true), text)
   assert.is_nil(text:find("\nContext\n", 1, true), text)
   local session_at = text:find("\nSession\n", 1, true)

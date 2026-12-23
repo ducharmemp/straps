@@ -3,7 +3,7 @@ local root = vim.fn.fnamemodify(here, ":p:h:h")
 vim.opt.runtimepath:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
 
-local registry, state, loop, management, buf, original, events, calls, completions, operation, replay
+local registry, state, loop, management, buf, original, events, calls, completions
 local function define(name, kind, source)
   registry.define({ name = name, kind = kind, capability = kind == "tool" and "agent_tool" or nil, source = source })
 end
@@ -72,7 +72,6 @@ before_each(function()
   for _, name in ipairs({ "append_result", "consume_pending", "snapshot_pending", "release", "boundary" }) do original[name] = management[name] end
   buf = state.new_session()
   state.append_text(buf, "retrieve source")
-  loop.install_human_operations(function(a, b) operation, replay = a, b end)
   define("hook.confirm", "hook", "return function() return true end")
   define("fn.context_plan", "fn", [[return function(input)
     local selections = {}
@@ -255,36 +254,16 @@ it("pairs a verified prewrite error through ordinary failed-result fallback", fu
 end)
 
 it("suppresses queued deltas, pair repair, trailing markers and callbacks after append ambiguity", function()
-  local release, family_finished, human_ctx, main_ctx, cancel = nil, 0
-  local human_cancelled, main_cancelled, all_cancelled, resumed = 0, 0, true, false
+  local main_cancelled, cancelled_at_stop = 0, false
   local send, attention_state, timer = vim.api.nvim_ui_send, nil, nil
   vim.api.nvim_ui_send = function(payload)
     if not payload:find(":id=", 1, true) then attention_state = payload:match(":state=(%a+)") end
   end
-  loop.install_contextual({ begin = function() return {} end, bind = function() end,
-    finish = function() family_finished = family_finished + 1 end, stop = function() end, close = function() end })
-  local started
-  started, cancel = operation(buf, function(ctx)
-    human_ctx = ctx
-    ctx.await(function(resolve)
-      release = resolve
-      ctx.on_cancel(function()
-        human_cancelled = human_cancelled + 1
-        all_cancelled = all_cancelled and human_ctx.cancelled() and main_ctx.cancelled()
-        ctx.emit({ type = "text_delta", text = "cancelled human delta" })
-        resolve()
-      end)
-    end)
-    resumed = true
-    state.append_text(buf, "human completion")
-  end)
-  check(started)
   watch_fault(function(fault)
     management.append_result = function(b, attrs, body, ctx)
-      main_ctx = ctx
       ctx.on_cancel(function()
         main_cancelled = main_cancelled + 1
-        all_cancelled = all_cancelled and human_ctx.cancelled() and main_ctx.cancelled()
+        cancelled_at_stop = ctx.cancelled()
         ctx.emit({ type = "text_delta", text = "cancelled main delta" })
       end)
       local new_timer = vim.uv.new_timer
@@ -303,22 +282,18 @@ it("suppresses queued deltas, pair repair, trailing markers and callbacks after 
       return { stop_reason = "tool_use", content = { tool("context_retrieve", "uncertain"), tool("sample", "unpaired") } }
     end
     loop.start(buf); wait_done()
-    release(); wait_done()
-    loop.stop(buf); cancel(); wait_done()
+    loop.stop(buf); wait_done()
   end)
   vim.api.nvim_ui_send = send
-  check(human_cancelled == 1)
   check(main_cancelled == 1)
-  check(all_cancelled)
-  check(not resumed)
+  check(cancelled_at_stop)
   check(attention_state == "idle")
   check(timer:is_closing())
   check(vim.b[buf].straps_status == "idle")
   check(vim.b[buf].straps_run_reason == "error")
-  check(family_finished == 2)
   check(calls == 1)
   check(management.has_pending(buf))
-  check(not operation(buf, function() error("must not run") end))
+  check(select(2, loop.can_start(buf)) == "fault")
 end)
 
 it("suppresses response emission and completion writes after consume conflict", function()

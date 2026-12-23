@@ -153,7 +153,6 @@ function M.register_spawn()
       type = "object",
       properties = {
         task = { type = "string", description = "Complete, self-contained instructions for the subagent." },
-        delegation = require("straps.contextual_children").delegation_schema(),
         system = { type = "string", description = "Extra standing instructions for the child." },
         provider = { type = "string", enum = require("straps.provider").provider_names(), description = "Provider for the child (default: this session's provider/global default)." },
         tools = {
@@ -181,7 +180,7 @@ function M.register_spawn()
       required = { "task" },
     },
     source = [==[
-local function spawn(input, ctx, transaction, prepare_route)
+local function spawn(input, ctx, prepare_route)
   local task = input.task
   if type(task) ~= "string" or task == "" then
     error("spawn: task must be a non-empty string", 0)
@@ -300,7 +299,7 @@ local function spawn(input, ctx, transaction, prepare_route)
   }
   local reports = require("straps.call_report")
   local record = reports.prepare(ctx.bufnr, input.report_calls)
-  local child = transaction and transaction.construct(child_options) or state.new_session(child_options)
+  local child = state.new_session(child_options)
   vim.b[child].straps_spawn_depth = depth + 1
   -- Timeout is stored for spawn_wait to enforce (spawn itself returns at once).
   -- Stamp the start time too, so the deadline measures the child's real
@@ -372,7 +371,6 @@ local function spawn(input, ctx, transaction, prepare_route)
   local parent_label = require("straps.ui").session_label(ctx.bufnr)
   state.append_text(child, state.agent_message(parent_label, ctx.bufnr, header))
 
-  if transaction then transaction.attach(child) end
   if prepare_route then prepare_route(child) end
   if record then reports.bind(child, record) end
   loop.start(child, { source = "agent", call_report = record })
@@ -416,9 +414,7 @@ return function(input, ctx, prepare_route)
   if input.max_turns ~= nil then
     error("spawn: max_turns is not supported; set config.max_turns instead", 0)
   end
-  return require("straps.contextual_children").spawn(input, ctx, function(options, context, transaction)
-    return spawn(vim.deepcopy(options), context, transaction, prepare_route)
-  end)
+  return spawn(vim.deepcopy(input), ctx, prepare_route)
 end
 ]==],
   })
@@ -754,7 +750,7 @@ end
       .. " to let it through), and, when you are idle and wake is true, it"
       .. " STARTS your run so you can act on it, except for blocked, which never"
       .. " starts your run. blocked fires when the session starts waiting on the"
-      .. " user for a permission, consent or question answer (only for prompts"
+      .. " user for a permission or question answer (only for prompts"
       .. " that go through straps.attention). A watch fires once, on its first"
       .. " matching event, and is then removed with all its events, so a"
       .. " blocked event also ends a run_end watch; call watch_agent again to"
@@ -1100,7 +1096,7 @@ end
     kind = "hook",
     doc = "Called as (ctx, reason) when an agent run ends (normally, on error,"
       .. " or after cancellation). reason is the ending the loop named:"
-      .. " \"ok\", \"cancelled\", \"max_turns\", \"stalled\", \"blank\", or"
+      .. " \"ok\", \"cancelled\", \"max_turns\", \"stalled\", \"blank\", \"unverified\", or"
       .. " \"error\". This base entry is a no-op; redefine it for teardown, or"
       .. " ADD a subscriber (hook.on_run_end.<suffix>, see the fan-out"
       .. " convention) to leave it in place — hook.on_run_end.notify_parent is"
@@ -1481,7 +1477,7 @@ end
       .. " final answer, then the indices of unfinished entries (skipped and replaced ones excluded) to pass as"
       .. " entries, for example"
       .. " with a stronger model. Parameters: model (required) — the provider's model id for every worker;"
-      .. " provider, effort, tools, delegation, timeout_ms (optional) — passed to each spawn; instruction"
+      .. " provider, effort, tools, timeout_ms (optional) — passed to each spawn; instruction"
       .. " (optional) — shared context put before every entry's task; allow (optional, default {\"edit\"})"
       .. " — the workers' grants, as in spawn; entries (optional) — 1-based indices into the findings list"
       .. " to run, default all; they run in findings-list order whatever order entries lists them in.",
@@ -1500,7 +1496,6 @@ end
           description = "Grant these permission categories or tool names to every worker (default {\"edit\"}).",
         },
         tools = { type = "array", items = { type = "string" }, description = "Restrict every worker to these tool names." },
-        delegation = require("straps.contextual_children").delegation_schema(),
         entries = { type = "array", items = { type = "integer" },
           description = "1-based indices into the findings list to run (default all)." },
         timeout_ms = { type = "integer", description = "Wall-clock cap per worker in milliseconds (default 600000)." },
@@ -1619,8 +1614,7 @@ return function(input, ctx)
     local task = ("%sLocation: %s:%d\nTask: %s"):format(head, path_of(entry.bufnr), lnum, entry.text)
     local out = tostring(registry.call("tool.spawn", {
       task = task, model = input.model, provider = input.provider, effort = input.effort,
-      allow = input.allow or { "edit" }, tools = input.tools, delegation = input.delegation,
-      timeout_ms = input.timeout_ms,
+      allow = input.allow or { "edit" }, tools = input.tools, timeout_ms = input.timeout_ms,
     }, c))
     local child = tonumber(out:match("subagent started — buffer (%d+)"))
     if not child then return settle(entry, "not started", out) end

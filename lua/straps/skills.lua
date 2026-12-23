@@ -41,7 +41,7 @@ Hook catalog
 - hook.on_turn_start(ctx, turn). Fan-out. Runs at the top of every turn, before the transcript is parsed, so a block
   it appends belongs to that turn. The default does nothing.
 - hook.on_run_start(ctx). Fan-out. The default posts the multiplayer notice when other agents are running.
-- hook.on_run_end(ctx, reason). Fan-out; reason is "ok", "cancelled", "max_turns", "stalled", "blank" or "error". The
+- hook.on_run_end(ctx, reason). Fan-out; reason is "ok", "cancelled", "max_turns", "stalled", "blank", "unverified" or "error". The
   default does nothing. The builtin subscriber hook.on_run_end.notify_parent tells a parent its subagent finished.
 - hook.on_file_result(name, files, ctx). Fan-out. Observes successful read_file and glob results; return values have
   no effect. No default.
@@ -64,7 +64,7 @@ Straps fires these User autocmds; each callback receives the listed fields in ar
 - StrapsRunStart {bufnr}. A run started.
 - StrapsRunEnd {bufnr, reason, turns, cancelled}. A run ended.
 - StrapsStatusChanged {bufnr, status}. The session status changed to running or idle.
-- StrapsBlocked {bufnr, kind}. The session started waiting on the user; kind is permission, consent or question.
+- StrapsBlocked {bufnr, kind}. The session started waiting on the user; kind is permission or question.
 - StrapsUnblocked {bufnr}. The session stopped waiting on the user.
 - StrapsSessionClosed {bufnr}. The session buffer was unloaded or wiped and stayed so.
 - StrapsFanout {bufnr, index, status, child}. A fanout entry changed status. An entry whose worker spawns fires started
@@ -73,7 +73,7 @@ Straps fires these User autocmds; each callback receives the listed fields in ar
   tool.fanout fires it, so redefining tool.fanout silences it.
 
 Straps fires the run events and StrapsSessionClosed directly, so redefining a hook does not silence them. StrapsBlocked
-fires when attention.wait, which the built-in permission, consent and question prompts call, records a wait while none
+fires when attention.wait, which the built-in permission and question prompts call, records a wait while none
 is open; StrapsUnblocked fires when the last wait is released, or when the run ends or the buffer unloads with a wait
 open. A replacement hook.confirm or question UI that skips attention.wait fires neither.
 

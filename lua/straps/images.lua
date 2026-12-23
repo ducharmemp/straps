@@ -44,6 +44,10 @@ local function revoke(buf, item)
   if item.cancel then pcall(item.cancel); item.cancel = nil end
 end
 
+function M.pending(buf)
+  return pending[buf] ~= nil
+end
+
 function M.cancel(buf)
   revoke(buf, pending[buf])
 end
@@ -67,32 +71,19 @@ local function tail(request)
   return part and part.type == "text" and part.text
 end
 
-local function stamp(buf)
-  return require("straps.authorization").execution_stamp(buf)
-end
-
 local function checked_target(item)
   local ok, current = pcall(item.guard)
   return ok and current == true
 end
 
-local function live(buf, item)
+local function current(buf, item)
   return pending[buf] == item and api.nvim_get_current_buf() == buf and api.nvim_buf_is_loaded(buf) and api.nvim_buf_get_name(buf) == item.name
     and api.nvim_buf_get_changedtick(buf) == item.tick and vim.deep_equal(destination(buf), item.dest)
     and (not item.guard or checked_target(item))
 end
 
-local function contextual()
-  return require("straps.contextual_human").installed() or require("straps.loop").contextual_enabled()
-end
-
-local function current(buf, item)
-  return not contextual() and live(buf, item) and vim.deep_equal(stamp(buf), item.stamp)
-end
-
 local function submit(buf, source, capture)
   local loop = require("straps.loop")
-  if contextual() or stamp(buf) then return warn("PNG submission unavailable in contextual mode") end
   if registry.active_scope() or registry.any_tool_executing() then return warn("PNG selection requires a human command") end
   if buf ~= api.nvim_get_current_buf() or not vim.b[buf].straps_session or loop.running(buf) then return warn("select an idle session buffer") end
   M.cancel(buf)
@@ -102,7 +93,7 @@ local function submit(buf, source, capture)
   end
   local dest, reason = destination(buf)
   if not dest then return warn(reason or "unsupported PNG destination") end
-  local item = { name = api.nvim_buf_get_name(buf), tick = api.nvim_buf_get_changedtick(buf), stamp = stamp(buf), dest = dest }
+  local item = { name = api.nvim_buf_get_name(buf), tick = api.nvim_buf_get_changedtick(buf), dest = dest }
   pending[buf] = item
   vim.defer_fn(function() revoke(buf, item) end, 120000)
   local function refuse(message)

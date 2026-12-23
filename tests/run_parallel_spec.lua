@@ -108,6 +108,26 @@ it("resolves the caller on cancel and marks unfinished bodies cancelled", functi
   assert.same({ { ok = true, value = "quick" }, { ok = false, value = "run cancelled" } }, results)
 end)
 
+it("lets a body run bodies of its own only when nested is set", function()
+  local plain, nested
+  wait_done(run(function(_, ctx)
+    plain = ctx.run_parallel({ function(c) return type(c.run_parallel) end })
+    nested = ctx.run_parallel({
+      function(c)
+        local inner = c.run_parallel({
+          function(i) sleep(i, 20); return "a" end,
+          function(i) sleep(i, 5); return type(i.run_parallel) end,
+        })
+        return inner[1].value .. inner[2].value
+      end,
+      function() return "b" end,
+    }, { nested = true })
+    return "ok"
+  end))
+  assert.equals("nil", plain[1].value)
+  assert.same({ "anil", "b" }, { nested[1].value, nested[2].value })
+end)
+
 it("starts no body on a cancelled run", function()
   local started, results = 0, nil
   local parent = run(function(_, ctx)

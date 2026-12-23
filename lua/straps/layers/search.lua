@@ -19,6 +19,7 @@ function M.register()
       .. " Uses Neovim glob() semantics: * matches within a path component, **"
       .. " matches recursively, ? matches one character, [abc] matches a set,"
       .. " {a,b} matches either alternative (an unbalanced { is an error)."
+      .. " A pattern that contains a backtick is refused, because Vim runs the text between backticks as a command."
       .. " During a run, runs in a separate Neovim process and stops after 30 s."
       .. " Parameters: pattern (required) — e.g. 'lua/**/*.lua'.",
     input_schema = {
@@ -32,6 +33,9 @@ function M.register()
 return function(input, ctx)
   if type(input.pattern) ~= "string" or input.pattern == "" then
     error("glob: pattern must be a non-empty string", 0)
+  end
+  if input.pattern:find("`", 1, true) then
+    error("glob: the pattern must not contain a backtick, because Vim runs the text between backticks as a command", 0)
   end
   local cwd = vim.fn.getcwd()
   local ok, matches
@@ -472,18 +476,22 @@ end
     doc = "Substitute text across the CURRENT findings list — the set the grep"
       .. " tool populates for THIS session — as a single native multi-file edit."
       .. " Puts the pattern in the search register and runs"
-      .. " `smagic##<replacement>#<flags> | update` (the delimiter is the first of " .. delimiters .. " absent"
+      .. " `smagic##<replacement>#<flags>` (the delimiter is the first of " .. delimiters .. " absent"
       .. " from the replacement) on the line of every"
       .. " entry (as :ldo/:cdo would, but without moving any window or the jumplist),"
       .. " editing each file THROUGH its buffer so the changes enter each"
       .. " file's native undo history (revert with `u`, `:earlier`, or undotree in"
-      .. " that buffer). Populate the list with the grep tool first; an"
+      .. " that buffer), then writes each changed file once. Populate the list with the grep tool first; an"
       .. " empty list returns a message. (Each session has its OWN findings list:"
       .. " a private store mirrored to its window's location list when visible.)"
       .. " It refuses a findings list in which an entry's file buffer was wiped before the call (run grep again). The files load"
       .. " a few at a time between editor updates; a stop during loading, a file that fails to load or is closed"
       .. " meanwhile, or a change to the files or entry texts of the findings list meanwhile refuses the call with"
-      .. " nothing changed. It skips an entry whose buffer name starts with a URI scheme (term://, oil://) or whose"
+      .. " nothing changed. Before the first substitution it checks every file: a file that changed on disk since its"
+      .. " buffer loaded, a file another session wrote since this session read it, or a file whose encoding cannot"
+      .. " represent the replacement refuses the call and is named. When a write fails, that file and the files not"
+      .. " yet written return to their text before the call, and the error names the files already saved."
+      .. " It skips an entry whose buffer name starts with a URI scheme (term://, oil://) or whose"
       .. " 'buftype' is not empty, and the result reports the number of skipped buffers."
       .. " This is a WRITE tool and prompts for"
       .. " confirmation. Parameters: pattern (required) — a Vim :s search pattern"
@@ -628,36 +636,87 @@ return function(input, ctx)
     end
   end
 
-  -- Snapshot changedtick of each target buffer so we can count what actually
-  -- changed (a substitute bumps changedtick; `update` writing does not).
-  local ticks = {}
-  for _, b in ipairs(bufs) do ticks[b] = vim.api.nvim_buf_get_changedtick(b) end
+  local registry, save = require("straps.registry"), require("straps.buffer_save")
+  local function listing(rows)
+    local shown = vim.list_slice(rows, 1, 20)
+    if #rows > #shown then shown[#shown + 1] = ("... and %d more"):format(#rows - #shown) end
+    return table.concat(shown, "\n")
+  end
+  local conflicts, unencodable = {}, {}
+  for _, b in ipairs(bufs) do
+    local status, why = registry.call("fn.reconcile_buf", b)
+    if status == "reloaded" then
+      conflicts[#conflicts + 1] = paths[b] .. ": changed on disk since its buffer was loaded; the buffer has been reloaded"
+    elseif status == nil then
+      conflicts[#conflicts + 1] = paths[b] .. ": " .. tostring(why)
+    else
+      local seen_ok, writer = registry.call("fn.check_writer", ctx and ctx.bufnr, b)
+      if seen_ok == nil then conflicts[#conflicts + 1] = paths[b] .. ": " .. tostring(writer) end
+    end
+    local char, encoding = save.unconvertible_text(b, replacement)
+    if char then
+      unencodable[#unencodable + 1] = ("%s: encoded in %s, which cannot represent \"%s\""):format(paths[b], encoding, char)
+    end
+  end
+  if #conflicts > 0 then
+    error("bulk_replace: nothing changed; another agent or process edited files in the findings list:\n" .. listing(conflicts)
+      .. "\nre-read these files, run grep again and repeat the call if it still applies", 0)
+  end
+  if #unencodable > 0 then
+    error("bulk_replace: nothing changed; the replacement does not fit the encoding of these files:\n" .. listing(unencodable), 0)
+  end
+
+  local before = {}
+  for _, b in ipairs(bufs) do before[b] = save.snapshot(b) end
+  local function restore_from(first)
+    local kept = {}
+    for i = first, #bufs do
+      local b = bufs[i]
+      if save.changed(b, before[b]) and not save.restore(b, before[b]) then kept[#kept + 1] = paths[b] end
+    end
+    return #kept == 0 and "" or "\nthese buffers could not be restored and keep the unsaved change:\n" .. listing(kept)
+  end
 
   local command = ("smagic%s%s%s%s%s"):format(delim, delim, replacement, delim, flags)
   local saved_pattern, saved_forward, saved_highlight = vim.fn.getreg("/"), vim.v.searchforward, vim.v.hlsearch
   vim.fn.setreg("/", pattern)
-  local called, ok, err = pcall(findings.locations_do, ctx and ctx.bufnr, command .. " | update")
+  local called, ok, err = pcall(findings.locations_do, ctx and ctx.bufnr, command)
   vim.fn.setreg("/", saved_pattern)
   vim.v.searchforward = saved_forward
   vim.v.hlsearch = saved_highlight
   if not called then ok, err = false, ok end
   if not ok then
-    error("bulk_replace: substitution failed: " .. tostring(err), 0)
+    error("bulk_replace: substitution failed: " .. save.error_line(err) .. "; no file was written" .. restore_from(1), 0)
   end
 
-  local changed = 0
   for _, b in ipairs(bufs) do
-    if vim.api.nvim_buf_is_valid(b) then
-      if vim.api.nvim_buf_get_changedtick(b) ~= ticks[b] then
-        changed = changed + 1
+    local char, encoding
+    if save.changed(b, before[b]) then char, encoding = save.unconvertible_change(b, before[b]) end
+    if char then error("bulk_replace: " .. save.unconvertible_message(paths[b], char, encoding) .. restore_from(1), 0) end
+  end
+
+  local saved, notes = {}, {}
+  for i, b in ipairs(bufs) do
+    if save.changed(b, before[b]) then
+      local status, why = registry.call("fn.reconcile_buf", b, { no_reload = true })
+      local written = false
+      if status == "clean" then written, why = save.write(b) end
+      if not written then
+        local rest = restore_from(i)
+        error(("bulk_replace: could not save %s: %s; it and the files after it in the findings list were not changed"):format(paths[b], tostring(why))
+          .. (#saved > 0 and ("\nalready saved with the replacement:\n" .. listing(saved)) or "; no file was written") .. rest, 0)
       end
+      saved[#saved + 1] = paths[b]
+      if why then notes[#notes + 1] = paths[b] .. ": " .. save.autocommand_note(why) end
     end
   end
+  local changed = #saved
 
   return string.format(
     "bulk_replace: applied `%s` with search pattern `%s` across the %s list; %d file%s changed"
     .. " — undo with u in each buffer%s",
     command, pattern, list_kind, changed, changed == 1 and "" or "s", skipped_note)
+    .. (#notes > 0 and "\n" .. listing(notes) or "")
 end
 ]==],
   })

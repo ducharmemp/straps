@@ -40,7 +40,7 @@ Codex model discovery sends the pinned `client_version=1.180.0`. Straps does not
 
 ## Install
 
-To install Straps with fifteen extensions, use [straps-suite](https://github.com/ducharmemp/straps-suite). To install Straps alone with lazy.nvim:
+To install Straps with seventeen extensions, use [straps-suite](https://github.com/ducharmemp/straps-suite). To install Straps alone with lazy.nvim:
 
 ```lua
 {
@@ -120,7 +120,7 @@ Switch with `:StrapsProvider` and `:StrapsModel`. `:help straps-providers` cover
 
 ## Extensions
 
-Straps runs without extensions. [straps-suite](https://github.com/ducharmemp/straps-suite) installs Straps and fifteen extensions and sets them up from one options table:
+Straps runs without extensions. [straps-suite](https://github.com/ducharmemp/straps-suite) installs Straps and seventeen extensions and sets them up from one options table:
 
 | Extension | What it does |
 | --- | --- |
@@ -136,6 +136,8 @@ Straps runs without extensions. [straps-suite](https://github.com/ducharmemp/str
 | [straps-management](https://github.com/ducharmemp/straps-management) | Checks GitHub for newer commits of Straps and the extensions it knows about, and tells you which to update. |
 | [straps-render.nvim](https://github.com/ducharmemp/straps-render.nvim) | Shows headings, bold text, tables and code blocks as formatted Markdown in transcripts, without changing the text you edit. |
 | [straps-eyecandy](https://github.com/ducharmemp/straps-eyecandy) | Adds a home screen, menus, statusline buttons and mouse support, so you need less Vim knowledge to use Straps. |
+| [straps-everything](https://github.com/ducharmemp/straps-everything) | Opens a remote collection, such as a repository's GitHub issues, as a text buffer; `:w` lists the commands and runs them after you approve. |
+| [straps-precedent](https://github.com/ducharmemp/straps-precedent) | The agent finds project conventions, compares implementations and cites exceptions with source locations. |
 | [straps-recipes](https://github.com/ducharmemp/straps-recipes) | Adds a note asking the agent to propose a project tool or skill when it uses the same sequence of three different search or read tools across runs. |
 | [straps-related](https://github.com/ducharmemp/straps-related) | Lists, under each file the agent reads, the files it read or saved together with that file in earlier turns; optional semantic search finds project files by description. |
 | [straps-classifier](https://github.com/ducharmemp/straps-classifier) | Rates agent tool calls with TypeSafe before they run and blocks the ones it rates dangerous; an opt-in mode asks you instead and can add Anthropic or OpenAI as judges (straps-suite turns it on). |

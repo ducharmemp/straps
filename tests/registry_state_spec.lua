@@ -202,6 +202,48 @@ it("restores the classifier before a replacement tool without changing tool orde
   eq(registry.get("tool.early").seq < registry.get("tool.late").seq, true)
   for _, name in ipairs({ "tool.early", "tool.late", "fn.categories", "fn.capability" }) do registry.remove(name) end
 end)
+
+it("add_category lists a category and refuses sessions and bad names", function()
+  assert(not pcall(registry.define, { name = "tool.early", kind = "tool", capability = "weather", source = "return function() end" }))
+  registry.add_category("weather")
+  registry.add_category("weather")
+  registry.add_category("edit")
+  eq(require("straps.extension_policy").grantable(), { "edit", "delete", "exec", "lua", "net", "spawn", "weather" })
+  for _, bad in ipairs({ "", "two words", 'a"b' }) do eq(pcall(registry.add_category, bad), false, vim.inspect(bad)) end
+  local previous = registry.set_active_scope(vim.api.nvim_create_buf(false, true))
+  local ok = pcall(registry.add_category, "scoped")
+  registry.set_active_scope(previous)
+  eq(ok, false, "a session added a category")
+end)
+
+it("a dump restores added categories before the tools that declare them", function()
+  registry.add_category("weather")
+  registry.define({ name = "fn.capability", kind = "fn", source = 'return function() return require("straps.extension_policy").grantable() end' })
+  registry.define({ name = "tool.forecast", kind = "tool", capability = "weather", source = "return function() end" })
+  local dump = registry.dump()
+  registry.remove("tool.forecast")
+  registry.remove("fn.capability")
+  local loaded, policy = package.loaded["straps.registry"], package.loaded["straps.extension_policy"]
+  package.loaded["straps.registry"], package.loaded["straps.extension_policy"] = nil, nil
+  local fresh = require("straps.registry")
+  local ok, err = pcall(assert(load(dump, "dump")))
+  local forecast = fresh.get("tool.forecast")
+  package.loaded["straps.registry"], package.loaded["straps.extension_policy"] = loaded, policy
+  assert(ok, err)
+  eq(forecast.capability, "weather")
+end)
+
+it("add_category works while another session's tool runs", function()
+  local co
+  registry.define({ name = "tool.waits", kind = "tool", capability = "read", source = "return function() coroutine.yield() end" })
+  co = coroutine.create(function() registry.call("tool.waits", {}) end)
+  assert(coroutine.resume(co))
+  eq(registry.any_tool_executing(), true)
+  registry.add_category("during")
+  eq(vim.tbl_contains(require("straps.extension_policy").grantable(), "during"), true)
+  assert(coroutine.resume(co))
+  registry.remove("tool.waits")
+end)
 -- ------------------------------------------------------------------ state
 
 it("new_session: system block + empty trailing user", function()

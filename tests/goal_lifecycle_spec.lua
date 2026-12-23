@@ -342,12 +342,12 @@ describe("goal runs", function()
     check(dispatched == 0)
   end)
 
-  it("stops before dispatch on rollover", function()
-    local prepared = false
-    rollover.prepare = function(_, _, _, _, _, stop) prepared = stop; return false, nil, false, stop end
+  it("passes the active goal to rollover and reviews the next response", function()
+    local prepared
+    rollover.prepare = function(_, _, _, _, _, goal) prepared = goal end
     start()
-    check(prepared and #requests == 0 and #claims == 0)
-    check(reason() == "unverified")
+    check(prepared.text == "Fix the parser")
+    check(reason() == "ok" and #claims == 1)
   end)
 
   it("preserves ordinary runs after a goal", function()

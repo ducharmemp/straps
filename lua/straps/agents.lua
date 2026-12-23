@@ -48,7 +48,8 @@ local function status(buf)
     return phase and phase ~= "" and phase or "running"
   end
   local reason = vim.b[buf].straps_run_reason
-  return ({ ok = "finished", cancelled = "stopped", error = "failed", max_turns = "turn limit", stalled = "stalled", blank = "blank" })[reason] or "idle"
+  return ({ ok = "finished", cancelled = "stopped", error = "failed", max_turns = "turn limit", stalled = "stalled", blank = "blank",
+    truncated = "cut off", refused = "refused" })[reason] or "idle"
 end
 
 local function title(buf)
@@ -366,7 +367,9 @@ function M.key(buf, key)
   if key == "cr" or key == "gcr" then
     if entry.path then
       if vim.fn.filereadable(entry.path) ~= 1 then vim.notify("straps: transcript no longer exists", vim.log.levels.INFO); render(buf); return end
-      if key == "gcr" then entry = { bufnr = require("straps.state").open_session_file(entry.path) }
+      if key == "gcr" then
+        ui().load_registries()
+        entry = { bufnr = require("straps.state").open_session_file(entry.path) }
       else ui().resume_session(entry.path, "none"); return end
     end
     if key == "cr" then ui().show_session(entry.bufnr, "none")

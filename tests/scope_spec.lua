@@ -1202,7 +1202,7 @@ return function(name) if name == "spawn_wait" then _G.straps_parent_waiting = tr
     "parent missing its cancellation note")
 end)
 
-it("a hand-mangled transcript (deleted tool_result) fails loudly, not forever", function()
+it("a hand-mangled transcript (deleted tool_result) is paired in the request and stays unchanged", function()
   allow_all()
   -- Simulate the real API's rejection of an unpaired tool_use: the scripted
   -- provider validates pairing like the server would and raises.
@@ -1242,10 +1242,9 @@ end
   wait_done(bufnr)
 
   local text = buf_text(bufnr)
-  assert(text:find("run error", 1, true), "mangled transcript should end in a visible run error")
-  assert(text:find("unpaired tool_use t9", 1, true),
-    "the API-style explanation should reach the transcript")
-  assert(not loop.running(bufnr), "run must end, not spin")
+  assert(vim.b[bufnr].straps_run_reason == "ok", "the paired request should succeed: " .. text)
+  assert(text:find("clean", 1, true), "the answer should reach the transcript")
+  assert(not text:find("[straps:tool_result]", 1, true), "the transcript should not gain a tool_result")
   -- The buffer stays usable: a trailing user marker is restored.
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local last_marker
@@ -1253,7 +1252,7 @@ end
     if lines[i]:find("%%[straps:", 1, true) == 1 and lines[i] ~= "%%[straps:draft]%%" then last_marker = lines[i]; break end
   end
   assert(last_marker and last_marker:find("user", 1, true),
-    "no trailing user block after the failure")
+    "no trailing user block after the run")
 end)
 
 it("per-buffer max_turns override bounds a run", function()

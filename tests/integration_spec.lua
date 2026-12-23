@@ -359,6 +359,25 @@ do
     straps.config.llamacpp_models = {}
   end))
 
+  it("merge_models: a live context replaces a built-in or discovered one and keeps one the user set", function()
+    local function merged_context(static, live)
+      return ui._merge_models({ static }, { live })[1]
+    end
+    local builtin = { id = "m", context = 1000, default_context = 1000 }
+    local first = merged_context(builtin, { id = "m", context = 2000 })
+    assert(first.context == 2000, "a built-in context was kept: " .. tostring(first.context))
+    local second = merged_context(first, { id = "m", context = 3000 })
+    assert(second.context == 3000, "a discovered context was kept: " .. tostring(second.context))
+    assert(merged_context(builtin, { id = "m" }).context == 1000, "a live entry with no context erased the built-in one")
+    local edited = vim.tbl_extend("force", builtin, { context = 500 })
+    assert(merged_context(edited, { id = "m", context = 2000 }).context == 500, "a context changed at runtime was replaced")
+    assert(merged_context({ id = "m", context = 700 }, { id = "m", context = 2000 }).context == 700,
+      "a context from setup() was replaced")
+    local appended = ui._merge_models({}, { { id = "new", context = 10 } })
+    appended = ui._merge_models(appended, { { id = "new", context = 20 } })
+    assert(appended[1].context == 20, "a live-only model kept its first context: " .. tostring(appended[1].context))
+  end)
+
   it("merge_models: a live llamacpp entry without n_ctx keeps the stored context", function()
     local merged = ui._merge_models({ { id = "gpt-oss", label = "gpt-oss", context = 8192 } }, { { id = "gpt-oss" } }, true)
     assert(merged[1].context == 8192, "a live entry with no context erased the stored one: " .. tostring(merged[1].context))
@@ -439,13 +458,13 @@ end
       end
       assert(persisted and persisted.thinking == "adaptive",
         "discovered model not persisted with its thinking tag")
-      assert(sonnet and sonnet.context == 200000,
+      assert(sonnet and sonnet.context == 1000000,
         "static context metadata was not preserved through merge")
     end)
     straps.config.models = {
-      { id = "claude-opus-4-8", label = "Opus 4.8 — most capable, slowest", thinking = "adaptive", context = 200000 },
-      { id = "claude-sonnet-5", label = "Sonnet 5 — balanced (default)", thinking = "adaptive", context = 200000 },
-      { id = "claude-sonnet-4-6", label = "Sonnet 4.6", thinking = "adaptive", context = 200000 },
+      { id = "claude-opus-4-8", label = "Opus 4.8 — most capable, slowest", thinking = "adaptive", context = 1000000 },
+      { id = "claude-sonnet-5", label = "Sonnet 5 — balanced (default)", thinking = "adaptive", context = 1000000 },
+      { id = "claude-sonnet-4-6", label = "Sonnet 4.6", thinking = "adaptive", context = 1000000 },
       { id = "claude-haiku-4-5-20251001", label = "Haiku 4.5 — fastest, cheapest", thinking = "budget", context = 200000 },
     }
   end)
@@ -699,7 +718,7 @@ it("usage_status: context fill percent and cache rate from vim.b.straps_usage", 
   local sess = state.new_session()
   local prev = vim.api.nvim_get_current_buf()
   vim.api.nvim_set_current_buf(sess)
-  straps.config.model = "claude-sonnet-5"     -- context = 200000
+  straps.config.model = "claude-sonnet-5"     -- context = 1000000
   -- 50000 input of which 40000 was a cache read.
   vim.b[sess].straps_usage = {
     input = 10000, cache_read = 40000, cache_creation = 0,
@@ -707,9 +726,9 @@ it("usage_status: context fill percent and cache rate from vim.b.straps_usage", 
   }
   local out = ui.usage_status()
   vim.api.nvim_set_current_buf(prev)
-  assert(out:find("50.0k/200k", 1, true) or out:find("50k/200k", 1, true),
+  assert(out:find("50.0k/1000k", 1, true) or out:find("50k/1000k", 1, true),
     "context fill missing: " .. out)
-  assert(out:find("(25%)", 1, true), "context percent wrong (want 25%%): " .. out)
+  assert(out:find("(5%)", 1, true), "context percent wrong (want 5%%): " .. out)
   assert(out:find("cache 80%", 1, true), "cache rate wrong (want 80%%): " .. out)
 end)
 
@@ -737,9 +756,57 @@ it("session_winbar includes the usage segment when usage is present", function()
   vim.b[sess].straps_usage = { input_billed = 20000, cache_read = 0 }
   local w = ui.session_winbar()
   vim.api.nvim_set_current_buf(prev)
-  assert(w:find("20k/200k", 1, true) or w:find("20.0k/200k", 1, true),
+  assert(w:find("20k/1000k", 1, true) or w:find("20.0k/1000k", 1, true),
     "winbar should embed the usage segment: " .. w)
   assert(w:find("idle", 1, true), "winbar should still show run status: " .. w)
+end)
+
+it("grep_sessions reports a transcript deleted during the search and keeps the other hits", function()
+  local ui = require("straps.ui")
+  local dir = assert(vim.uv.fs_realpath(vim.fn.fnamemodify(vim.fn.tempname(), ":h"))) .. "/deleted_during_search"
+  vim.fn.mkdir(dir, "p")
+  local gone, kept = dir .. "/a.straps", dir .. "/b.straps"
+  vim.fn.writefile({ "%%[straps:user]%%", "needle one" }, gone)
+  vim.fn.writefile({ "%%[straps:user]%%", "needle two" }, kept)
+  local saved_dir, system, exepath, notify = straps.config.session_dir, vim.system, vim.fn.exepath, vim.notify
+  local notes, count = {}, nil
+  straps.config.session_dir = dir
+  vim.fn.exepath = function(name) return name == "rg" and "/bin/rg" or exepath(name) end
+  vim.system = function(_, _, on_exit)
+    vim.fn.delete(gone)
+    on_exit({ code = 0, stderr = "", stdout = gone .. ":2:1:needle one\n" .. gone .. ":2:4:needle one\n" .. kept .. ":2:1:needle two\n" })
+  end
+  vim.notify = function(message, level) notes[#notes + 1] = { message, level } end
+  ui.grep_sessions("needle", function(n) count = n end)
+  vim.wait(1000, function() return count ~= nil end, 5)
+  straps.config.session_dir, vim.system, vim.fn.exepath, vim.notify = saved_dir, system, exepath, notify
+  assert(count == 1, "matches: " .. tostring(count))
+  local items = vim.fn.getqflist()
+  assert(#items == 1 and vim.api.nvim_buf_get_name(items[1].bufnr) == kept, vim.inspect(items))
+  assert(#notes == 1 and notes[1][2] == vim.log.levels.ERROR and notes[1][1]:find(gone, 1, true), vim.inspect(notes))
+  vim.cmd("cclose")
+end)
+
+it("session_winbar shows `not saved` while b:straps_save_error is set", function()
+  local ui = require("straps.ui")
+  local sess = state.new_session()
+  assert(not ui.session_winbar(sess):find("not saved", 1, true), "shown without a save error")
+  vim.b[sess].straps_save_error = "E212: Can't open file for writing"
+  assert(ui.session_winbar(sess):find("not saved", 1, true), "missing: " .. ui.session_winbar(sess))
+  assert(ui.session_info(sess).save_error == "E212: Can't open file for writing", "session_info lacks the error")
+  vim.b[sess].straps_save_error = nil
+  assert(not ui.session_winbar(sess):find("not saved", 1, true), "still shown after the error cleared")
+end)
+
+it("the built-in Anthropic list has a one-million-token window except for Haiku", function()
+  local child = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "--cmd", "set rtp^=" .. root,
+    "-c", "lua local out = {} for _, m in ipairs(require('straps').config.models) do out[m.id] = { m.context, m.default_context } end io.write(vim.json.encode(out))",
+    "-c", "qa!" }, { text = true }):wait(20000)
+  local sizes = vim.json.decode(child.stdout)
+  for id, context in pairs({ ["claude-opus-4-8"] = 1000000, ["claude-sonnet-5"] = 1000000, ["claude-sonnet-4-6"] = 1000000,
+    ["claude-haiku-4-5-20251001"] = 200000 }) do
+    assert(vim.deep_equal(sizes[id], { context, context }), id .. ": " .. vim.inspect(sizes[id]))
+  end
 end)
 
 -- session_info: the resolved-state accessor the three components are built on.
@@ -779,7 +846,7 @@ it("session_info resolves model/effort/status for a NON-current buffer", functio
   assert(i.overridden == false, "no override should not be flagged as divergent")
   assert(i.status == "idle", "status: " .. tostring(i.status))
   assert(i.usage == nil, "no usage yet")
-  assert(i.context == 200000, "context: " .. tostring(i.context))
+  assert(i.context == 1000000, "context: " .. tostring(i.context))
   assert(i.context_pct == nil, "no usage means no context percent")
 
   -- The components must render that same foreign buffer, not the current one.
@@ -938,14 +1005,14 @@ end)
 it("session_info percentages are pre-rounded integers", function()
   local ui = require("straps.ui")
   local sess = state.new_session()
-  straps.config.model = "claude-sonnet-5"      -- context = 200000
-  -- 49000/200000 = 24.5% -> must round to 25, not truncate to 24.
+  straps.config.model = "claude-sonnet-5"      -- context = 1000000
+  -- 245000/1000000 = 24.5% -> must round to 25, not truncate to 24.
   vim.b[sess].straps_usage = {
-    input = 9000, cache_read = 39000, cache_creation = 0,
-    input_billed = 49000, output = 100,
+    input = 45000, cache_read = 195000, cache_creation = 0,
+    input_billed = 245000, output = 100,
   }
   local i = ui.session_info(sess)
-  assert(i.context_used == 49000, "context_used should be input_billed: " .. tostring(i.context_used))
+  assert(i.context_used == 245000, "context_used should be input_billed: " .. tostring(i.context_used))
   assert(i.context_pct == 25, "24.5% must round to 25, got " .. tostring(i.context_pct))
   assert(i.cache_pct == 80, "cache pct should be 80, got " .. tostring(i.cache_pct))
   assert(math.floor(i.context_pct) == i.context_pct, "context_pct must be an integer")

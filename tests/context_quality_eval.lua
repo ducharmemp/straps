@@ -197,7 +197,7 @@ registry.call = function(name, ...)
   records[#records + 1] = record
   local index = #records
   local ok, result = pcall(function()
-    record.prepared = prepare(args[1], args[2], args[1].context_max_output or settings.max_output_tokens)
+    record.prepared = prepare(args[1], args[2], (args[1].context_max_output or settings.max_output_tokens) + (args[1].context_thinking_tokens or 0))
     phase, active_dispatch = "dispatch", index
     return original_call(name, unpack(args))
   end)
@@ -478,12 +478,12 @@ local function auth_checks()
   for _, url in ipairs({ base .. "/token?next=/v1/messages", base .. "/v1/messages?token=unknown-query-sentinel",
     base .. "/v1/messages#fragment", "https://unknown.invalid/v1/messages" }) do
     local done
-    system({ "curl", "-X", "POST", url, "--data-binary", "@-", "-H", "Authorization: Bearer outgoing-header-sentinel" },
+    system({ vim.fn.exepath("curl"), "-X", "POST", url, "--data-binary", "@-", "-H", "Authorization: Bearer outgoing-header-sentinel" },
       { stdin = "refresh_token=outgoing-refresh-sentinel" }, function() done = true end)
     assert(vim.wait(1000, function() return done end), "unknown transport callback absent")
     assert(attempts[#attempts].kind == "authentication_or_other", "unknown URL classified as generation")
   end
-  assert(not pcall(system, { "curl", "spawn-unknown" }, {}, function() end), "unknown spawn failure accepted")
+  assert(not pcall(system, { vim.fn.exepath("curl"), "spawn-unknown" }, {}, function() end), "unknown spawn failure accepted")
   assert(attempts[#attempts].spawn_failed and #attempts == before + 5, "unknown spawn metadata absent")
   local key_entry, refresh_entry = registry.get("fn.openai_api_key"), registry.get("fn.openai_oauth_refresh")
   registry.define({ name = "fn.openai_api_key", kind = "fn", source = 'return function() return "outgoing-header-sentinel", "oauth" end' })
@@ -720,7 +720,7 @@ if options.mode == "self-test" then
   for _, record in ipairs(records) do
     assert(record.prepared.provider == settings.provider and record.prepared.route == settings.route and record.prepared.model == settings.model)
     assert(record.response.complete == true)
-    if record.isolated then assert(#record.request.tools == 0 and record.prepared.body.max_tokens == settings.summary.max_output_tokens) end
+    if record.isolated then assert(#record.request.tools == 0 and record.prepared.body.max_tokens == record.request.context_max_output + record.request.context_thinking_tokens) end
   end
   for _, case in ipairs(corpus.cases) do
     assert(score(vim.json.encode(case.expected), case, 0, true).pass)

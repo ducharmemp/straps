@@ -28,24 +28,59 @@ function M.ask(input, ctx)
     end
   end
   local attention = require("straps.attention")
+  local relay = require("straps.relay")
+  local review = { question }
+  if type(input.content) == "string" then review[#review + 1] = input.content end
+  for i, label in ipairs(options) do
+    if previews[i] then review[#review + 1] = ("%d. %s\n%s"):format(i, label, previews[i].text) end
+  end
+  local function prompt(choices, accept)
+    return relay.prompt(ctx, { kind = "question", text = table.concat(review, "\n\n"), choices = choices, free = true }, accept)
+  end
   local function free_text(prefix)
+    local close, scratch
     local release = attention.wait(ctx, "question")
     local resolved = false
     local ok_wait, typed = pcall(ctx.await, function(resolve)
       local function finish(v)
-        if resolved then return end
+        if resolved then return false end
         resolved = true
+        if close then close(v) end
         release()
         if type(v) == "string" and v ~= "" and not cancelled() then
           resolve(v)
         else
           resolve(nil)
         end
+        return true
       end
       if type(ctx.on_cancel) == "function" then ctx.on_cancel(function() finish(nil) end) end
-      if not resolved then vim.ui.input({ prompt = question .. " " }, function(text) finish(text) end) end
+      if resolved then return end
+      if not relay.active() then return vim.ui.input({ prompt = question .. " " }, finish) end
+      close = prompt({}, function(_, text) return finish(text) end)
+      if resolved then return end
+      scratch = vim.api.nvim_create_buf(false, true)
+      vim.bo[scratch].bufhidden = "wipe"
+      local lines = vim.split(question, "\n", { plain = true })
+      lines[#lines + 1] = ""
+      vim.api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
+      vim.api.nvim_create_autocmd("BufWipeout", { buffer = scratch, once = true, callback = function() finish(nil) end })
+      local win = vim.api.nvim_open_win(scratch, true, { split = "below", height = math.min(#lines + 1, 10) })
+      vim.wo[win].winbar = "ask_user: type below the question, Enter submits, Esc dismisses"
+      vim.api.nvim_win_set_cursor(win, { #lines, 0 })
+      local opts = { buffer = scratch, nowait = true }
+      vim.keymap.set({ "n", "i" }, "<CR>", function()
+        finish(table.concat(vim.api.nvim_buf_get_lines(scratch, #lines - 1, -1, false), "\n"))
+      end, opts)
+      vim.keymap.set({ "n", "i" }, "<Esc>", function() finish(nil) end, opts)
+      vim.cmd.startinsert()
     end)
     resolved = true
+    if close then close(typed) end
+    if scratch then
+      if vim.api.nvim_get_current_buf() == scratch then vim.cmd.stopinsert() end
+      pcall(vim.api.nvim_buf_delete, scratch, { force = true })
+    end
     release()
     if not ok_wait then error(typed, 0) end
     if typed == nil or typed == "" then
@@ -65,7 +100,9 @@ function M.ask(input, ctx)
       vim.wo[content_win].winbar = "ask_user question and content"
     end
     local ok, result = pcall(free_text, "")
-    if content_win then pcall(vim.api.nvim_win_close, content_win, true) end
+    if content_win and vim.api.nvim_win_is_valid(content_win) and vim.api.nvim_win_get_buf(content_win) == content_buf then
+      pcall(vim.api.nvim_win_close, content_win, true)
+    end
     if content_buf then pcall(vim.api.nvim_buf_delete, content_buf, { force = true }) end
     if not ok then error(result, 0) end
     return result
@@ -202,6 +239,8 @@ function M.ask(input, ctx)
     end
   end)
   local function restore()
+    local focus = vim.api.nvim_get_current_win()
+    local return_focus = (focus == win and vim.api.nvim_get_current_buf() == bufnr) or vim.tbl_contains(bufs, vim.api.nvim_get_current_buf())
     pcall(vim.api.nvim_buf_clear_namespace, bufnr, ns, 0, -1)
     for _, lhs in ipairs(keys) do pcall(vim.keymap.del, "n", lhs, { buffer = bufnr }) end
     if vim.api.nvim_buf_is_valid(bufnr) then
@@ -209,18 +248,23 @@ function M.ask(input, ctx)
         for _, m in pairs(saved) do pcall(vim.fn.mapset, "n", false, m) end
       end)
     end
-    for _, w in ipairs(wins) do pcall(vim.api.nvim_win_close, w, true) end
+    for _, w in ipairs(wins) do
+      local b = vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w)
+      if (w == win and b == bufnr) or vim.tbl_contains(bufs, b) then pcall(vim.api.nvim_win_close, w, true) end
+    end
     for _, b in ipairs(bufs) do pcall(vim.api.nvim_buf_delete, b, { force = true }) end
-    if vim.api.nvim_win_is_valid(user_win) then pcall(vim.api.nvim_set_current_win, user_win) end
+    if return_focus and vim.api.nvim_win_is_valid(user_win) then pcall(vim.api.nvim_set_current_win, user_win) end
   end
   local release = function() end
-  local resolved = false
+  local resolved, close = false, nil
   local ok_wait, res = pcall(ctx.await, function(resolve)
     local function finish(v)
-      if resolved then return end
+      if resolved then return false end
       resolved = true
+      if close then close(options[v.idx] or v.text) end
       release()
       resolve(v)
+      return true
     end
     local function map(lhs, fn)
       vim.keymap.set("n", lhs, function()
@@ -248,15 +292,20 @@ function M.ask(input, ctx)
       finish({ dismissed = true })
     elseif not resolved then
       release = attention.wait(ctx, "question")
+      if not resolved then
+        close = prompt(options, function(index, text) return finish({ idx = index, text = text }) end)
+      end
     end
   end)
   resolved = true
+  if close then close(type(res) == "table" and (options[res.idx] or res.text) or nil) end
   release()
   restore()
   if not ok_wait then error(res, 0) end
   if type(res) ~= "table" or res.dismissed then
     return "user dismissed the question without choosing — proceed on your best judgment or ask differently"
   end
+  if res.text then return "user answered (free text): " .. res.text end
   if res.other then return free_text(" (free text)") end
   return string.format("user chose option %d: %s", res.idx, options[res.idx])
 end

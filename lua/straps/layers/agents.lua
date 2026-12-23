@@ -369,11 +369,12 @@ local function spawn(input, ctx, prepare_route)
     header = input.system .. "\n\n" .. task
   end
   local parent_label = require("straps.ui").session_label(ctx.bufnr)
-  state.append_text(child, state.agent_message(parent_label, ctx.bufnr, header))
+  local message = state.agent_message(parent_label, ctx.bufnr, header)
+  state.append_text(child, message)
 
   if prepare_route then prepare_route(child) end
   if record then reports.bind(child, record) end
-  loop.start(child, { source = "agent", call_report = record })
+  loop.start(child, { source = "agent", submitted = message, call_report = record })
   -- If the parent run is cancelled before the matching spawn_wait, nothing
   -- else would stop this child; register a cancel handler so it is not
   -- orphaned (delegation.wait, used by spawn_wait and fanout, installs its own
@@ -487,8 +488,16 @@ return function(input, ctx)
       still[#still + 1] = r.child
       out[#out + 1] = ("## subagent (buffer %d) — still running\ntask: %s\ntranscript: %s"):format(r.child, task, r.where)
     else
+      local record = require("straps.call_report").lookup(ctx.bufnr, r.child)
+      local reason, stopped
+      if record then
+        reason, stopped = record.reason, record.stopped
+      else
+        pcall(function() reason, stopped = vim.b[r.child].straps_run_reason, vim.b[r.child].straps_run_stopped end)
+      end
+      local status = r.status == "finished" and reason and require("straps.call_report").ending(reason, stopped) or r.status
       out[#out + 1] = ("## subagent (buffer %d) — %s\ntask: %s\ntranscript: %s\n\n%s")
-        :format(r.child, r.status, task, r.where, r.answer ~= "" and r.answer or "(no final answer text)")
+        :format(r.child, status, task, r.where, r.answer ~= "" and r.answer or "(no final answer text)")
     end
     if r.report then summaries[#summaries + 1] = ("## buffer %d\n%s\n"):format(r.child, r.report) end
   end
@@ -1096,8 +1105,8 @@ end
     kind = "hook",
     doc = "Called as (ctx, reason) when an agent run ends (normally, on error,"
       .. " or after cancellation). reason is the ending the loop named:"
-      .. " \"ok\", \"cancelled\", \"max_turns\", \"stalled\", \"blank\", \"unverified\", or"
-      .. " \"error\". This base entry is a no-op; redefine it for teardown, or"
+      .. " \"ok\", \"cancelled\", \"max_turns\", \"stalled\", \"blank\", \"truncated\","
+      .. " \"refused\", \"unverified\", or \"error\". This base entry is a no-op; redefine it for teardown, or"
       .. " ADD a subscriber (hook.on_run_end.<suffix>, see the fan-out"
       .. " convention) to leave it in place — hook.on_run_end.notify_parent is"
       .. " the builtin subscriber that tells a parent its subagent finished.",
@@ -1190,6 +1199,7 @@ return function(bufnr, text, opts)
       if loop.steer(bufnr, text, quiet) then return end
       local state = require("straps.state")
       if source == "user" then require("straps.provenance").append(bufnr, text) else state.append(bufnr, "user", nil, text) end
+      if source == "user" or source == "agent" then require("straps.relay").message(bufnr, source, text) end
       state.ensure_trailing_user(bufnr)
     end)
   end)
@@ -1204,24 +1214,18 @@ end
     name = "fn.spawn_notice",
     kind = "fn",
     doc = "The BODY of the notice hook.on_run_end.notify_parent delivers to a"
-      .. " parent when its subagent finishes. Called as (child, reason) ->"
-      .. " string; the child's one-line task is read from b:straps_task. The"
+      .. " parent when its subagent finishes. Called as (child, reason, stopped)"
+      .. " -> string; stopped is false from the hook, which sends no notice for"
+      .. " a stopped run; the child's one-line task is read from b:straps_task. The"
       .. " caller owns the '[straps] subagent buffer N: ' prefix (spawn_wait"
       .. " matches it to drop notices for children it already collected), so a"
       .. " redefinition here cannot break that dedupe. Return the empty string"
       .. " to silence the notice.",
     source = [==[
-return function(child, reason)
+return function(child, reason, stopped)
   -- Never "finished" for a truncated ending: a parent that trusts a partial
   -- answer is worse off than one told the child stopped short.
-  local outcome = ({
-    ok = "finished",
-    error = "crashed",
-    max_turns = "hit its turn limit",
-    stalled = "stopped without producing an answer",
-    blank = "stopped without producing an answer",
-    cancelled = "was cancelled by its provider",
-  })[tostring(reason)] or ("ended (" .. tostring(reason) .. ")")
+  local outcome = require("straps.call_report").ending(reason, stopped)
   local task
   pcall(function() task = vim.b[child].straps_task end)
   local parts = { outcome }
@@ -1294,7 +1298,7 @@ return function(ctx, reason)
   if record and record.claimed and reports.matches(record, ctx) then return end
 
   local registry = require("straps.registry")
-  local ok_body, body = pcall(registry.try_call, "fn.spawn_notice", child, reason)
+  local ok_body, body = pcall(registry.try_call, "fn.spawn_notice", child, reason, false)
   if not ok_body or type(body) ~= "string" or body == "" then return end
   -- The prefix is OURS, not fn.spawn_notice's: spawn_wait matches it verbatim
   -- to drop notices for children it collected, so a redefined body cannot

@@ -224,6 +224,16 @@ describe("one-shot native PNG transport", function()
     check(not pcall(attempt))
     check(claims == 2)
   end)
+  it("accepts an image in a request over 200000 bytes for each model with a 1M window", function()
+    local function attach(model)
+      local dest = { provider = "anthropic", route = "api-key", model = model }
+      local payload = vim.json.encode({ model = model, system = string.rep("x", 300000), messages = req.messages })
+      local budget_ctx = { bufnr = buf, model_entry = provider.model_entry("anthropic", model, straps.config) }
+      return pcall(require("straps.image_wire").attach, {}, payload, dest, 100, budget_ctx, meta, function() return png end)
+    end
+    for _, model in ipairs({ "claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-4-6" }) do check(attach(model)) end
+    check(not attach("claude-haiku-4-5-20251001"))
+  end)
   it("qualifies gpt-5-mini for API-key Responses without inheriting it on Codex", function()
     straps.config.provider, straps.config.openai_model = "openai", "gpt-5-mini"
     check(provider.image_destination(buf) ~= nil)

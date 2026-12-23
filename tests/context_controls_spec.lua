@@ -380,3 +380,40 @@ it("counts the evidence prompt that every request carries", function()
     check(base ~= nil and prompt ~= nil and base < prompt)
   end
 end)
+for _, mode in ipairs({ "mechanical", "summary" }) do
+  it("never archives an answer of the user or its question in mode " .. mode, function()
+    straps.config.context_management.mode = mode
+    local words = ("Do not push anything. "):rep(200)
+    for i, case in ipairs({
+      { "ask_user", "user answered: " .. words, true },
+      { "ask_app", vim.json.encode({ text = words, note = "not quoted" }), true },
+      { "ask_app", vim.json.encode({ text = words, reply_to = "q" }), true },
+      { "read_file", "user answered: " .. words, false },
+    }) do
+      local b, c = fixture()
+      state.append(b, "tool_use", { id = "q", name = case[1] }, '{"question":"Push now?"}')
+      state.append(b, "tool_result", { id = "q" }, case[2])
+      for turn = 5, 7 do
+        state.append(b, "user", nil, "more")
+        state.append(b, "assistant", nil, "claim " .. turn)
+      end
+      local blocks, answer = state.list_blocks(b), nil
+      for n, block in ipairs(blocks) do if block.kind == "tool_result" and block.attrs.id == "q" then answer = n end end
+      local offered = { answer = false, question = false, others = 0 }
+      registry.define({ name = "fn.context_plan", kind = "fn", doc = "test",
+        source = [[return function(input)
+          _G.offered_to_plan = input.eligible
+          return { version = 1, snapshot_id = input.snapshot_id, selections = {} }
+        end]] })
+      preview(b, c, { generate = true })
+      for _, item in ipairs(_G.offered_to_plan) do
+        if item.first_block <= answer and item.last_block >= answer then offered.answer = true
+        elseif item.first_block <= answer - 1 and item.last_block >= answer - 1 then offered.question = true
+        else offered.others = offered.others + 1 end
+      end
+      assert.equals(not case[3], offered.answer, "case " .. i)
+      assert.is_false(offered.question)
+      assert.is_true(offered.others > 0)
+    end
+  end)
+end

@@ -5,7 +5,7 @@ local provenance = require("straps.provenance")
 local providers = require("straps.provider")
 
 local instruction = [[Write a historical handoff for the next session from the conversation above. Preserve the user's goal and corrections, decisions and constraints, exact paths and identifiers, completed work, evidence, failures, and outstanding tasks. Distinguish submitted requests from agent claims, tool results and harness notices. Report uncertainty. Do not continue the task or use tools. Return only the handoff text.]]
-local cue = "[straps] Continue the submitted task using the historical handoff above."
+local cue = "[straps] Continue the current work using the historical handoff above."
 
 local function positive(n)
   return type(n) == "number" and n > 0 and n < math.huge and n or nil
@@ -128,7 +128,7 @@ local function handoff(response)
   return text
 end
 
-local function successor(bufnr, snap, humans, text)
+local function successor(bufnr, snap, humans, text, goal)
   local blocks = state.list_blocks(bufnr)
   local lines = {}
   if blocks[1] and blocks[1].kind == "system" then lines = vim.list_slice(snap.lines, blocks[1].marker_lnum, blocks[1].last_lnum) end
@@ -137,14 +137,21 @@ local function successor(bufnr, snap, humans, text)
     for _, line in ipairs(vim.split(value, "\n", { plain = true })) do lines[#lines + 1] = state.escape_line(line) end
   end
   append("user", "[straps] Predecessor session path: " .. vim.json.encode(snap.path))
-  vim.list_extend(lines, provenance.user_lines(humans.original, true))
-  lines[#lines + 1] = ""
-  if humans.distinct then
+  if humans.original then
+    vim.list_extend(lines, provenance.user_lines(humans.original, true))
+    lines[#lines + 1] = ""
+  end
+  if humans.latest and (not humans.original or humans.distinct) then
     vim.list_extend(lines, provenance.user_lines(humans.latest, false))
     lines[#lines + 1] = ""
   end
   append("assistant", "Historical handoff:\n" .. text)
-  append("user", cue)
+  if goal then
+    append("user", "[straps] Continue the active goal using the historical handoff above.\n" .. goal.text)
+    if goal.feedback then append("user", goal.feedback) end
+  else
+    append("user", cue)
+  end
   return lines
 end
 
@@ -152,7 +159,8 @@ local function parse_candidate(lines, humans)
   local scratch = vim.api.nvim_create_buf(false, true)
   local ok, parsed = pcall(function()
     vim.api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
-    local actual = provenance.get(scratch)
+    local actual, reason = provenance.get(scratch)
+    assert(not reason, reason)
     assert(actual.original == humans.original and actual.latest == humans.latest, "rollover: successor human messages changed")
     return state.parse(scratch)
   end)
@@ -161,7 +169,7 @@ local function parse_candidate(lines, humans)
   return parsed
 end
 
-function M.prepare(bufnr, ctx, req, validate, replay_bytes, stop_before_rollover, snapshot)
+function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
   if not M.eligible(bufnr) then return end
   local cfg = require("straps").config
   local isolated = setmetatable({ context_isolated = true, context_summary = true, emit = function() end }, { __index = ctx })
@@ -177,7 +185,6 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, stop_before_rollover
   local replay = replay_bytes and ordinary.replay_route and replay_bytes(ordinary) or 0
   local tokens, limit = account(ordinary, cfg, replay, observations[bufnr])
   if tokens < limit * M.THRESHOLD then return end
-  if stop_before_rollover then return false, nil, false, true end
   if (state.draft_text(bufnr) or "") ~= "" then
     assert(tokens <= limit, "rollover: submit or clear the draft before continuing")
     return
@@ -186,7 +193,6 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, stop_before_rollover
   local snap = assert(store.capture(bufnr))
   local humans, reason = provenance.get(bufnr)
   if reason then error("rollover: " .. reason, 0) end
-  assert(humans.original and humans.latest, "rollover: missing original submitted human message")
   local expected = vim.deepcopy(route(ordinary))
   local function checked(request, bytes, previous)
     local prepared = prepare(request)
@@ -219,7 +225,7 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, stop_before_rollover
     assert(vim.deep_equal(current, snap), "rollover: source changed during summary")
     return nil, nil, true
   end
-  local lines = successor(bufnr, snap, humans, text)
+  local lines = successor(bufnr, snap, humans, text, goal)
   local parsed = parse_candidate(lines, humans)
   assert(parsed.system == state.parse(bufnr).system, "rollover: successor system changed")
   local candidate = vim.tbl_extend("force", {}, req, { messages = parsed.messages })

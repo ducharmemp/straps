@@ -44,6 +44,16 @@ it("switches the same buffer, preserves draft, freezes original, and writes succ
   assert.are.equal("unsent", state.draft_text(buf))
   assert.truthy(table.concat(state.transcript_lines(buf), "\n"):find("later", 1, true))
 end)
+it("does not overwrite a successor that another process changed after the switch", function()
+  local next_path = assert(store.commit(buf, snap, lines, valid))
+  vim.fn.writefile({"external"}, next_path)
+  local notify = vim.notify
+  vim.notify = function() end
+  state.append(buf, "assistant", nil, "later")
+  vim.notify = notify
+  assert.are.equal("external\n", disk(next_path))
+  assert.truthy(vim.b[buf].straps_save_error)
+end)
 it("preserves pin and trusted tools with independent revisions", function()
   local id = state.codex_session_id(buf)
   assert(state.set_session_pin(buf, "openai", "test-model", {id = "test-model"}))

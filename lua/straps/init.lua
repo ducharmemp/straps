@@ -188,10 +188,11 @@ M.config = {
   -- -> GET /v1/models) and merges the account's real catalog over this list,
   -- keeping these curated labels/tags on top.
   models = {
-    { id = "claude-opus-4-8", label = "Opus 4.8 — most capable, slowest", thinking = "adaptive", context = 200000, max_output = 128000 },
-    { id = "claude-sonnet-5", label = "Sonnet 5 — balanced (default)", thinking = "adaptive", context = 200000, max_output = 128000 },
-    { id = "claude-sonnet-4-6", label = "Sonnet 4.6", thinking = "adaptive", context = 200000, max_output = 128000 },
-    { id = "claude-haiku-4-5-20251001", label = "Haiku 4.5 — fastest, cheapest", thinking = "budget", context = 200000, max_output = 64000 },
+    { id = "claude-opus-4-8", label = "Opus 4.8 — most capable, slowest", thinking = "adaptive", context = 1000000, default_context = 1000000, max_output = 128000 },
+    { id = "claude-sonnet-5-6", label = "Sonnet 5.6", thinking = "adaptive", context = 1000000, default_context = 1000000, max_output = 128000 },
+    { id = "claude-sonnet-5", label = "Sonnet 5 — balanced (default)", thinking = "adaptive", context = 1000000, default_context = 1000000, max_output = 128000 },
+    { id = "claude-sonnet-4-6", label = "Sonnet 4.6", thinking = "adaptive", context = 1000000, default_context = 1000000, max_output = 128000 },
+    { id = "claude-haiku-4-5-20251001", label = "Haiku 4.5 — fastest, cheapest", thinking = "budget", context = 200000, default_context = 200000, max_output = 64000 },
   },
   -- OpenAI model picker seed/cache, kept separate from Anthropic `models` so
   -- switching providers never shows or reuses the other provider's stale ids.
@@ -281,7 +282,7 @@ local function write_trust_store(path, store)
 end
 
 --- Path of the global corpus file: a user-owned .straps.lua-style Lua file
---- (registry.define calls; registry.dump() output is valid content), loaded
+--- (registry.define and add_category calls; registry.dump() output is valid), loaded
 --- for EVERY session regardless of cwd. Lives in the user's own config dir,
 --- so — like init.lua itself — it is trusted implicitly and needs no
 --- hash/confirm dance. opts.path overrides it (tests).
@@ -346,8 +347,8 @@ function M.load_global_registry(opts)
 end
 
 --- Load the nearest .straps.lua upward from cwd — the project registry:
---- plain Lua (registry.define calls; registry.dump() output is valid
---- content). direnv-style trust: content is executed only if its sha256
+--- plain Lua (registry.define and add_category calls; registry.dump() output
+--- is valid content). direnv-style trust: content is executed only if its sha256
 --- matches the trust store (stdpath("data")/straps/trusted.json), or the
 --- user confirms via a prompt defaulting to No (headless: skipped), or
 --- opts.trust_all is set (tests/automation). Confirming records the hash,

@@ -925,7 +925,10 @@ return function(req, ctx, opts, image)
   if req.context_max_output then
     body.max_tokens = req.context_max_output
     if ctx and ctx.context_isolated then
-      body.thinking, body.output_config = nil, nil
+      local short = require("straps.short_request")
+      local effort = short.effort(effort_provider, model_entry)
+      body.max_tokens = short.output_tokens(model_entry, req.context_max_output, req.context_thinking_tokens or 0)
+      body.thinking, body.output_config = nil, effort and { effort = effort } or nil
     elseif body.thinking and body.thinking.type == "enabled" then
       assert(body.max_tokens > body.thinking.budget_tokens, "context output cap must exceed thinking budget")
     end
@@ -1461,6 +1464,22 @@ return function(req, ctx, image)
     end
     return ""
   end
+  local sorted_json = vim.fn.has('nvim-0.12') == 1
+  local function encode_arguments(value)
+    if sorted_json then return vim.json.encode(value, { sort_keys = true }) end
+    if type(value) ~= 'table' then return vim.json.encode(value) end
+    local parts = {}
+    if vim.islist(value) then
+      for i, item in ipairs(value) do parts[i] = encode_arguments(item) end
+      return '[' .. table.concat(parts, ',') .. ']'
+    end
+    local keys = vim.tbl_keys(value)
+    table.sort(keys)
+    for i, key in ipairs(keys) do
+      parts[i] = vim.json.encode(key) .. ':' .. encode_arguments(value[key])
+    end
+    return '{' .. table.concat(parts, ',') .. '}'
+  end
   for i, m in ipairs(req.messages or {}) do
     starts[i] = #input + 1
     local role = m.role == "assistant" and "assistant" or "user"
@@ -1481,7 +1500,7 @@ return function(req, ctx, image)
             type = "function_call",
             call_id = blk.id,
             name = blk.name,
-            arguments = vim.json.encode(blk.input or vim.empty_dict()),
+            arguments = encode_arguments(blk.input or vim.empty_dict()),
           }
         elseif blk.type == "tool_result" then
           flush()
@@ -1561,7 +1580,15 @@ return function(req, ctx, image)
   end
   if codex then body.input = vim.deepcopy(input) end
   local extra_headers = codex and codex_request() or {}
-  if req.context_max_output and not codex then body.max_output_tokens = req.context_max_output end
+  if req.context_max_output and not codex then
+    body.max_output_tokens = req.context_max_output
+    if ctx and ctx.context_isolated then
+      local short = require("straps.short_request")
+      local effort = short.effort("openai", model_entry)
+      body.max_output_tokens = short.output_tokens(model_entry, req.context_max_output, req.context_thinking_tokens or 0)
+      if effort then body.reasoning = { effort = effort } end
+    end
+  end
   local prepared = { body = body, provider = "openai", model = model_id, model_entry = model_entry,
     output_reserve = body.max_output_tokens, route = key_source }
   local calibration = not image and require("straps.context_management").enabled(ctx and ctx.bufnr)
@@ -3124,7 +3151,9 @@ local COMPACT_SRC = [==[
 -- system / user / assistant blocks are never touched, so the transcript
 -- stays parseable with alternating roles and tool_use/tool_result pairing
 -- intact. Everything belonging to the last keep_turns assistant turns is
--- kept. Redefine this entry for LLM-summarizing compaction (README sketch).
+-- kept, and so is every user answer with its question (state.user_answers),
+-- except that a question's large `content` field becomes a stub.
+-- Redefine this entry for LLM-summarizing compaction (README sketch).
 return function(bufnr, opts)
   local ok_straps, straps = pcall(require, "straps")
   local config = (ok_straps and type(straps) == "table" and rawget(straps, "config")) or {}
@@ -3171,6 +3200,9 @@ return function(bufnr, opts)
     if pending_turns[owners[i]] then protected[i] = true end
   end
 
+  local answers, questions = require("straps.state").user_answers(bufnr, blocks)
+  for i in pairs(answers) do protected[i] = true end
+
   local cutoff = require("straps.state").assistant_turn_start(blocks, keep_turns) or 1
 
   local function human(n)
@@ -3180,6 +3212,17 @@ return function(bufnr, opts)
       return string.format("%.1fKB", n / 1024)
     end
     return tostring(n) .. "B"
+  end
+
+  local function stub(bytes, first)
+    return ("[compacted: was %d bytes] %s"):format(bytes, require("straps.state").utf8_cut(first, 80))
+  end
+
+  local function shorter_question(text)
+    local ok, input = pcall(vim.json.decode, text)
+    if not ok or type(input) ~= "table" or type(input.content) ~= "string" or #input.content <= 200 then return nil end
+    input.content = stub(#input.content, input.content:match("[^\n]*%S[^\n]*") or "")
+    return vim.json.encode(input)
   end
 
   local touched, before, after = 0, 0, 0
@@ -3199,12 +3242,13 @@ return function(bufnr, opts)
           end
         end
         if not first:find("^%[compacted: was ") then -- idempotent: skip stubs
-          local snippet = require("straps.state").utf8_cut(first, 80)
-          if snippet:find("^%%%%%[") then
-            snippet = " " .. snippet -- never emit a marker/escape look-alike
+          if first:find("^%%%%%[") then
+            first = " " .. first -- never emit a marker/escape look-alike
           end
-          repl = ("[compacted: was %d bytes] %s"):format(bytes, snippet)
+          repl = stub(bytes, first)
         end
+      elseif questions[i] then
+        repl = shorter_question(table.concat(lines, "\n"))
       elseif bytes > 200 then
         repl = "{}" -- stays valid JSON for parse
       end
@@ -4513,7 +4557,8 @@ function M.register()
   define({
     name = "fn.compact",
     kind = "fn",
-    doc = "Mechanically compact old tool_use/tool_result block contents. (bufnr, opts?) -> summary.",
+    doc = "Mechanically compact old tool_use/tool_result block contents, except the user's answers to ask_user and ask_app and"
+      .. " their questions; a question's content field over 200 bytes becomes a stub. (bufnr, opts?) -> summary.",
     source = COMPACT_SRC,
   })
   define({

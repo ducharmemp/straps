@@ -1038,3 +1038,364 @@ it("gO labels notices as harness / agent N and aligns the label column", functio
   assert(items[5].text:match("^you       "), "indented lookalike should be you: " .. items[5].text)
   vim.api.nvim_win_close(win, true)
 end)
+
+describe("rendering during a run", function()
+  local loop = require("straps.loop")
+  local original_running = loop.running
+  local streaming
+
+  before_each(function()
+    streaming = nil
+    loop.running = function(b) return b == streaming end
+  end)
+  after_each(function() loop.running = original_running end)
+
+  local function render_marks(b)
+    local shown = {}
+    for _, m in ipairs(vim.api.nvim_buf_get_extmarks(b, render_ns, 0, -1, { details = true })) do
+      shown[#shown + 1] = vim.inspect({ m[2], m[3], m[4] })
+    end
+    table.sort(shown)
+    return shown
+  end
+
+  local function add_probe(b, row)
+    return vim.api.nvim_buf_set_extmark(b, render_ns, row, 0, { id = 1000000 + row, undo_restore = false })
+  end
+
+  local function survived(b, probe)
+    local found = #vim.api.nvim_buf_get_extmark_by_id(b, render_ns, probe, {}) > 0
+    vim.api.nvim_buf_del_extmark(b, render_ns, probe)
+    return found
+  end
+
+  local function session(turns)
+    local b = state.new_session()
+    local lines = {}
+    for i = 1, turns do
+      vim.list_extend(lines, { "%%[straps:user]%%", "question " .. i, "", "%%[straps:assistant]%%", "answer " .. i, "",
+        '%%[straps:tool_use]%% {"name":"bash","id":"t' .. i .. '"}', '{"command":"ls ' .. i .. '"}', "",
+        '%%[straps:tool_result]%% {"id":"t' .. i .. '"}', "one", "two", "" })
+    end
+    vim.list_extend(lines, { "%%[straps:assistant]%%", "streamed", "", "%%[straps:draft]%%", "draft text" })
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
+    vim.bo[b].undolevels = 1000
+    ui.detach_render(b)
+    ui.apply_render(b)
+    streaming = b
+    return b
+  end
+
+  local function break_undo(b)
+    vim.api.nvim_buf_call(b, function() vim.cmd("let &l:undolevels = &l:undolevels") end)
+  end
+
+  local function append_words(b, text)
+    local row = state.transcript_end(b) - 1
+    vim.api.nvim_buf_set_text(b, row, 0, row, 0, { text or "word " })
+  end
+
+  local function exchange_header(info, chunks)
+    if info.kind ~= "assistant" then return end
+    local last
+    for _, blk in ipairs(state.list_blocks(info.buf)) do
+      if blk.marker_lnum - 1 > info.row then
+        if blk.kind == "assistant" then return { { "stub" } } end
+        if blk.kind == "user" then last = blk; break end
+      end
+    end
+    return { { last and "earlier " or "latest " }, chunks[3] }
+  end
+
+  it("redraws the blocks from the preceding assistant marker and keeps the marks above it", function()
+    local b = session(20)
+    local blocks = state.list_blocks(b)
+    local streamed = blocks[#blocks]
+    assert(streamed.kind == "assistant")
+    local above, changed = add_probe(b, streamed.marker_lnum - 2), add_probe(b, streamed.marker_lnum - 1)
+    append_words(b)
+    registry.call("fn.render", b, true)
+    assert(survived(b, above), "the marks above the change were redrawn")
+    assert(not survived(b, changed), "the changed block was not redrawn")
+  end)
+
+  it("matches a full render after random edits", function()
+    local remove = ui.add_decorator({ header = exchange_header })
+    math.randomseed(7)
+    local ok, err = pcall(function()
+      local b = session(12)
+      local function id() return "t" .. math.random(1, 16) end
+      local block = {
+        function() return { "%%[straps:user]%%", "next question", "" } end,
+        function() return { "%%[straps:user]%%", "[straps] a harness notice", "" } end,
+        function() return { "%%[straps:assistant]%%", "text", "" } end,
+        function() return { "%%[straps:assistant]%%", '[[straps-evidence]] {"claim":"text","quote":"one"}', "" } end,
+        function() return { '%%[straps:tool_use]%% {"name":"grep","id":"' .. id() .. '"}', '{"pattern":"x"}', "" } end,
+        function() return { '%%[straps:tool_result]%% {"id":"' .. id() .. '"}', "a", "b", "c", "" } end,
+      }
+      local function undo() vim.api.nvim_buf_call(b, function() vim.cmd("silent! undo") end) end
+      local edits = {
+        function() append_words(b) end,
+        function()
+          local row = state.transcript_end(b)
+          vim.api.nvim_buf_set_lines(b, row, row, false, block[math.random(#block)]())
+        end,
+        function()
+          local row = math.random(0, state.transcript_end(b))
+          vim.api.nvim_buf_set_lines(b, row, row, false, block[math.random(#block)]())
+        end,
+        function()
+          local last = state.transcript_end(b)
+          local row = math.random(math.max(0, last - 12), last - 1)
+          vim.api.nvim_buf_set_lines(b, row, math.min(last, row + math.random(1, 12)), false, {})
+        end,
+        function()
+          local last = state.transcript_end(b)
+          local row = math.random(0, last - 1)
+          vim.api.nvim_buf_set_lines(b, row, row + 1, false, { "replaced" })
+        end,
+        function() vim.api.nvim_buf_set_lines(b, -1, -1, false, { "more draft" }) end,
+        function() ui.record_turn_stats(b, id(), math.random(1000, 90000), math.random(1, 5000)) append_words(b) end,
+        undo,
+        undo,
+        undo,
+        function() vim.api.nvim_buf_call(b, function() vim.cmd("silent! redo") end) end,
+      }
+      local partial = 0
+      for i = 1, 200 do
+        if state.transcript_end(b) < 40 then b = session(12) end
+        local picks = {}
+        for _ = 1, 4 do
+          local probe = add_probe(b, 0)
+          for _ = 1, math.random(1, 3) do
+            picks[#picks + 1] = math.random(#edits)
+            break_undo(b)
+            edits[picks[#picks]]()
+          end
+          registry.call("fn.render", b, true)
+          if survived(b, probe) then partial = partial + 1 end
+        end
+        local changed_only = render_marks(b)
+        ui._render(b)
+        local full = render_marks(b)
+        assert(vim.deep_equal(changed_only, full), ("marks differ from a full render after step %d (edits %s)\n%s"):format(
+          i, table.concat(picks, ","), vim.diff(table.concat(full, "\n"), table.concat(changed_only, "\n"))))
+      end
+      assert(partial >= 50, "too few steps kept earlier marks: " .. partial)
+    end)
+    remove()
+    assert(ok, err)
+  end)
+
+  local function count_renders(target, body)
+    local original, calls = ui._render, {}
+    ui._render = function(b, changed_only)
+      if b == target then calls[#calls + 1] = { changed_only = changed_only, at = vim.uv.hrtime() / 1e6 } end
+      return original(b, changed_only)
+    end
+    local ok, err = pcall(body, calls)
+    ui._render = original
+    assert(ok, err)
+  end
+
+  local function with_manual_clock(body)
+    local hrtime, new_timer = vim.uv.hrtime, vim.uv.new_timer
+    local now, timers = math.floor(hrtime() / 1e6), {}
+    vim.uv.hrtime = function() return now * 1e6 end
+    vim.uv.new_timer = function()
+      local timer = {}
+      function timer:start(delay, every, callback) self.at, self.every, self.callback = now + delay, every, callback end
+      function timer:stop() self.at = nil end
+      function timer:close() self.at, self.closed = nil, true end
+      function timer:is_active() return self.at ~= nil end
+      function timer:is_closing() return self.closed == true end
+      timers[#timers + 1] = timer
+      return timer
+    end
+    local function run_scheduled()
+      local done = false
+      vim.schedule(function() done = true end)
+      assert(vim.wait(10000, function() return done end, 1), "scheduled callbacks did not run")
+    end
+    local function advance(ms)
+      for _ = 1, ms do
+        now = now + 1
+        for _, timer in ipairs(vim.list_slice(timers)) do
+          if timer.at and timer.at <= now then
+            timer.at = timer.every > 0 and now + timer.every or nil
+            timer.callback()
+            run_scheduled()
+          end
+        end
+      end
+    end
+    local ok, err = pcall(body, advance, function() return now end)
+    vim.uv.hrtime, vim.uv.new_timer = hrtime, new_timer
+    assert(ok, err)
+  end
+
+  it("renders 250 ms after the first change while edits arrive faster than the debounce, and 30 ms after the last one", function()
+    with_manual_clock(function(advance, now)
+      local b = session(2)
+      advance(1000)
+      count_renders(b, function(calls)
+        local first, waits = nil, {}
+        for _ = 1, 300 do
+          first = first or now()
+          append_words(b)
+          advance(5)
+          if #calls > #waits then
+            waits[#waits + 1] = calls[#calls].at - first
+            first = nil
+          end
+        end
+        assert.are.same({ 250, 250, 250, 250, 250, 250 }, waits)
+        append_words(b)
+        local last = now()
+        advance(1000)
+        assert.are.equal(7, #calls)
+        assert.are.equal(30, calls[7].at - last)
+        for _, call in ipairs(calls) do assert(call.changed_only, "a render during the run was a full render") end
+      end)
+      ui.detach_render(b)
+    end)
+  end)
+
+  it("a full render follows the end of the run", function()
+    local b = session(6)
+    vim.wait(100, function() return false end, 5)
+    local probe = add_probe(b, 0)
+    append_words(b)
+    vim.wait(100, function() return false end, 5)
+    assert(survived(b, probe), "the render during the run was a full render")
+    probe = add_probe(b, 0)
+    streaming = nil
+    count_renders(b, function(calls)
+      vim.api.nvim_exec_autocmds("User", { pattern = "StrapsRunEnd", data = { bufnr = b, reason = "ok" } })
+      assert(vim.wait(2000, function() return #calls > 0 end, 5), "no render after the run ended")
+      assert(not calls[1].changed_only, "the render after the run was not a full render")
+    end)
+    assert(not survived(b, probe), "the first mark was not redrawn after the run")
+  end)
+
+  it("an undo keeps the marks above the redrawn blocks in place", function()
+    local b = session(4)
+    vim.api.nvim_buf_set_lines(b, 4, 5, false, { '[[straps-evidence]] {"claim":"answer","quote":"one"}' })
+    ui._render(b)
+    break_undo(b)
+    vim.api.nvim_buf_set_lines(b, 39, state.transcript_end(b), false, {})
+    ui._render(b)
+    break_undo(b)
+    vim.api.nvim_buf_call(b, function() vim.cmd("silent undo") end)
+    registry.call("fn.render", b, true)
+    local changed_only = render_marks(b)
+    ui._render(b)
+    assert.are.same(render_marks(b), changed_only)
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(b, render_ns, 0, -1, { details = true })) do
+      assert(mark[4].undo_restore == false, "Neovim would restore this mark after an undo: " .. vim.inspect(mark))
+    end
+  end)
+
+  it("a full render follows when a hidden session returns to a window during a run", function()
+    local remove = ui.add_decorator({ header = function(info)
+      local win = vim.fn.win_findbuf(info.buf)[1]
+      return { { win and "width " .. vim.api.nvim_win_get_width(win) or "hidden" } }
+    end })
+    local ok, err = pcall(function()
+      local b = session(4)
+      vim.cmd("vsplit")
+      local win = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_width(win, 31)
+      vim.wait(100, function() return false end, 5)
+      for _ = 1, 2 do
+        append_words(b)
+        vim.wait(100, function() return false end, 5)
+      end
+      assert(render_marks(b)[2]:find("hidden", 1, true) or render_marks(b)[1]:find("hidden", 1, true), "the session was not rendered while hidden")
+      vim.api.nvim_win_set_buf(win, b)
+      assert(vim.wait(2000, function() return not table.concat(render_marks(b)):find("hidden", 1, true) end, 5),
+        "headers kept the hidden width")
+      assert(table.concat(render_marks(b)):find("width 31", 1, true), "headers lack the window width")
+      vim.api.nvim_win_close(win, true)
+    end)
+    remove()
+    assert(ok, err)
+  end)
+
+  it("a full render follows a run that a context transaction fault stopped", function()
+    loop.running = original_running
+    local management = require("straps.context_management")
+    local has_pending, snapshot = management.has_pending, management.snapshot_pending
+    local provider = registry.get("fn.provider")
+    registry.define({ name = "fn.provider", kind = "fn", source = [=[return function()
+      _G.straps_fault_turn = true
+      return { stop_reason = "tool_use", content = { { type = "tool_use", id = "fault1", name = "registry_list", input = {} } } }
+    end]=] })
+    _G.straps_fault_turn = nil
+    local b, ends, during
+    local ok, err = pcall(function()
+      b = session(6)
+      vim.b[b].straps_session = true
+      management.has_pending = function(buf)
+        if buf ~= b or not _G.straps_fault_turn then return has_pending(buf) end
+        append_words(b)
+        vim.wait(150, function() return false end, 5)
+        during = add_probe(b, 0)
+        return true
+      end
+      management.snapshot_pending = function() error("fault fixture", 0) end
+      local id = vim.api.nvim_create_autocmd("User", { pattern = "StrapsRunEnd", callback = function() ends = true end })
+      state.append(b, "user", nil, "go")
+      loop.start(b)
+      count_renders(b, function(calls)
+        assert(vim.wait(5000, function() return during and not loop.running(b) end, 5), "the run did not stop")
+        vim.wait(2000, function() return #calls > 0 and not calls[#calls].changed_only end, 5)
+      end)
+      vim.api.nvim_del_autocmd(id)
+      assert(vim.b[b].straps_run_reason == "error" and not ends, "the run did not end through a transaction fault")
+      assert(not survived(b, during), "the marks from the run were not redrawn after the fault")
+    end)
+    management.has_pending, management.snapshot_pending = has_pending, snapshot
+    registry.define({ name = "fn.provider", kind = "fn", source = provider.source })
+    assert(ok, err)
+  end)
+
+  it("redraws the headers above the change after a resize or a new fn.tool_display", function()
+    local remove = ui.add_decorator({ header = function(info)
+      return { { "width " .. vim.api.nvim_win_get_width(vim.fn.win_findbuf(info.buf)[1]) } }
+    end })
+    local display = registry.get("fn.tool_display").source
+    local ok, err = pcall(function()
+      vim.cmd("vsplit")
+      local win = vim.api.nvim_get_current_win()
+      local b = session(6)
+      vim.api.nvim_win_set_buf(win, b)
+      ui._render(b)
+      append_words(b)
+      vim.wait(100, function() return false end, 5)
+      local function shows(text)
+        local shown = render_marks(b)
+        return (shown[1] .. shown[2] .. shown[3]):find(text, 1, true) ~= nil
+      end
+      vim.api.nvim_win_set_width(win, 31)
+      vim.api.nvim_exec_autocmds("WinResized", {})
+      assert(vim.wait(2000, function() return shows("width 31") end, 5), "the first header kept the old width")
+      vim.api.nvim_win_set_width(win, 33)
+      append_words(b)
+      registry.call("fn.render", b, true)
+      assert(shows("width 33"), "an edit after a resize left the first header at the old width")
+      append_words(b)
+      registry.call("fn.render", b, true)
+      registry.define({ name = "fn.tool_display", kind = "fn", source = "return function() return 'redefined call' end" })
+      append_words(b)
+      registry.call("fn.render", b, true)
+      local shown = render_marks(b)
+      local _, count = table.concat(shown):gsub("redefined", "")
+      assert(count == 6, "tool headers with the new display: " .. count)
+      vim.api.nvim_win_close(win, true)
+    end)
+    registry.define({ name = "fn.tool_display", kind = "fn", source = display })
+    remove()
+    assert(ok, err)
+  end)
+end)

@@ -1737,8 +1737,9 @@ do
   it("openai backend: retains refusal text as a separate ordered assistant item", function()
     local buf = run_session("trigger-refusal please")
     local messages = state.parse(buf).messages
-    local items = messages[#messages].content
+    local items = messages[#messages - 1].content
     assert.are.same({ "first-item", "fake-refusal-text" }, { items[1].text, items[2].text })
+    assert.equals("refused", vim.b[buf].straps_run_reason)
   end)
 
   it("openai backend: a function call whose arguments arrive only in output_item.done runs", function()
@@ -1755,7 +1756,7 @@ do
           { role = "user", content = "start" },
           { role = "assistant", content = {
             { type = "text", text = "before" },
-            { type = "tool_use", id = "call_x", name = "bash", input = { command = "true" } },
+            { type = "tool_use", id = "call_x", name = "bash", input = { z = { z = 2, a = 1 }, command = "true", a = { 2, 1 } } },
             { type = "text", text = "after" },
           } },
           { role = "user", content = {
@@ -1786,6 +1787,7 @@ do
     end
     local want = { "user:start", "assistant:before", "function_call", "assistant:after", "function_call_output", "user:next" }
     assert(vim.deep_equal(shape, want), "input item order wrong: " .. vim.inspect(shape))
+    assert(input[3].arguments == '{"a":[2,1],"command":"true","z":{"a":1,"z":2}}', "tool arguments must have sorted object keys")
   end)
 
   it("openai backend: a function call cut off by max_output_tokens is not run", function()
@@ -2488,12 +2490,13 @@ end]] })
       local real_notify = vim.notify
       vim.notify = function(msg, level) if level == vim.log.levels.WARN then warned = msg end end
       state.open_session_file(path)
+      vim.wait(10)
       vim.notify = real_notify
       return warned
     end
     local with = resume_warning(true)
     local without = resume_warning(false)
-    assert(with and with:find("has no saved provider", 1, true), "no warning: " .. tostring(with))
+    assert(with and with:find("no saved provider", 1, true), "no warning: " .. tostring(with))
     assert(without == nil, "a transcript with no assistant turns warned: " .. tostring(without))
   end)
 

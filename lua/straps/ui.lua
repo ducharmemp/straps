@@ -444,11 +444,16 @@ function M.foldtext()
   return M._fold_summary(buf, vim.v.foldstart, width)
 end
 
+local function set_render_mark(bufnr, row, col, opts)
+  opts.undo_restore = false
+  vim.api.nvim_buf_set_extmark(bufnr, render_ns, row, col, opts)
+end
+
 -- Conceal the leading marker token on a marker line (display-only).
 local function conceal_marker(bufnr, row, line, whole)
   local mlen = whole and #line or marker_len(line)
   if mlen then
-    vim.api.nvim_buf_set_extmark(bufnr, render_ns, row, 0, {
+    set_render_mark(bufnr, row, 0, {
       end_col = mlen,
       conceal = "",
     })
@@ -457,6 +462,8 @@ end
 
 local turn_stats = {}
 local turn_stats_cleanup = false
+local first_changed = {}
+local drawn_state = {}
 
 local function valid_turn_key(id)
   return type(id) == "string" and id ~= "" and not vim.startswith(id, "straps-replay-")
@@ -478,6 +485,8 @@ function M.record_turn_stats(bufnr, key, ms, out)
   end
   turn_stats[bufnr] = turn_stats[bufnr] or {}
   turn_stats[bufnr][key] = { ms = ms, out = out }
+  local drawn = drawn_state[bufnr]
+  if drawn then drawn.new_stats[key] = true end
 end
 
 local function turn_key(blocks, idx)
@@ -548,14 +557,14 @@ local function render_block(bufnr, blocks, idx, key_counts)
     end
     local used = vim.fn.strdisplaywidth(verb .. args)
     header[#header + 1] = { " " .. bar(RULE_WIDTH - 4 - used), "StrapsCardBorder" }
-    vim.api.nvim_buf_set_extmark(bufnr, render_ns, row, 0, {
+    set_render_mark(bufnr, row, 0, {
       virt_lines_above = true,
       virt_lines = { header },
     })
   elseif blk.kind == "tool_result" then
     -- Conceal the marker; a `result` divider above and a closing rule after.
     conceal_marker(bufnr, row, line)
-    vim.api.nvim_buf_set_extmark(bufnr, render_ns, row, 0, {
+    set_render_mark(bufnr, row, 0, {
       virt_lines_above = true,
       virt_lines = { {
         { "├─ result ", "StrapsCardBorder" },
@@ -569,13 +578,13 @@ local function render_block(bufnr, blocks, idx, key_counts)
     while hi >= lo and lines[hi]:match("^%s*$") do hi = hi - 1 end
     for i = lo, hi do
       local edge = lo == hi and "│" or (i == lo and "╭" or (i == hi and "╰" or "│"))
-      vim.api.nvim_buf_set_extmark(bufnr, render_ns, first + i - 1, 0, {
+      set_render_mark(bufnr, first + i - 1, 0, {
         virt_text = { { edge .. " ", "StrapsCardBorder" } },
         virt_text_pos = "inline",
       })
     end
     local close_row = math.max(row, last)
-    vim.api.nvim_buf_set_extmark(bufnr, render_ns, close_row, 0, {
+    set_render_mark(bufnr, close_row, 0, {
       virt_lines_above = false,
       virt_lines = { { { "╰" .. bar(RULE_WIDTH - 1), "StrapsCardBorder" } } },
     })
@@ -584,18 +593,54 @@ end
 
 local progress_draw
 
-function M._render(bufnr)
+local function text_widths(bufnr)
+  local widths = {}
+  for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
+    local info = vim.fn.getwininfo(win)[1]
+    widths[win] = info.width - info.textoff
+  end
+  return widths
+end
+
+local function redraw_start(blocks, changed_row, drawn, now)
+  if not drawn or not changed_row then return 1 end
+  if drawn.tool_display ~= now.tool_display or not vim.deep_equal(drawn.widths, now.widths) then return 1 end
+  for key, count in pairs(now.key_counts) do
+    local before = drawn.key_counts[key]
+    if before and before ~= count then return 1 end
+  end
+  local above, new_stats = false, vim.deepcopy(drawn.new_stats)
+  for i = #blocks, 1, -1 do
+    local blk = blocks[i]
+    if blk.kind == "assistant" then
+      above = above or blk.marker_lnum <= changed_row
+      if next(new_stats) then new_stats[turn_key(blocks, i) or ""] = nil end
+      if above and not next(new_stats) then return i end
+    end
+  end
+  return 1
+end
+
+function M._render(bufnr, changed_only)
   if not (bufnr and vim.api.nvim_buf_is_valid(bufnr)) then
     return
   end
   decorations.invalidate(bufnr)
-  vim.api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1)
+  local drawn, changed_row = drawn_state[bufnr], first_changed[bufnr]
+  drawn_state[bufnr], first_changed[bufnr] = nil, nil
   local ok, straps = pcall(require, "straps")
   if ok and type(straps) == "table" and straps.config and straps.config.render == false then
+    vim.api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1)
     return progress_draw(bufnr)
   end
   local state = require("straps.state")
   local blocks = state.list_blocks(bufnr)
+  local key_counts = turn_key_counts(blocks)
+  local now = { key_counts = key_counts, new_stats = {}, widths = text_widths(bufnr),
+    tool_display = require("straps.registry").bind("fn.tool_display") }
+  local start = changed_only and redraw_start(blocks, changed_row, drawn, now) or 1
+  local start_row = start > 1 and blocks[start].marker_lnum - 1 or 0
+  vim.api.nvim_buf_clear_namespace(bufnr, render_ns, start_row, -1)
   local draft = state.draft_row(bufnr)
   local last = blocks[#blocks]
   local placeholder
@@ -605,25 +650,24 @@ function M._render(bufnr)
     lines[1] = lines[1]:sub(marker_len(lines[1]) + 1)
     if not table.concat(lines):find("%S") then
       placeholder = last
-      vim.api.nvim_buf_set_extmark(bufnr, render_ns, row, 0, {
+      set_render_mark(bufnr, row, 0, {
         end_row = draft - 1,
         end_col = #lines == 1 and 1 or 0,
         conceal_lines = "",
       })
     end
   end
-  local key_counts = turn_key_counts(blocks)
-  for i, blk in ipairs(blocks) do
-    if blk ~= placeholder then render_block(bufnr, blocks, i, key_counts) end
+  for i = start, #blocks do
+    if blocks[i] ~= placeholder then render_block(bufnr, blocks, i, key_counts) end
   end
   local last_row = state.transcript_end(bufnr)
-  if last_row > 0 then
-    local index = 1
-    for _, match in ipairs(vim.fn.matchbufline(bufnr, "\\C\\V\\^" .. require("straps.evidence").prefix, 1, last_row)) do
+  if last_row > start_row then
+    local index = start
+    for _, match in ipairs(vim.fn.matchbufline(bufnr, "\\C\\V\\^" .. require("straps.evidence").prefix, start_row + 1, last_row)) do
       while blocks[index] and blocks[index].last_lnum < match.lnum do index = index + 1 end
       local blk = blocks[index]
       if blk and blk.kind == "assistant" and blk.first_lnum <= match.lnum then
-        vim.api.nvim_buf_set_extmark(bufnr, render_ns, match.lnum - 1, 0, { conceal_lines = "", invalidate = true })
+        set_render_mark(bufnr, match.lnum - 1, 0, { conceal_lines = "", invalidate = true })
       end
     end
   end
@@ -635,20 +679,23 @@ function M._render(bufnr)
       hl_mode = "combine",
     })
   end
+  now.partial = start > 1
+  drawn_state[bufnr] = now
   progress_draw(bufnr)
 end
 
 -- Debounced render trigger: a per-buffer trailing uv timer coalesces a
--- streaming burst of nvim_buf_set_lines (one text_delta each, and each on its
--- own scheduled tick) into a SINGLE render pass ~30ms after the burst settles,
--- instead of a full re-render per delta chunk.
+-- streaming burst of nvim_buf_set_lines.
 local render_timers = {}
+local render_due = {}
 local render_attached = {}
 local RENDER_DEBOUNCE_MS = 30
+local RENDER_MAX_WAIT_MS = 250
 
 local function cancel_render_timer(bufnr)
   local t = render_timers[bufnr]
   render_timers[bufnr] = nil
+  render_due[bufnr] = nil
   if t and not t:is_closing() then
     pcall(function() t:stop(); t:close() end)
   end
@@ -663,20 +710,31 @@ local function schedule_render(bufnr)
     if not t then
       -- Handle exhaustion: fall back to a one-shot scheduled render.
       vim.schedule(function()
-        if render_attached[bufnr] and vim.api.nvim_buf_is_valid(bufnr) then render_now(bufnr) end
+        if render_attached[bufnr] and vim.api.nvim_buf_is_valid(bufnr) then
+          render_now(bufnr, require("straps.loop").running(bufnr))
+        end
       end)
       return
     end
     render_timers[bufnr] = t
   end
+  local now = vim.uv.hrtime() / 1e6
+  render_due[bufnr] = render_due[bufnr] or now + RENDER_MAX_WAIT_MS
+  if now + RENDER_DEBOUNCE_MS > render_due[bufnr] and t:is_active() then return end
   -- (Re)arm the trailing timer; a fresh delta within the window pushes it out.
   t:stop()
   t:start(RENDER_DEBOUNCE_MS, 0, function()
     vim.schedule(function()
       cancel_render_timer(bufnr)
-      if render_attached[bufnr] and vim.api.nvim_buf_is_valid(bufnr) then render_now(bufnr) end
+      if render_attached[bufnr] and vim.api.nvim_buf_is_valid(bufnr) then
+        render_now(bufnr, require("straps.loop").running(bufnr))
+      end
     end)
   end)
+end
+
+local function finish_partial_render(bufnr)
+  if drawn_state[bufnr] and drawn_state[bufnr].partial and render_attached[bufnr] then schedule_render(bufnr) end
 end
 
 local attach_ids = 0
@@ -689,7 +747,7 @@ function M._attach_render(bufnr)
   local id = attach_ids
   render_attached[bufnr] = id
   vim.api.nvim_buf_attach(bufnr, false, {
-    on_lines = function(_, b)
+    on_lines = function(_, b, _, first)
       if render_attached[b] ~= id or not vim.api.nvim_buf_is_valid(b) then
         if render_attached[b] == id then render_attached[b] = nil end
         return true
@@ -700,12 +758,13 @@ function M._attach_render(bufnr)
         render_attached[b] = nil
         return true
       end
+      first_changed[b] = math.min(first, first_changed[b] or first)
       schedule_render(b)
     end,
     on_detach = function(_, b)
       if render_attached[b] == id then
         cancel_render_timer(b)
-        render_attached[b] = nil
+        render_attached[b], drawn_state[b], first_changed[b] = nil, nil, nil
       end
     end,
   })
@@ -715,7 +774,7 @@ function M.detach_render(bufnr)
   bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
   decorations.invalidate(bufnr)
   cancel_render_timer(bufnr)
-  render_attached[bufnr] = nil
+  render_attached[bufnr], drawn_state[bufnr], first_changed[bufnr] = nil, nil, nil
   if vim.api.nvim_buf_is_valid(bufnr) then vim.api.nvim_buf_clear_namespace(bufnr, render_ns, 0, -1) end
   progress_draw(bufnr)
 end
@@ -723,7 +782,7 @@ end
 local render_failed = false
 local rendered_this_turn = {}
 
-function render_now(bufnr)
+function render_now(bufnr, changed_only)
   decorations.invalidate(bufnr)
   if not rendered_this_turn[bufnr] then
     rendered_this_turn[bufnr] = true
@@ -732,9 +791,9 @@ function render_now(bufnr)
   local registry = require("straps.registry")
   local ok, err
   if registry.get("fn.render") then
-    ok, err = pcall(registry.call, "fn.render", bufnr)
+    ok, err = pcall(registry.call, "fn.render", bufnr, changed_only)
   elseif not registry.get("fn.provider") then
-    ok, err = pcall(M._render, bufnr)
+    ok, err = pcall(M._render, bufnr, changed_only)
   else
     ok = true
   end
@@ -938,13 +997,12 @@ end
 -- tools exist for the session's first request and land after the builtins
 -- in seq order (append-only, cache-safe). pcall: opening a session must
 -- never fail because either file is broken.
-local function load_registries()
+function M.load_registries()
   pcall(require("straps").load_global_registry)
   pcall(require("straps").load_project_registry)
 end
 
--- Registry loading is the caller's job: open_session loads before
--- state.new_session builds the system prompt, show_session loads here.
+-- Registry loading is the caller's job.
 local function present_session(bufnr, split_cmd, opts)
   require("straps.state").open_draft(bufnr, opts)
   open_in_window(bufnr, split_cmd, true)
@@ -980,7 +1038,7 @@ end
 --- @param opts table? `{ keep_unmodified = true }` leaves an unmodified buffer
 ---   unmodified after the draft line is added (resume_session passes it).
 function M.show_session(bufnr, split_cmd, opts)
-  load_registries()
+  M.load_registries()
   return present_session(bufnr, split_cmd, opts)
 end
 
@@ -1054,7 +1112,7 @@ function M.open_session(split_cmd, opts)
     vim.g.straps_stdin_buf = nil
   end
 
-  load_registries()
+  M.load_registries()
   local bufnr = state.new_session()
   for _, c in ipairs(grants) do
     registry.grant(bufnr, "cap:" .. c)
@@ -1250,8 +1308,8 @@ end
 --- for `pattern` and load the hits into the quickfix list (title
 --- "straps: sessions /pattern/"), so :cnext/:cprev step through them and <CR>
 --- opens the transcript at the matching line. Uses ripgrep when present, else
---- a vim.regex scan of each file. Marker/escape lines are skipped so hits are conversation
---- content, not transcript scaffolding. ripgrep runs in the background; the
+--- a vim.regex scan of each file. Marker lines, escape lines and the system block
+--- are skipped. ripgrep runs in the background; the
 --- quickfix list changes only when there are hits, and an rg failure or an
 --- invalid pattern is reported at ERROR. on_done(n), when given, receives the
 --- number of matches once the search settles.
@@ -1272,18 +1330,31 @@ function M.grep_sessions(pattern, on_done)
   end
 
   local items = {}
-  local seen_files = {}
+  local conversation_lines = {}
+  local function read_lines(path)
+    local ok, lines = pcall(vim.fn.readfile, path)
+    if ok then return lines end
+    notify_err("straps: :StrapsSearch: cannot read " .. path)
+    return {}
+  end
+  local function in_conversation(path, lnum)
+    if not conversation_lines[path] then
+      local inside, kind = {}, nil
+      for i, line in ipairs(read_lines(path)) do
+        kind = state.match_marker(line) or kind
+        inside[i] = kind ~= "system"
+      end
+      conversation_lines[path] = inside
+    end
+    return conversation_lines[path][lnum]
+  end
   local function add_hit(path, lnum, text)
     -- Skip transcript scaffolding: marker lines and escaped lines.
     if text:match("^%%%%%[straps:") or text:match("^%%%%%[%[esc%]%]") then
       return
     end
     local abs = vim.fn.fnamemodify(path, ":p")
-    local summary = seen_files[abs]
-    if summary == nil then
-      summary = state.session_summary(abs) or vim.fn.fnamemodify(abs, ":t")
-      seen_files[abs] = summary
-    end
+    if not in_conversation(abs, lnum) then return end
     items[#items + 1] = {
       filename = abs,
       lnum = lnum,
@@ -1330,14 +1401,9 @@ function M.grep_sessions(pattern, on_done)
     return done(0)
   end
   for _, path in ipairs(files) do
-    local ok_read, lines = pcall(vim.fn.readfile, path)
-    if not ok_read then
-      notify_err("straps: :StrapsSearch: cannot read " .. path)
-    else
-      for lnum, text in ipairs(lines) do
-        if re:match_str(text) then
-          add_hit(path, lnum, text)
-        end
+    for lnum, text in ipairs(read_lines(path)) do
+      if re:match_str(text) then
+        add_hit(path, lnum, text)
       end
     end
   end
@@ -1607,7 +1673,7 @@ function M.session_winbar(bufnr)
   local left = ("straps" .. format_status(info)):gsub("%%", "%%%%")
   local usage = format_usage(info):gsub("%%", "%%%%")
   local mid = (usage ~= "") and (usage .. "  ") or ""
-  local right = (info.status == "running") and "● running" or "○ idle"
+  local right = (info.save_error and "not saved  " or "") .. ((info.status == "running") and "● running" or "○ idle")
   local winid = vim.g.statusline_winid
   local group = (winid and winid ~= vim.api.nvim_get_current_win()) and "StrapsWinbarNC" or "StrapsWinbar"
   return "%#" .. group .. "#" .. left .. "%=" .. mid .. right .. " "
@@ -1882,6 +1948,7 @@ function M.progress(bufnr, ev, opts)
     return
   end
   if ev.type == "done" then
+    finish_partial_render(bufnr)
     return progress_clear(bufnr)
   end
   if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -1976,12 +2043,16 @@ local function merge_models(static_list, live_list, server_context)
       if existing then
         existing.label = existing.label or m.label
         if existing.thinking == nil then existing.thinking = m.thinking end
-        if existing.context == nil or (server_context and m.context ~= nil) then existing.context = m.context end
+        local replaceable = existing.context == nil or server_context or existing.context == existing.default_context
+        if replaceable and m.context ~= nil then
+          existing.context, existing.default_context = m.context, m.context
+        end
         if existing.max_output == nil then existing.max_output = m.max_output end
         if existing.reasoning == nil then existing.reasoning = m.reasoning end
         if m.supported_reasoning_levels ~= nil then existing.supported_reasoning_levels = m.supported_reasoning_levels end
       else
         by_id[m.id] = copy_model(m)
+        by_id[m.id].default_context = m.context
         order[#order + 1] = m.id
       end
     end
@@ -2100,6 +2171,7 @@ function M.session_info(bufnr)
     effort = effort,
     overridden = overridden,
     status = vim.b[bufnr].straps_status or "idle",
+    save_error = vim.b[bufnr].straps_save_error,
     parent = nil,
     usage = nil,
     context_used = 0,
@@ -3424,7 +3496,7 @@ function M.setup()
     doc = "Render the transcript: conceal raw markers, draw colored role rules "
       .. "and collapse tool calls to a summary. Display-only; never mutates "
       .. "buffer text. Redefine to reshape or no-op to show raw markers.",
-    source = [[return function(bufnr) return require("straps.ui")._render(bufnr) end]],
+    source = [[return function(bufnr, changed_only) return require("straps.ui")._render(bufnr, changed_only) end]],
   })
   require("straps.registry").define_default({
     name = "fn.agents_render",
@@ -3461,6 +3533,21 @@ function M.setup()
   })
   M.apply_highlights()
   local group = vim.api.nvim_create_augroup(AUGROUP, { clear = true })
+  vim.api.nvim_create_autocmd("User", {
+    group = group,
+    pattern = "StrapsRunEnd",
+    callback = function(ev) finish_partial_render(ev.data.bufnr) end,
+  })
+  vim.api.nvim_create_autocmd("WinResized", {
+    group = group,
+    callback = function()
+      for bufnr in pairs(drawn_state) do finish_partial_render(bufnr) end
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = group,
+    callback = function(ev) finish_partial_render(ev.buf) end,
+  })
   vim.api.nvim_create_autocmd("FileType", {
     group = group,
     pattern = "straps",

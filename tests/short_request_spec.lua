@@ -1,0 +1,33 @@
+local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
+vim.opt.rtp:prepend(root)
+package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
+local short = require("straps.short_request")
+
+it("adds room for thinking unless the model thinks only on request", function()
+  assert.equals(8192, short.thinking_tokens(nil))
+  assert.equals(8192, short.thinking_tokens({ thinking = "adaptive", context = 1000000 }))
+  assert.equals(0, short.thinking_tokens({ thinking = "budget", context = 200000 }))
+  assert.equals(2000, short.thinking_tokens({ context = 8000 }))
+end)
+
+it("limits the request to the model's largest output", function()
+  assert.equals(9216, short.output_tokens(nil, 1024))
+  assert.equals(1024, short.output_tokens({ thinking = "budget" }, 1024))
+  assert.equals(4000, short.output_tokens({ max_output = 4000 }, 1024))
+  assert.equals(1100, short.output_tokens(nil, 1024, 76))
+end)
+
+it("asks for low effort only from a model known to accept it", function()
+  assert.is_nil(short.effort("anthropic", nil))
+  assert.is_nil(short.effort("anthropic", { thinking = "budget" }))
+  assert.equals("low", short.effort("anthropic", { thinking = "adaptive" }))
+  assert.is_nil(short.effort("openai", { id = "plain" }))
+  assert.equals("low", short.effort("openai", { reasoning = true }))
+  assert.equals("low", short.effort("openai", { reasoning_effort = true, supported_reasoning_levels = { "low", "high" } }))
+  assert.is_nil(short.effort("openai", { reasoning = true, supported_reasoning_levels = { "medium", "high" } }))
+end)
+
+it("knows that the suite's Anthropic model thinks", function()
+  local entry = require("straps.provider").model_entry("anthropic", "claude-sonnet-5-6", require("straps").config)
+  assert.equals("low", short.effort("anthropic", entry))
+end)

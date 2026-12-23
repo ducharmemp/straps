@@ -538,6 +538,7 @@ it("reports a worker that ended before the stop as finished and releases every w
   for _, e in ipairs(events) do if e.index == 1 then fast = e.child end end
   assert.truthy(fast)
   assert(vim.wait(2000, function() return not loop.running(fast) end, 5))
+  assert(vim.wait(5000, function() return #events_for(2) > 0 end, 5), "entry 2 did not start")
   loop.stop(parent)
   wait_done(parent)
   assert.same({ "X" }, vim.fn.readfile(a))

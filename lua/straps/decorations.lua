@@ -59,6 +59,7 @@ function M.invalidate(buf)
 end
 
 function M.header(buf, ns, row, blk, role, opts)
+  opts.undo_restore = false
   if running or #callbacks.header == 0 then
     api.nvim_buf_set_extmark(buf, ns, row, 0, opts)
     return

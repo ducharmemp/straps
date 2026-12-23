@@ -1,6 +1,51 @@
 local M = {}
 local records = {}
 local answer_ns = vim.api.nvim_create_namespace("straps.child_answer")
+local unloaded_answer_rows = {}
+
+local endings = {
+  ok = "finished",
+  error = "crashed",
+  max_turns = "hit its turn limit",
+  stalled = "stopped without producing an answer",
+  blank = "stopped without producing an answer",
+  truncated = "was cut off at its output token limit, so its answer is incomplete",
+  refused = "stopped because the model refused the request",
+  cancelled = "was cancelled",
+}
+
+function M.ending(reason, stopped)
+  if stopped and reason ~= "ok" then return "was stopped before it finished" end
+  if stopped == false and reason == "cancelled" then return "was cancelled by its provider" end
+  return endings[tostring(reason)] or ("ended (" .. tostring(reason) .. ")")
+end
+
+local function mark_answer(child, row)
+  unloaded_answer_rows[child] = nil
+  row = math.min(row, vim.api.nvim_buf_line_count(child) - 1)
+  vim.api.nvim_buf_set_extmark(child, answer_ns, row, 0, { id = 1, right_gravity = false })
+end
+
+local function answer_row(child)
+  return unloaded_answer_rows[child] or vim.api.nvim_buf_get_extmark_by_id(child, answer_ns, 1, {})[1]
+end
+
+vim.api.nvim_create_autocmd({ "BufUnload", "BufReadPost", "BufNewFile", "BufWipeout" }, {
+  group = vim.api.nvim_create_augroup("straps_child_answer", { clear = true }),
+  callback = function(ev)
+    local child = ev.buf
+    if ev.event == "BufWipeout" then
+      unloaded_answer_rows[child] = nil
+    elseif ev.event == "BufUnload" then
+      unloaded_answer_rows[child] = answer_row(child)
+    elseif unloaded_answer_rows[child] then
+      vim.schedule(function()
+        local row = unloaded_answer_rows[child]
+        if row and vim.api.nvim_buf_is_loaded(child) then mark_answer(child, row) end
+      end)
+    end
+  end,
+})
 
 local function without_declarations(text)
   local evidence, kept, removed = require("straps.evidence"), {}, false
@@ -21,12 +66,12 @@ end
 
 function M.answer(child)
   if not vim.api.nvim_buf_is_loaded(child) then return "" end
-  local mark = vim.api.nvim_buf_get_extmark_by_id(child, answer_ns, 1, {})
-  if not mark[1] then return "" end
+  local row = answer_row(child)
+  if not row then return "" end
   local state = require("straps.state")
   local first
   for i, block in ipairs(state.list_blocks(child)) do
-    if block.marker_lnum > mark[1] + 1 then first = i; break end
+    if block.marker_lnum > row + 1 then first = i; break end
   end
   if not first then return "" end
   local messages = state.messages(child, first)
@@ -96,8 +141,7 @@ function M.matches(record, ctx)
 end
 
 local function answer_after_transcript(child)
-  local row = math.max(0, require("straps.state").transcript_end(child) - 1)
-  vim.api.nvim_buf_set_extmark(child, answer_ns, row, 0, { id = 1, right_gravity = false })
+  mark_answer(child, math.max(0, require("straps.state").transcript_end(child) - 1))
 end
 
 function M.start(child, run, record)

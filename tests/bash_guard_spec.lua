@@ -391,6 +391,22 @@ it("glob raises a prefixed error for an unbalanced brace and supports {a,b}", fu
   assert.truthy(out:find("loop.lua", 1, true) and out:find("state.lua", 1, true), out)
 end)
 
+it("glob refuses a backtick pattern before Vim can run it", function()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  for i, command in ipairs({ "`touch %s; echo x`", "`=writefile(['x'],'%s')`", "*{a}`touch %s`" }) do
+    local marker = dir .. "/marker" .. i
+    local input = { pattern = command:format(marker) }
+    assert.is_true((registry.call("hook.confirm", "glob", input, ctx)))
+    for _, call_ctx in ipairs({ ctx, { bufnr = 0 } }) do
+      local ok, err = pcall(registry.call, "tool.glob", input, call_ctx)
+      assert.is_nil(vim.uv.fs_stat(marker), input.pattern)
+      assert.is_false(ok)
+      assert.truthy(err:find("glob: the pattern must not contain a backtick", 1, true), err)
+    end
+  end
+end)
+
 it("run_quickfix runs in Neovim's global working directory", function()
   local dir = vim.uv.fs_realpath(vim.fn.tempname():match("^(.*)/"))
   local saved = vim.fn.getcwd
@@ -516,6 +532,10 @@ it("loop.lua's exit_code maps a killed run to a failing exit value", function()
   assert.are.same({ 138 }, { exit_code("bash", "exit code: 0 (killed by signal 10)\nstdout:\n") })
   assert.are.same({ -1 }, { exit_code("run_quickfix", "exit code: 0 (killed: exceeded timeout of 300 ms)\n") })
   assert.are.same({ -1 }, { exit_code("bash", "exit code: 0 (killed: output exceeded 262144 bytes)\n") })
+  assert.are.same({ -1 }, { exit_code("bash", "exit code: unknown (killed: exceeded timeout of 300 ms)\n") })
+  assert.are.same({ -1 }, { exit_code("run_in_terminal", "exit code: 0 (stopped: exceeded timeout of 500 ms)\n") })
+  assert.is_nil(exit_code("bash", "exit code: 0\nstdout:\n(killed: no)"))
+  assert.is_nil(exit_code("bash", "exit code: 0"))
   assert.are.same({ 143 }, { exit_code("bash", "exit code: 143 (killed: exceeded timeout of 300 ms)\n") })
   assert.are.same({ 2 }, { exit_code("bash", "exit code: 2\n") })
   assert.are.same({}, { exit_code("bash", "exit code: 0\nstdout:\n(killed by signal 10)\n") })

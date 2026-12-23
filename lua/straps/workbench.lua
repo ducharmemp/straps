@@ -106,11 +106,13 @@ function M.confirm(name, input, ctx, call_id, present, spec)
   }
   local release_attention = require("straps.attention").wait(ctx, "permission")
   local ok, choice = ctx.await(function(done)
+    local close
     pending[bufnr] = record
     local function finish(success, result)
       if pending[bufnr] ~= record then return end
       pending[bufnr] = nil
       if record.entry then by_entry[record.entry] = nil end
+      if close then close() end
       record.release()
       release_attention()
       close_preview(record)
@@ -123,7 +125,7 @@ function M.confirm(name, input, ctx, call_id, present, spec)
     entry.present = function()
       record.deciding = true
       local success, result = pcall(present)
-      finish(success, result)
+      if success then entry.done(result) else finish(false, result) end
     end
     entry.done = function(result)
       record.deciding = true
@@ -131,6 +133,7 @@ function M.confirm(name, input, ctx, call_id, present, spec)
     end
     record.release = dock.defer(bufnr, entry)
     ctx.on_cancel(function() finish(true, nil) end)
+    if pending[bufnr] == record then close = require("straps.relay").permission(ctx, entry) end
     redraw(bufnr)
   end)
   if not ok then error(choice, 0) end

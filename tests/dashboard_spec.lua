@@ -401,6 +401,67 @@ it("R clears the session summary cache and renders once", function()
   assert(type(after) == "string" and #after >= 0, "agents buffer did not render after R")
 end)
 
+it("g<CR> loads the global registry before it starts a saved session", function()
+  local home = vim.fn.tempname()
+  vim.fn.mkdir(home .. "/config/nvim/straps", "p")
+  vim.fn.mkdir(home .. "/sessions", "p")
+  vim.fn.writefile(vim.split([==[
+local r = require("straps.registry")
+r.define{ name = "hook.guard.saved_start", kind = "hook", doc = "test",
+  source = "return function(op, name) if op == 'before' and name == 'saved_start' then return false, 'denied by the global guard' end end" }
+r.define{ name = "tool.saved_start", kind = "tool", capability = "read", doc = "test",
+  input_schema = { type = "object", properties = vim.empty_dict() },
+  source = "return function() _G.tool_ran = true return 1 end" }
+]==], "\n"), home .. "/config/nvim/straps/init.lua")
+  vim.fn.writefile({ "%%[straps:system]%%", "sys", "", "%%[straps:user]%%", "go", "" }, home .. "/sessions/20260101-000000-1.straps")
+  local script = home .. "/child.lua"
+  vim.fn.writefile(vim.split([==[
+require("straps").setup({ session_dir = vim.env.SAVED_START .. "/sessions", terminal_status = false })
+local ui, loop = require("straps.ui"), require("straps.loop")
+_G.tool_ran, _G.offered = false, {}
+require("straps.registry").define({ name = "fn.provider", kind = "fn", source = [=[return function(req)
+  local offered = false
+  for _, t in ipairs(req.tools or {}) do offered = offered or t.name == "saved_start" end
+  table.insert(_G.offered, offered)
+  if #_G.offered > 1 then return { stop_reason = "end_turn", content = { { type = "text", text = "finished" } } } end
+  return { stop_reason = "tool_use", content = { { type = "tool_use", id = "s1", name = "saved_start", input = {} } } }
+end]=] })
+local buf = ui.open_agents("")
+vim.cmd("normal! zR")
+for lnum = 1, vim.api.nvim_buf_line_count(buf) do
+  local entry = ui._agents_line(buf, lnum)
+  if entry and entry.path then vim.api.nvim_win_set_cursor(0, { lnum, 0 }) end
+end
+ui._agents_key(buf, "gcr")
+vim.wait(10000, function() return #_G.offered > 1 and #loop.running_sessions() == 0 end, 10)
+local session = vim.fn.bufnr("20260101-000000-1.straps")
+local text = table.concat(vim.api.nvim_buf_get_lines(session, 0, -1, false), "\n")
+io.write("RESULT" .. vim.json.encode({ offered = _G.offered, ran = _G.tool_ran,
+  denied = text:find("denied by the global guard", 1, true) ~= nil }))
+vim.cmd("qa!")
+]==], "\n"), script)
+  local child = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "--cmd", "set rtp^=" .. root, "-c", "luafile " .. script },
+    { text = true, env = { SAVED_START = home, HOME = home, XDG_CONFIG_HOME = home .. "/config", XDG_DATA_HOME = home .. "/data",
+      XDG_STATE_HOME = home .. "/state", XDG_CACHE_HOME = home .. "/cache" } }):wait(30000)
+  local encoded = assert(child.stdout:match("RESULT(%b{})"), child.stdout .. child.stderr)
+  local result = vim.json.decode(encoded)
+  assert(result.offered[1], "the first request lacks the global tool: " .. encoded)
+  assert(result.denied, "the global guard did not deny the call: " .. encoded)
+  assert(not result.ran, "the guarded tool ran: " .. encoded)
+end)
+
+it("labels truncated and refused runs", function()
+  local b = state.new_session()
+  local buf = ui.open_agents("")
+  for reason, label in pairs({ truncated = "cut off", refused = "refused" }) do
+    vim.b[b].straps_run_reason = reason
+    registry.try_call("fn.agents_render", buf)
+    local row = assert(find_row(buf, function(e) return e and e.bufnr == b end))
+    local text = lines_of(buf)[row]
+    assert(vim.endswith(text, " " .. label), text)
+  end
+end)
+
 it("x prompts when descendants run; Cancel preserves, Stop stops parent", function()
   local ui = require("straps.ui")
   local state = require("straps.state")

@@ -146,6 +146,69 @@ it("parse stays valid: alternating roles, ids intact, old inputs {}", function()
   assert(uses.t4.input.pad and uses.t5.input.pad, "recent tool_use inputs were touched")
 end)
 
+it("keeps the user's answers to ask_user and ask_app with their questions, and compacts other results", function()
+  local words = ("Do not push anything. "):rep(20)
+  local cases = {
+    { "ask_user", "user answered: " .. words, true },
+    { "ask_user", "user chose option 2: " .. words, true },
+    { "ask_user", "user dismissed the question without choosing " .. words, false },
+    { "ask_app", vim.json.encode({ text = words, note = "not quoted" }), true },
+    { "ask_app", vim.json.encode({ text = words, reply_to = "q" }), true },
+    { "ask_app", "note " .. words, false },
+    { "ask_app", vim.json.encode({ text = words, note = "not quoted" }), false, true },
+    { "fat", "user answered: " .. words, false },
+  }
+  for i, case in ipairs(cases) do
+    local b = state.new_session()
+    state.append(b, "user", nil, "go")
+    state.append(b, "assistant", nil, "asking")
+    state.append(b, "tool_use", { id = "q", name = case[1] }, vim.json.encode({ question = ("Push now? "):rep(60) }))
+    state.append(b, "tool_use", { id = "other", name = "fat" }, vim.json.encode({ pad = ("other input "):rep(60) }))
+    state.append(b, "tool_result", { id = "q", is_error = case[4] == true }, case[2])
+    state.append(b, "tool_result", { id = "other" }, "other result\n" .. ("fat "):rep(60))
+    local before = buf_text(b)
+    local out = registry.call("fn.compact", b, { keep_turns = 0 })
+    local text = buf_text(b)
+    assert.equals(case[3], text:find(case[2], 1, true) ~= nil, "answer of case " .. i)
+    assert.equals(case[3], text:find("Push now? Push now?", 1, true) ~= nil, "question of case " .. i)
+    assert.is_nil(text:find("other input other input", 1, true))
+    assert.matches("] other result", text, 1, true)
+    assert.matches(case[3] and "^compacted 2 blocks" or "^compacted 4 blocks", out)
+    assert.is_true(#text < #before)
+  end
+end)
+
+it("replaces only the large content of an answered question, and keeps the block valid JSON", function()
+  local question, options = ("Push now? "):rep(60), { "yes", { label = "no", preview = ("diff "):rep(60) } }
+  for _, tool in ipairs({ "ask_user", "ask_app" }) do
+    local answer = tool == "ask_user" and "user chose option 1: yes" or vim.json.encode({ text = "yes", reply_to = "q" })
+    for _, case in ipairs({
+      { "\n  first \"line\" é " .. ("z"):rep(200000), "[compacted: was 200019 bytes]   first \"line\" é " .. ("z"):rep(62) },
+      { ("z"):rep(200), ("z"):rep(200) },
+      { ("z"):rep(201), "[compacted: was 201 bytes] " .. ("z"):rep(80) },
+      { nil, nil },
+    }) do
+      local b = state.new_session()
+      state.append(b, "user", nil, "go")
+      state.append(b, "tool_use", { id = "q", name = tool },
+        vim.json.encode({ question = question, options = options, content = case[1], filetype = "diff",
+          empty = {}, object = vim.empty_dict() }))
+      state.append(b, "tool_result", { id = "q", is_error = false }, answer)
+      state.append(b, "assistant", nil, "later")
+      local size = buf_bytes(b)
+      local out = registry.call("fn.compact", b, { keep_turns = 0 })
+      assert.matches(case[1] ~= case[2] and "^compacted 1 blocks" or "^nothing to compact", out)
+      local input = state.parse(b).messages[2].content[1].input
+      assert.same({ question = question, options = options, content = case[2], filetype = "diff", empty = {}, object = {} }, input)
+      assert.matches('"empty":[]', buf_text(b), 1, true)
+      assert.matches('"object":{}', buf_text(b), 1, true)
+      assert.matches(answer, buf_text(b), 1, true)
+      assert.is_true(buf_bytes(b) <= size)
+      assert.equals("nothing to compact", registry.call("fn.compact", b, { keep_turns = 0 }))
+    end
+  end
+end)
+
 it("second fn.compact is a stable no-op", function()
   local size = buf_bytes(bufnr)
   local s2 = registry.call("fn.compact", bufnr)

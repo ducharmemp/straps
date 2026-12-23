@@ -45,14 +45,14 @@ end
 
 -- A transcript with three finished tool turns plus a trailing user block. Built
 -- through state.append (the writer of record), so escaping matches production.
-local function build_transcript()
+local function build_transcript(user_prefix)
   local bufnr = state.new_session()
   -- Prose blocks are padded past the receipt's own length: a real dead end is
   -- long reasoning, and a block smaller than its receipt is deliberately left
   -- alone (excising it would grow the transcript).
   local prose = " " .. string.rep("w", 400)
   for n = 1, 3 do
-    state.append(bufnr, "user", nil, "question " .. n .. prose)
+    state.append(bufnr, "user", nil, (user_prefix or "") .. "question " .. n .. prose)
     state.append(bufnr, "assistant", nil, "thinking about " .. n .. prose)
     state.append(bufnr, "tool_use", { id = "t" .. n, name = "fat" },
       '{\n  "n": ' .. n .. ',\n  "pad": "' .. string.rep("p", 300) .. '"\n}')
@@ -199,11 +199,11 @@ it("parse stays valid after excision: pairing, alternation, first role", functio
 end)
 
 it("excised prose blocks keep non-empty content (never dropped by parse)", function()
-  local bufnr = build_transcript()
+  local bufnr = build_transcript("[straps] ")
   -- The first prose blocks with real content: parse DROPS a prose block whose
   -- content is empty, which would change roles/alternation, so the receipt must
   -- always be non-empty text. (user #1 is new_session's empty prompt block,
-  -- which has nothing to excise; user #2 is the first real question.)
+  -- which has nothing to excise; user #2 is the first notice.)
   excise(bufnr, { blocks = { idx(bufnr, "user", 2), idx(bufnr, "assistant", 1) }, note = "x" })
   local parsed = state.parse(bufnr)
   local roles = {}
@@ -221,7 +221,7 @@ it("inline text on a prose marker line is reclaimed too", function()
   local b = state.list_blocks(bufnr)[i]
   -- Put text on the marker line itself (people type on the prompt marker).
   vim.api.nvim_buf_set_lines(bufnr, b.marker_lnum - 1, b.marker_lnum,
-    false, { "%%[straps:user]%% INLINE_SECRET " .. string.rep("z", 500) })
+    false, { "%%[straps:user]%% [straps] INLINE_SECRET " .. string.rep("z", 500) })
   excise(bufnr, { blocks = { i }, note = "inline" })
   local text = buf_text(bufnr)
   assert(not text:find("INLINE_SECRET", 1, true), "inline marker-line text survived excision")
@@ -229,6 +229,97 @@ it("inline text on a prose marker line is reclaimed too", function()
 end)
 
 -- ------------------------------------------------------------------ guards
+
+it("refuses a named block the user wrote and names it", function()
+  local bufnr = build_transcript()
+  local question = idx(bufnr, "user", 2)
+  local before = buf_text(bufnr)
+  local ok, err = pcall(excise, bufnr, { blocks = { idx(bufnr, "tool_result", 1), question }, note = "tidy" })
+  assert.is_false(ok)
+  assert.matches("the user wrote block " .. question .. ";", err, 1, true)
+  assert.equals(before, buf_text(bufnr))
+  assert.matches("%[locked: written by the user%] question 1", excise(bufnr, {}))
+end)
+
+it("a range skips blocks the user wrote and reports each one", function()
+  local bufnr = build_transcript()
+  local question = idx(bufnr, "user", 2)
+  local out = excise(bufnr, { range = prefix_range(bufnr), note = "tidy" })
+  assert.matches("block " .. question .. ": written by the user", out, 1, true)
+  assert.matches("question 1 " .. string.rep("w", 400), buf_text(bufnr), 1, true)
+end)
+
+it("keeps the user's ask_user answers and phone messages, and excises other results", function()
+  local words = string.rep("never push ", 60)
+  local cases = {
+    { "ask_user", "user answered: " .. words, true },
+    { "ask_user", "user answered (free text): " .. words, true },
+    { "ask_user", "user chose option 2: " .. words, true },
+    { "ask_user", "user dismissed the question without choosing " .. words, false },
+    { "ask_user", "user answered: " .. words, false, true },
+    { "ask_app", vim.json.encode({ text = words, note = "not quoted" }), true },
+    { "ask_app", vim.json.encode({ text = words, reply_to = "q" }), true },
+    { "ask_app", vim.json.encode({ text = words }), false },
+    { "ask_app", vim.json.encode({ text = words, reply_to = "q" }), false, true },
+    { "ask_app", "note " .. words, false },
+    { "fat", "user answered: " .. words, false },
+    { "fat", vim.json.encode({ text = words, note = "not quoted" }), false },
+    { "fat", vim.json.encode({ text = words, reply_to = "q" }), false },
+  }
+  for i, case in ipairs(cases) do
+    local bufnr = build_transcript()
+    state.append(bufnr, "assistant", nil, "asking")
+    state.append(bufnr, "tool_use", { id = "q" .. i, name = case[1] }, vim.json.encode({ question = string.rep("Push now? ", 60) }))
+    state.append(bufnr, "tool_result", { id = "q" .. i, is_error = case[4] == true }, case[2])
+    local block = #state.list_blocks(bufnr)
+    state.append(bufnr, "user", nil, "next")
+    state.append(bufnr, "assistant", nil, "later turn")
+    local before = buf_text(bufnr)
+    local question_ok, question_out = pcall(excise, bufnr, { blocks = { block - 1 }, note = "tidy" })
+    assert.equals(not case[3], question_ok, "question of case " .. i .. ": " .. tostring(question_out))
+    assert.equals(case[3], buf_text(bufnr):find("Push now? Push now?", 1, true) ~= nil)
+    local ok, out = pcall(excise, bufnr, { blocks = { block }, note = "tidy" })
+    assert.equals(not case[3], ok, "case " .. i .. ": " .. tostring(out))
+    if case[3] then
+      assert.matches("the user wrote block " .. block .. ";", out, 1, true)
+      assert.matches("the user answered the question in block " .. block - 1 .. ";", question_out, 1, true)
+      local _, both = pcall(excise, bufnr, { blocks = { block - 1, block }, note = "tidy" })
+      assert.matches("the user wrote block " .. block .. ";", both, 1, true)
+      assert.matches("the user answered the question in block " .. block - 1 .. ";", both, 1, true)
+      assert.equals(before, buf_text(bufnr))
+      assert.matches("[locked: question the user answered]", excise(bufnr, {}), 1, true)
+      local ranged = excise(bufnr, { range = { from = block - 1, to = block }, note = "tidy" })
+      assert.matches("block " .. block .. ": written by the user", ranged, 1, true)
+      assert.matches("block " .. block - 1 .. ": question the user answered", ranged, 1, true)
+      assert.equals(before, buf_text(bufnr))
+      assert.matches("never push never push", buf_text(bufnr), 1, true)
+    else
+      assert.is_nil(buf_text(bufnr):find("never push never push", 1, true))
+    end
+  end
+end)
+
+it("treats a submitted block as user text even when it starts like a notice", function()
+  local bufnr = build_transcript()
+  require("straps.provenance").append(bufnr, "[straps] " .. string.rep("typed ", 100))
+  state.append(bufnr, "assistant", nil, "later turn")
+  local submitted = #state.list_blocks(bufnr) - 1
+  local ok, err = pcall(excise, bufnr, { blocks = { submitted }, note = "tidy" })
+  assert.is_false(ok)
+  assert.matches("the user wrote block " .. submitted, err, 1, true)
+end)
+
+it("excises harness and agent notices in user blocks", function()
+  local bufnr = build_transcript()
+  state.append(bufnr, "user", nil, "[straps] " .. string.rep("harness ", 80))
+  state.append(bufnr, "assistant", nil, "reply")
+  state.append(bufnr, "user", nil, state.agent_message("helper", 7, string.rep("report ", 80)))
+  state.append(bufnr, "assistant", nil, "later turn")
+  local n = #state.list_blocks(bufnr)
+  assert.matches("^excised 2 block", excise(bufnr, { blocks = { n - 3, n - 1 }, note = "tidy" }))
+  assert.is_nil(buf_text(bufnr):find("harness harness", 1, true))
+  assert.is_nil(buf_text(bufnr):find("report report", 1, true))
+end)
 
 it("the system block is never excisable", function()
   local bufnr = build_transcript()
@@ -417,7 +508,7 @@ it("multi-block excision is bottom-up: no block is eaten", function()
   for i, b in ipairs(state.list_blocks(bufnr)) do kinds_before[i] = b.kind end
   -- Non-contiguous targets across the whole prefix, given out of order: the
   -- case where a stale snapshot deletes a later block instead of editing it.
-  local last = inflight_idx(bufnr) - 1
+  local last = inflight_idx(bufnr) - 2
   excise(bufnr, { blocks = { 2, 5, 4, last, 6 }, note = "scattered" })
   local after = state.list_blocks(bufnr)
   assert(#after == n_before,

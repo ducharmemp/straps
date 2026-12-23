@@ -187,7 +187,7 @@ function M.approve(ctx, facts, validate)
   if ctx.on_cancel then ctx.on_cancel(clear_pending) end
   local ok_review, choice = pcall(require("straps.dock").confirm, ctx, function()
     return vim.fn.confirm(title, "&Yes\n&No", 2)
-  end, { name = "spawn provider disclosure", title = title, target = label,
+  end, { relay = true, name = "spawn provider disclosure", title = title, target = label,
     choices = { { key = "y", label = "Yes", index = 1 }, { key = "n", label = "No", index = 2 } } })
   if pending[ctx.bufnr] ~= ticket then return false, "spawn: provider disclosure review expired" end
   clear_pending()

@@ -58,17 +58,27 @@ function M.confirm(ctx, present, spec)
   local review = require("straps.permission_review")
   local mode = review.mode()
   if not (ctx and ctx.await and ctx.on_cancel and coroutine.running()) then return present() end
-  if mode ~= "deferred" and not M.visible(ctx.bufnr) then return present() end
+  if mode ~= "deferred" and not M.visible(ctx.bufnr) and not (spec and spec.relay and require("straps.relay").active()) then return present() end
   local release_attention = require("straps.attention").wait(ctx, "permission")
+  if spec and spec.check then
+    local valid, err = pcall(spec.check)
+    if not valid then release_attention(); error(err, 0) end
+  end
   local ok, choice = ctx.await(function(done)
-    local release
+    local release, close, finished
     local entry = { spec = spec, mode = mode }
     entry.present = function()
+      if finished then return end
       local success, result = pcall(present)
+      if success then return entry.done(result) end
+      finished = true
+      if close then close() end
       release()
-      done(success, result)
+      done(false, result)
     end
     entry.done = function(result)
+      if finished then return end
+      finished = true
       release()
       done(true, result)
     end
@@ -79,10 +89,10 @@ function M.confirm(ctx, present, spec)
       return
     end
     ctx.on_cancel(function()
-      release()
+      entry.done(nil)
       release_attention()
-      done(true, nil)
     end)
+    if not finished then close = require("straps.relay").permission(ctx, entry) end
   end)
   release_attention()
   if not ok then error(choice, 0) end

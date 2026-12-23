@@ -197,8 +197,7 @@ function M.run_command(cmd, stdin, ctx, opts)
   local timeout_ms = opts.timeout_ms
   local out, err = {}, {}
   local total = 0
-  local overflow, finished, timed_out = false, false, false
-  local proc, read_error
+  local overflow, read_error = false, nil
   local release = registry().try_call("fn.subprocess_acquire", ctx, { tool = opts.tool, bufnr = ctx.bufnr, cmd = cmd })
     or function() end
   if opts.check and not opts.strict then
@@ -208,21 +207,17 @@ function M.run_command(cmd, stdin, ctx, opts)
       return { stale = ok and why or "command validation failed" }
     end
   end
-  local function kill_tree(sig)
-    if not (proc and proc.pid) then return end
-    local ok = pcall(function() assert(vim.uv.kill(-proc.pid, sig)) end)
-    if not ok then pcall(function() proc:kill(sig) end) end
-  end
+  local run = require("straps.process_group").command(ctx, timeout_ms, release)
   local eof = {}
   local function take(dst, failure, chunk)
     if opts.strict then
       if failure or eof[dst] then read_error = true end
       if chunk == nil then eof[dst] = true end
     end
-    if not chunk or chunk == "" or overflow then return end
+    if run.finished or not chunk or chunk == "" or overflow then return end
     if total + #chunk > cap then
       overflow = true
-      kill_tree("sigkill")
+      run.kill()
       return
     end
     total = total + #chunk
@@ -239,31 +234,12 @@ function M.run_command(cmd, stdin, ctx, opts)
         return
       end
     end
-    local ok_spawn, spawned = pcall(vim.system, { bash, "-lc", cmd }, {
+    run.start({ bash, "-lc", cmd }, {
       cwd = cwd,
-      detach = true,
       stdin = stdin or false,
       stdout = function(failure, chunk) take(out, failure, chunk) end,
       stderr = function(failure, chunk) take(err, failure, chunk) end,
-    }, function(r)
-      finished = true
-      release()
-      resolve(r)
-    end)
-    if not ok_spawn then
-      finished = true
-      release()
-      resolve({ code = -1, spawn_error = tostring(spawned) })
-      return
-    end
-    proc = spawned
-    if ctx.on_cancel then ctx.on_cancel(function() kill_tree("sigkill") end) end
-    vim.defer_fn(function()
-      if finished then return end
-      timed_out = true
-      kill_tree("sigterm")
-      vim.defer_fn(function() if not finished then kill_tree("sigkill") end end, 2000)
-    end, timeout_ms)
+    }, resolve)
   end)
   return {
     stale = res.stale,
@@ -274,7 +250,7 @@ function M.run_command(cmd, stdin, ctx, opts)
     stdout = table.concat(out),
     stderr = table.concat(err),
     overflow = overflow,
-    timed_out = timed_out,
+    timed_out = res.timed_out or false,
   }
 end
 

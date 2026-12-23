@@ -27,7 +27,7 @@ local registry = require("straps.registry")
 -- session tool, the agents/models tools between fetch_url and permissions).
 local REFERENCE = {
   "tool.read_file", "tool.write_file", "tool.edit_file", "tool.patch_file",
-  "fn.reconcile_buf", "fn.check_writer", "fn.mark_seen",
+  "fn.reconcile_buf", "fn.check_writer", "fn.mark_seen", "fn.save_file_buf",
   "fn.peer_agents",
   "tool.bash", "tool.run_in_terminal", "tool.run_quickfix",
   "tool.spawn", "tool.spawn_wait",

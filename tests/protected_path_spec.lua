@@ -89,7 +89,7 @@ local function gate(name, input, keys, answer)
   local prompts = {}
   local real = vim.fn.confirm
   vim.fn.confirm = function(message, choices)
-    prompts[#prompts + 1] = { message = message, choices = choices }
+    prompts[#prompts + 1] = { message = message:gsub("\n↪ ", ""), choices = choices }
     return answer or 2
   end
   local ok, allowed, reason = pcall(registry.call, "hook.confirm", name, input, { bufnr = buf })

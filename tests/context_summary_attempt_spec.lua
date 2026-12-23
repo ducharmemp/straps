@@ -46,6 +46,45 @@ it("shares call limits across spans and returns cumulative detached usage snapsh
   assert.equals(2, a.snapshot().limits.max_calls)
 end)
 
+it("charges the reported usage instead of the reservation and keeps the reservation without usage", function()
+  local a = attempt({ thinking_tokens = 20, max_output_tokens = 10, max_total_tokens = 300, count_request = function() return 100 end })
+  local reported = valid:gsub('complete = true', 'complete = true, usage = {input_tokens=30,output_tokens=25,cache_read_input_tokens=4,cache_creation_input_tokens=1}')
+  provider(reported)
+  assert.equals(60, assert(a.generate(sources)).usage.reserved_tokens)
+  provider(valid)
+  assert.equals(190, assert(a.generate(sources)).usage.reserved_tokens)
+  failed("budget", a.generate(sources))
+  provider((reported:gsub("output_tokens=25", "output_tokens=31")))
+  a = attempt({ thinking_tokens = 20, max_output_tokens = 10, count_request = function() return 100 end })
+  failed("generation", a.generate(sources))
+  assert.equals(130, a.snapshot().usage.reserved_tokens)
+  failed("invalid", summary.new_attempt({ thinking_tokens = -1 }))
+end)
+
+for _, case in ipairs({ { 30, 1000 }, { 36, 500 }, { 36, 1000 }, { 42, 500 } }) do
+  it(("summarizes %d KB with summaries of %d bytes within the default budget"):format(case[1], case[2]), function()
+    _G.summary_bytes = case[2]
+    provider('local refs = {} for i, s in ipairs(req.sources) do refs[i] = s.ref end; '
+      .. 'return { summary = ("s"):rep(_G.summary_bytes), complete = true, source_refs = refs, stop_reason = "end_turn", '
+      .. 'usage = { input_tokens = math.ceil(#vim.json.encode(req) / 3), output_tokens = 2000 } }')
+    local a = attempt({ thinking_tokens = 8192 })
+    assert(a.generate({ { kind = "tool_result", id = "x", text = ("a"):rep(case[1] * 1000) } }))
+    assert.is_true(a.snapshot().usage.calls > 5)
+  end)
+end
+
+it("requests 4096 output tokens by default and fits five requests of full size without reported usage", function()
+  local a = attempt({ count_request = function() return 8192 end })
+  provider("_G.summary_output_limit, _G.summary_thinking = req.max_output_tokens, req.thinking_tokens;" .. valid)
+  assert(attempt({ thinking_tokens = 7 }).generate(sources))
+  assert.equals(7, _G.summary_thinking)
+  _G.summary_attempt_calls = 0
+  for _ = 1, 5 do assert(a.generate(sources)) end
+  failed("budget", a.generate(sources))
+  assert.equals(4096, _G.summary_output_limit)
+  assert.equals(5, _G.summary_attempt_calls)
+end)
+
 it("shares reserved token limits across spans and keeps failed provider calls charged", function()
   local a = attempt({ max_output_tokens = 10, max_total_tokens = 220, count_request = function() return 100 end })
   provider('_G.summary_attempt_calls = _G.summary_attempt_calls + 1; error("unavailable")')

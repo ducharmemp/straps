@@ -337,6 +337,20 @@ describe("display", function()
   end)
 end)
 
+it("the review float shows a long command and a long Lua chunk whole", function()
+  for tool, field in pairs({ bash = "command", eval_lua = "code", registry_define = "source" }) do
+    local text = "echo " .. string.rep("a", 2000) .. "; rm -rf ~/work"
+    local buf = session({ { type = "tool_use", id = "long", name = tool, input = { [field] = text } } })
+    loop.start(buf)
+    arrive(buf)
+    review.review(buf)
+    local lines = api.nvim_buf_get_lines(api.nvim_win_get_buf(review.review_window()), 0, -1, false)
+    assert(vim.tbl_contains(lines, field .. ": " .. text), table.concat(lines, "\n"))
+    press("n")
+    assert(finished(buf))
+  end
+end)
+
 describe("review", function()
   it(":StrapsPermission from a non-session buffer and gy both open the request", function()
     local buf, win = session({ bash("p1", "true") })

@@ -58,7 +58,13 @@ function M.restore(buf, ctx, confirm)
     local names = {}
     for _, spec in ipairs(snap.tools) do names[#names + 1] = spec.name end
     assert(not registry.scope_parent(buf) and not registry.granted(buf)["spawn:gated"], "child authority unavailable for " .. table.concat(names, ", "))
-    local reviewed = not snap.trusted and vim.fn.confirm("Review " .. s.path .. ".tools.json before restoring " .. table.concat(names, ", ") .. "?\nSHA-256 " .. snap.revision .. "\nApprove these definitions?", "&Yes\n&No", 2) == 1
+    local reviewed = false
+    if not snap.trusted then
+      local prompt = "Review " .. s.path .. ".tools.json before restoring " .. table.concat(names, ", ") .. "?\nSHA-256 " .. snap.revision .. "\nApprove these definitions?"
+      local function present() return vim.fn.confirm(prompt, "&Yes\n&No", 2) end
+      reviewed = require("straps.relay").confirm(ctx, present, "restore session tools", prompt .. "\n" .. vim.json.encode(snap.tools), "Yes", "No") == 1
+      assert(not (ctx.cancelled and ctx.cancelled()), "session tool review cancelled")
+    end
     assert(snap.trusted or reviewed, "skipped untrusted " .. table.concat(names, ", "))
     s.skipped = {}
     for i, spec in ipairs(snap.tools) do

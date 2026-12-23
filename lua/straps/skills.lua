@@ -34,6 +34,8 @@ Hook catalog
   local buf = require("straps.state").find_buf(path)
   if buf then require("straps.registry").call("fn.reconcile_buf", buf) end
 
+- hook.before_batch(calls, ctx). Fan-out. Runs once before the permission gates of a parallel read batch; straps discards
+  its return values and errors. No default.
 - hook.before_tool(name, input, ctx). Fan-out. Runs before each allowed tool call, pipeline stages included; straps
   discards its return values. No default.
 - hook.after_tool(name, input, result, ok, ctx) -> result|nil. Fan-out fold: each subscriber receives the current
@@ -41,8 +43,9 @@ Hook catalog
 - hook.on_turn_start(ctx, turn). Fan-out. Runs at the top of every turn, before the transcript is parsed, so a block
   it appends belongs to that turn. The default does nothing.
 - hook.on_run_start(ctx). Fan-out. The default posts the multiplayer notice when other agents are running.
-- hook.on_run_end(ctx, reason). Fan-out; reason is "ok", "cancelled", "max_turns", "stalled", "blank", "unverified" or "error". The
-  default does nothing. The builtin subscriber hook.on_run_end.notify_parent tells a parent its subagent finished.
+- hook.on_run_end(ctx, reason). Fan-out; reason is "ok", "cancelled", "max_turns", "stalled", "blank", "truncated",
+  "refused", "unverified" or "error". The default does nothing. The builtin subscriber hook.on_run_end.notify_parent
+  tells a parent its subagent finished.
 - hook.on_file_result(name, files, ctx). Fan-out. Observes successful read_file and glob results; return values have
   no effect. No default.
 - hook.on_progress(ev, ctx). Single-entry. Progress display; ev.type is start, thinking, tool, tool_done, gate,

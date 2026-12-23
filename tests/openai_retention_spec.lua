@@ -158,7 +158,14 @@ for _, operation in ipairs({ 'edit', 'excise', 'excise and undo' }) do
   it('retains only entries before a user block changed by ' .. operation, function()
     local middle = ('middle '):rep(80) .. 'end'
     run('one')
-    run(middle)
+    if operation == 'edit' then
+      run(middle)
+    else
+      state.append(buf, 'user', nil, '[straps] ' .. middle)
+      loop.start(buf)
+      assert(vim.wait(3000, function() return not loop.running(buf) end))
+      middle = '[straps] ' .. middle
+    end
     assert.same({ 'rs_1', 'rs_2' }, private_ids(run('three')))
     local before = state.transcript_lines(buf)
     if operation == 'edit' then
@@ -200,6 +207,17 @@ for _, operation in ipairs({ 'reload', 'copy' }) do
     assert.matches('answer 2', vim.json.encode(third.input))
   end)
 end
+
+it('replays reasoning when an earlier tool call has no result', function()
+  state.append_text(buf, 'old')
+  state.append(buf, 'tool_use', { id = 't9', name = 'x' }, '{"a":1}')
+  state.append(buf, 'user', nil, 'more')
+  state.append(buf, 'assistant', nil, 'ok')
+  state.append(buf, 'user', nil, '')
+  run('one')
+  assert.same({ 'rs_1' }, private_ids(run('two')))
+  assert.same({ 'rs_1', 'rs_2' }, private_ids(run('three')))
+end)
 
 it('withholds an encrypted response when the transcript changes before rendering', function()
   run('one')

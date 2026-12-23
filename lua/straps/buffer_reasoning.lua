@@ -111,6 +111,9 @@ function M.commit(s, version, buf, req, visible, insertions)
   local rows = state.transcript_end(buf)
   if not insertions then s.rows = rows; return end
   local live = state.parse(buf).messages
+  local newest = table.remove(live)
+  state.pair_tool_uses(live)
+  live[#live + 1] = newest
   local n = #req.messages
   local merged = req.messages[n] and req.messages[n].role == 'assistant'
   local target = merged and n or n + 1

@@ -33,8 +33,18 @@ end
 
 local grantable = { "edit", "delete", "exec", "lua", "net", "spawn" }
 
+local added = {}
+
+function M.add_category(name)
+  if not M.core_category(name) and not vim.tbl_contains(added, name) then added[#added + 1] = name end
+end
+
+function M.added_categories()
+  return vim.list_extend({}, added)
+end
+
 function M.grantable()
-  return vim.list_extend({}, grantable)
+  return vim.list_extend(vim.list_extend({}, grantable), added)
 end
 
 function M.core_category(name)

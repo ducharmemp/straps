@@ -122,16 +122,34 @@ local function submit(buf, source, capture)
       local receipt = ("[straps] PNG share approved (%s; %dx%d; %d bytes)"):format(source, meta.width, meta.height, meta.bytes)
       local prompt = ("Share this PNG once?\nSource: %s (%dx%d; %d bytes)\nTarget: %s\nSession: %s (#%d)\nDestination: %s / %s / %s (%s)\nRequest:\n%s")
         :format(source, meta.width, meta.height, meta.bytes, target, display_label(item.name) or "(unnamed)", buf, dest.provider, dest.model, dest.route, dest.endpoint, text)
-      if vim.fn.confirm(prompt, "&Cancel\n&Share once", 1) ~= 2 then return revoke(buf, item) end
-      if not current(buf, item) or loop.running(buf) then return refuse("PNG submission changed") end
-      item.text = text .. "\n\n" .. receipt
-      require("straps.provenance").mark(buf, text)
-      state.add_to_trailing_user(buf, receipt)
-      item.tick = api.nvim_buf_get_changedtick(buf)
-      if not current(buf, item) or tail(state.parse(buf)) ~= item.text then return refuse("PNG submission changed") end
-      item.ticket = {}
-      loop.start(buf, { image_ticket = item.ticket })
-      if item.ticket then revoke(buf, item) end
+      local function answer(choice)
+        if choice ~= 2 then return revoke(buf, item) end
+        if not current(buf, item) or loop.running(buf) then return refuse("PNG submission changed") end
+        item.text = text .. "\n\n" .. receipt
+        local submitted = require("straps.provenance").mark(buf, text)
+        state.add_to_trailing_user(buf, receipt)
+        item.tick = api.nvim_buf_get_changedtick(buf)
+        if not current(buf, item) or tail(state.parse(buf)) ~= item.text then return refuse("PNG submission changed") end
+        item.ticket = {}
+        loop.start(buf, { image_ticket = item.ticket, submitted = submitted })
+        if item.ticket then revoke(buf, item) end
+      end
+      local relay = require("straps.relay")
+      if not relay.active() then return answer(vim.fn.confirm(prompt, "&Cancel\n&Share once", 1)) end
+      local entry = { mode = "deferred", spec = relay.spec("PNG share", prompt, "Cancel", "Share once") }
+      local release = require("straps.dock").defer(buf, entry)
+      if not release then return revoke(buf, item) end
+      local close
+      item.cancel = function()
+        if close then close() end
+        release()
+      end
+      entry.done = function(choice)
+        item.cancel = nil
+        release()
+        vim.schedule(function() if pending[buf] == item then answer(choice) end end)
+      end
+      close = relay.permission({ bufnr = buf, cancelled = function() return pending[buf] ~= item end }, entry)
     end
     review()
   end

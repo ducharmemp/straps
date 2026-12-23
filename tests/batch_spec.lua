@@ -220,9 +220,11 @@ for _, case in ipairs({
   { label = "registry_define", first = "registry_define", flags = { read = true } },
   { label = "custom segment policy", policy = "fn.starts_segment", flags = { read = true } },
   { label = "custom capability policy", policy = "fn.capability", flags = { read = true } },
+  { label = "added category", category = "weather", flags = { read = true, capability = "weather" }, parallel = true },
 }) do
   it("selects the scheduling path for " .. case.label, function()
     reset()
+    if case.category then registry.add_category(case.category) end
     local first = case.first or "candidate"
     local source = [[return function() return "ok" end]]
     local buf = run({ { name = first, input = { paths = { tmp } } }, { name = "other" } }, function(b)
@@ -286,6 +288,62 @@ for _, phase in ipairs({ "gate", "launch" }) do
     expect_schedule({ r[2].content, r[2].is_error }, { reason, true })
   end)
 end
+
+local function with_batch_hook(calls, read, body, grant)
+  reset()
+  _G.B.batches = {}
+  local buf = run(calls, function(b)
+    if grant then registry.grant(b, "spawn:gated") end
+    for _, name in ipairs({ "alpha", "beta", "gamma" }) do
+      scoped(b, { name = "tool." .. name, kind = "tool", capability = grant and name == "gamma" and "net" or "read", read = read,
+        source = "return function() table.insert(_G.B.events, 'run') return 'ok' end" })
+    end
+    scoped(b, { name = "hook.before_batch.test", kind = "hook", source = body })
+  end)
+  return buf
+end
+local record_batch = [[return function(calls, ctx)
+  table.insert(_G.B.batches, vim.tbl_map(function(call) return call.name end, calls))
+  table.insert(_G.B.events, "batch")
+  for _, call in ipairs(calls) do call.input.changed = true end
+end]]
+
+it("calls hook.before_batch once before the first gate of a parallel batch", function()
+  local buf = with_batch_hook({ { name = "alpha", input = { id = 1 } }, { name = "beta" } }, true, record_batch)
+  assert.same({ { "alpha", "beta" } }, _G.B.batches)
+  assert.equals("batch", _G.B.events[1])
+  assert.is_nil(_G.B.confirms[1].input.changed)
+  assert.equals("ok", results(buf)[2].content)
+end)
+
+it("does not call hook.before_batch for a serial batch or a single call", function()
+  with_batch_hook({ { name = "alpha" }, { name = "beta" } }, nil, record_batch)
+  assert.same({}, _G.B.batches)
+  with_batch_hook({ { name = "alpha" } }, true, record_batch)
+  assert.same({}, _G.B.batches)
+end)
+
+it("leaves calls a child's grants refuse out of hook.before_batch", function()
+  with_batch_hook({ { name = "alpha" }, { name = "gamma" }, { name = "beta" } }, true, record_batch, true)
+  assert.same({ { "alpha", "beta" } }, _G.B.batches)
+  with_batch_hook({ { name = "alpha" }, { name = "gamma" } }, true, record_batch, true)
+  assert.same({}, _G.B.batches)
+end)
+
+it("leaves out a call whose input the gate refuses and runs the others", function()
+  for _, grant in ipairs({ false, true }) do
+    local buf = with_batch_hook({ { name = "alpha", input = { id = vim.NIL } }, { name = "beta" }, { name = "beta", input = { id = 2 } } },
+      true, record_batch, grant)
+    assert.same({ { "beta", "beta" } }, _G.B.batches)
+    assert.is_truthy(results(buf)[1].content:find("tool input must be data-only", 1, true), results(buf)[1].content)
+    assert.same({ "ok", "ok" }, { results(buf)[2].content, results(buf)[3].content })
+  end
+end)
+
+it("runs the batch when hook.before_batch raises", function()
+  local buf = with_batch_hook({ { name = "alpha" }, { name = "beta" } }, true, "return function() error('broken') end")
+  assert.same({ "ok", "ok" }, { results(buf)[1].content, results(buf)[2].content })
+end)
 
 it("every confirm of a segment happens before the first call runs", function()
   reset()

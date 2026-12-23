@@ -333,8 +333,8 @@ it("a vim.system that raises (EAGAIN) releases the slot and returns an error res
   vim.system = real_system
   assert(ok_wait, "tools hung after a raising spawn")
   assert(in_flight() == 0, "a raising spawn leaked a slot, in_flight=" .. in_flight())
-  assert(a.out and a.out:find("could not spawn", 1, true), "bash: " .. tostring(a.out) .. tostring(a.err))
-  assert(q.out and q.out:find("could not spawn", 1, true), "run_quickfix: " .. tostring(q.out) .. tostring(q.err))
+  assert(a.out and a.out:find("^exit code: %-1\nstdout:\n\nstderr:\nbash: could not spawn: .*EAGAIN: resource temporarily unavailable$"), "bash: " .. tostring(a.out) .. tostring(a.err))
+  assert(q.out and q.out:find("^exit code: %-1 %(could not spawn: .*EAGAIN: resource temporarily unavailable%)$"), "run_quickfix: " .. tostring(q.out) .. tostring(q.err))
   assert(g.out and g.out:find("could not spawn", 1, true), "grep: " .. tostring(g.out) .. tostring(g.err))
 end)
 

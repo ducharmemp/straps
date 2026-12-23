@@ -948,6 +948,42 @@ it("revert_seq surgically reverts one edit while keeping later edits", function(
   assert(now:find("FIVE", 1, true), "later edit (seq 2) was lost:\n" .. now)
 end)
 
+it("revert_seq on a branch reverts only that edit and does not bring back an undone one", function()
+  local path = vim.fn.tempname() .. ".txt"
+  local lines = { "base", "l2", "l3", "l4", "l5", "l6", "l7", "l8" }
+  vim.fn.writefile(lines, path)
+  local ctx = { bufnr = 0 }
+  registry.call("tool.edit_file", { path = path, old_string = "base", new_string = "FIRST" }, ctx)
+  registry.call("tool.undo_edit", { path = path, steps = 1 }, ctx)
+  registry.call("tool.edit_file", { path = path, old_string = "l8", new_string = "SECOND" }, ctx)
+  registry.call("tool.undo_edit", { path = path, revert_seq = 2 }, ctx)
+  assert.same(lines, vim.fn.readfile(path))
+end)
+
+it("steps follows the parent states of a branch and does not bring back an undone edit", function()
+  local path = vim.fn.tempname() .. ".txt"
+  local lines = { "base", "l2", "l3" }
+  vim.fn.writefile(lines, path)
+  local ctx = { bufnr = 0 }
+  local function edit(old, new) registry.call("tool.edit_file", { path = path, old_string = old, new_string = new }, ctx) end
+  edit("base", "FIRST")
+  registry.call("tool.undo_edit", { path = path, steps = 1 }, ctx)
+  edit("l3", "SECOND")
+  registry.call("tool.undo_edit", { path = path, steps = 1 }, ctx)
+  assert.same(lines, vim.fn.readfile(path))
+  edit("l2", "THIRD")
+  edit("THIRD", "FOURTH")
+  registry.call("tool.undo_edit", { path = path, steps = 2 }, ctx)
+  assert.same(lines, vim.fn.readfile(path))
+  edit("l2", "FIFTH")
+  edit("FIFTH", "SIXTH")
+  vim.api.nvim_buf_call(vim.fn.bufnr(path), function() vim.cmd("silent undo | silent write") end)
+  registry.call("tool.undo_edit", { path = path, steps = 1 }, ctx)
+  assert.same(lines, vim.fn.readfile(path))
+  registry.call("tool.undo_edit", { path = path, steps = 99 }, ctx)
+  assert.same(lines, vim.fn.readfile(path))
+end)
+
 it("revert_seq refuses with a conflict when later edits overlap", function()
   local path = vim.fn.tempname() .. ".txt"
   write_file(path, "alpha\nbeta\ngamma\n")

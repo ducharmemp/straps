@@ -273,6 +273,34 @@ it("disables thinking for isolated Anthropic summaries with a smaller output cap
   assert.has_error(function() registry.call("fn.provider", req, c) end)
 end)
 
+it("gives isolated summaries low effort and separate room for thinking", function()
+  registry.define(saved_provider)
+  define("fn.anthropic_api_key", "return function() return 'synthetic-key' end")
+  define("fn.openai_api_key", "return function() return 'synthetic-key', 'env' end")
+  straps.config.models = { { id = "adaptive-test", thinking = "adaptive", context = 1000000 } }
+  straps.config.openai_models = { { id = "reasoning-test", reasoning = true, context = 1000000 } }
+  straps.config.model, straps.config.openai_model = "adaptive-test", "reasoning-test"
+  local c = ctx(fixture())
+  c.context_prepare, c.context_isolated = true, true
+  local req = { system = "summary", messages = {}, tools = {}, context_max_output = 512, context_thinking_tokens = 8192 }
+  straps.config.provider = "anthropic"
+  local prepared = registry.call("fn.provider", req, c)
+  assert.are.equal(8704, prepared.body.max_tokens)
+  assert.are.equal(8704, prepared.output_reserve)
+  assert.same({ effort = "low" }, prepared.body.output_config)
+  req.context_thinking_tokens = nil
+  assert.are.equal(512, registry.call("fn.provider", req, c).body.max_tokens)
+  req.context_thinking_tokens = 8192
+  assert.is_nil(prepared.body.thinking)
+  straps.config.provider = "openai"
+  prepared = registry.call("fn.provider", req, c)
+  assert.are.equal(8704, prepared.body.max_output_tokens)
+  assert.same({ effort = "low" }, prepared.body.reasoning)
+  c.context_isolated = false
+  prepared = registry.call("fn.provider", req, c)
+  assert.are.equal(512, prepared.body.max_output_tokens)
+end)
+
 it("rechecks pins added while a summary is generated", function()
   local b = fixture()
   straps.config.context_management.mode = "summary"
@@ -287,6 +315,63 @@ it("rechecks pins added while a summary is generated", function()
   assert.is_false(ok)
   assert.is_truthy(tostring(err):find("protection", 1, true))
   assert.are.equal(old, text(b))
+end)
+
+it("reserves room for thinking only when the stock summarizer calls a model that thinks", function()
+  registry.define(saved_provider)
+  define("fn.anthropic_api_key", "return function() return 'synthetic-key' end")
+  straps.config.provider, straps.config.model = "anthropic", "adaptive-test"
+  straps.config.context_management.mode = "summary"
+  local stock, reserved = registry.get("fn.context_summarize"), {}
+  local generate = summary.generate
+  summary.generate = function(_, opts)
+    reserved[#reserved + 1] = opts.thinking_tokens
+    error("stop")
+  end
+  local ok, err = pcall(function()
+    for _, thinking in ipairs({ "adaptive", "budget" }) do
+      straps.config.models = { { id = "adaptive-test", thinking = thinking, context = 1000000 } }
+      local b = fixture()
+      pcall(management.boundary, b, ctx(b), {}, {}, nil)
+    end
+    straps.config.models[1].thinking = "adaptive"
+    define("fn.context_summarize", "return function() end")
+    local b = fixture()
+    pcall(management.boundary, b, ctx(b), {}, {}, nil)
+  end)
+  registry.define(stock)
+  summary.generate = generate
+  assert.is_true(ok, tostring(err))
+  assert.same({ 8192, 0, 0 }, reserved)
+end)
+
+it("sends the thinking room of the request and shrinks it to fit a small combined context", function()
+  registry.define(saved_provider)
+  straps.config.provider, straps.config.llamacpp_model = "llamacpp", "local"
+  straps.config.context_management.input_limit, straps.config.context_management.reserve_tokens = nil, 4096
+  local function limit(context, bytes)
+    straps.config.llamacpp_models = { { id = "local", context = context } }
+    local c, sent = ctx(fixture()), nil
+    local call = registry.call
+    registry.call = function(name, req, at)
+      if name == "fn.provider" and not at.context_prepare then
+        sent = call(name, req, setmetatable({ context_prepare = true }, { __index = at })).body.max_tokens
+        return { stop_reason = "end_turn", content = { { type = "text", text = '{"summary":"s"}' } } }
+      end
+      return call(name, req, at)
+    end
+    local ok, err = pcall(management.summarize, { system = "s", sources = { { text = ("a"):rep(bytes) } },
+      max_output_tokens = 4096, thinking_tokens = 3000 }, c)
+    registry.call = call
+    return ok, ok and sent or err
+  end
+  assert.same({ true, 7096 }, { limit(40000, 6000) })
+  local ok, sent = limit(12288, 6000)
+  assert.is_true(ok, tostring(sent))
+  assert.is_true(sent >= 4096 and sent < 7096, tostring(sent))
+  ok, sent = limit(12288, 20000)
+  assert.is_false(ok)
+  assert.is_truthy(tostring(sent):find("provider input allowance exceeded", 1, true))
 end)
 
 it("suppresses rejected paid candidates until the effective model changes", function()

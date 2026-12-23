@@ -74,16 +74,31 @@ local function concealed_rows(bufnr)
   return rows
 end
 
-it("invalidates the conceal mark of a deleted declaration line", function()
+it("shows the lines around a deleted declaration, and hides the declaration again after an undo", function()
   local bufnr, row = session(prose .. "\n" .. declaration())
-  require("straps.ui")._render(bufnr)
-  local id
-  for _, mark in ipairs(api.nvim_buf_get_extmarks(bufnr, render_ns, { row, 0 }, { row, -1 }, { details = true })) do
-    if mark[4].conceal_lines then id = mark[1] end
-  end
-  assert.is_number(id)
+  local win = vim.fn.win_findbuf(bufnr)[1]
+  local ui = require("straps.ui")
+  ui.apply_render(bufnr)
+  local function settle() vim.wait(150, function() return false end, 5) end
+  local function shown(lnum) return api.nvim_win_text_height(win, { start_row = lnum, end_row = lnum }).all > 0 end
+  settle()
+  vim.bo[bufnr].undolevels = 1000
+  api.nvim_buf_set_lines(bufnr, row + 1, row + 1, false, { "after the declaration" })
+  settle()
+  assert.is_true(shown(row - 1))
+  assert.is_false(shown(row))
+  assert.is_true(shown(row + 1))
+  api.nvim_buf_call(bufnr, function() vim.cmd("let &l:undolevels = &l:undolevels") end)
   api.nvim_buf_set_lines(bufnr, row, row + 1, false, {})
-  assert.is_true(api.nvim_buf_get_extmark_by_id(bufnr, render_ns, id, { details = true })[3].invalid == true)
+  assert.are.equal("after the declaration", api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1])
+  assert.is_true(shown(row))
+  settle()
+  assert.is_true(shown(row))
+  api.nvim_buf_call(bufnr, function() vim.cmd("silent undo") end)
+  assert.are.equal(declaration(), api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1])
+  settle()
+  assert.is_false(shown(row))
+  assert.is_true(shown(row + 1))
 end)
 
 it("keeps the declaration in the transcript, conceals it, jumps to the exact folded output, and returns with Ctrl-O", function()

@@ -20,7 +20,7 @@ straps.config.stop_backstop_ms = 400
 local registry = require("straps.registry")
 local state = require("straps.state")
 local loop = require("straps.loop")
-
+dofile(root .. "/tests/helpers/route_stub.lua").install()
 
 local function define(name, kind, doc, source)
   registry.define({ name = name, kind = kind, doc = doc, source = source }, { scope = "global" })
@@ -58,6 +58,76 @@ return function(req, ctx)
   end)
   return { content = { { type = "text", text = "CHILD-ANSWER" } }, stop_reason = "end_turn" }
 end]]
+
+-- ------------------------------------------------------ the events of a new session
+
+local BUFFER_EVENTS = { "BufNew", "BufAdd", "BufReadPre", "BufReadPost", "BufNewFile", "FileType", "BufEnter", "BufWinEnter",
+  "WinEnter", "BufLeave", "BufWinLeave", "WinLeave" }
+
+local function events_of(action)
+  local events = {}
+  local id = vim.api.nvim_create_autocmd(BUFFER_EVENTS, { callback = function(ev)
+    events[ev.buf] = events[ev.buf] or {}
+    table.insert(events[ev.buf], ev.event)
+  end })
+  local ok, result = pcall(action)
+  vim.api.nvim_del_autocmd(id)
+  assert(ok, result)
+  return events, result
+end
+
+local CREATED = { "BufNew", "BufReadPre", "BufReadPost", "FileType" }
+
+it("a new session fires no event that says the user entered its buffer", function()
+  vim.o.eventignore = "CursorHold"
+  local events, buf = events_of(state.new_session)
+  assert.same({ [buf] = CREATED }, events)
+  events = events_of(function() vim.cmd("lua _G.commanded_session = require('straps.state').new_session()") end)
+  assert.same({ [_G.commanded_session] = CREATED }, events)
+  assert.equals("CursorHold", vim.o.eventignore)
+  vim.o.eventignore = ""
+end)
+
+it("a spawned child fires no event that says the user entered its buffer", function()
+  _G.spawn_requests = 0
+  provider([[return function(req, ctx)
+    if vim.b[ctx.bufnr].straps_parent then return { content = { { type = "text", text = "done" } }, stop_reason = "end_turn" } end
+    _G.spawn_requests = _G.spawn_requests + 1
+    if _G.spawn_requests > 1 then return { content = { { type = "text", text = "ok" } }, stop_reason = "end_turn" } end
+    return { content = { { type = "tool_use", id = "spawn-1", name = "spawn", input = { task = "look" } } }, stop_reason = "tool_use" }
+  end]])
+  local parent = state.new_session()
+  state.append_text(parent, "go")
+  local child
+  local events = events_of(function()
+    loop.start(parent)
+    wait_idle(parent)
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.b[buf].straps_parent == parent then child = buf end
+    end
+    assert(child, text_of(parent))
+    wait_idle(child)
+  end)
+  assert.same({ [child] = CREATED }, events)
+end)
+
+it("a new session whose load fails restores eventignore", function()
+  vim.o.eventignore = "CursorHold"
+  local id = vim.api.nvim_create_autocmd("BufReadPre", { callback = function() error("load failed") end })
+  local buf = state.new_session()
+  vim.api.nvim_del_autocmd(id)
+  local after = vim.o.eventignore
+  vim.o.eventignore = ""
+  assert.equals("CursorHold", after)
+  assert.matches("^straps://", vim.api.nvim_buf_get_name(buf))
+end)
+
+it("opening an existing transcript keeps its BufEnter and BufWinEnter", function()
+  local path = vim.api.nvim_buf_get_name(state.new_session())
+  vim.cmd("bwipeout! " .. vim.fn.bufnr(path))
+  local events, buf = events_of(function() return state.open_session_file(path) end)
+  assert.same({ "BufNew", "BufReadPre", "BufReadPost", "BufEnter", "BufWinEnter", "FileType" }, events[buf])
+end)
 
 -- ------------------------------------------------------------- the reason arg
 
@@ -236,7 +306,11 @@ it("fn.spawn_notice words each outcome honestly and names the child", function()
     assert(b:find("stopped without producing an answer", 1, true), r .. " wording: " .. b)
     assert(not b:find("finished", 1, true), r .. " must not read as finished")
   end
-  local c = registry.call("fn.spawn_notice", child, "cancelled")
+  local truncated = registry.call("fn.spawn_notice", child, "truncated")
+  assert(truncated:find("was cut off at its output token limit, so its answer is incomplete", 1, true), "truncated wording: " .. truncated)
+  local refused = registry.call("fn.spawn_notice", child, "refused")
+  assert(refused:find("stopped because the model refused the request", 1, true), "refused wording: " .. refused)
+  local c = registry.call("fn.spawn_notice", child, "cancelled", false)
   assert(c:find("was cancelled by its provider", 1, true), "cancelled wording: " .. c)
   assert(not c:find("without an answer", 1, true), "a provider cancel can follow earlier prose: " .. c)
 end)

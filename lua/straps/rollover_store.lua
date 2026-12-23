@@ -98,12 +98,9 @@ local function switch_file(buf, path)
   local folds_ok, folds = pcall(ui.system_fold_states, buf)
   api.nvim_buf_call(buf, function()
     vim.cmd("silent noautocmd keepalt file " .. vim.fn.fnameescape(path))
-    local modelines = vim.o.modelines
-    vim.o.modelines = 0
-    local ok, err = pcall(vim.cmd, "silent noautocmd keepalt edit!")
-    vim.o.modelines = modelines
-    assert(ok, err)
+    state.with_transcript_options(function() vim.cmd("silent noautocmd keepalt edit!") end)
   end)
+  state.note_loaded(buf)
   state.reset_draft(buf)
   if folds_ok then pcall(ui.restore_system_folds, buf, folds) end
 end

@@ -19,7 +19,8 @@ function M.register()
       .. " runs in Neovim's global working directory (getcwd(-1, -1)); prefix"
       .. " `cd <dir> &&` only when the project is in another directory. A run killed"
       .. " by its timeout, by the output cap or by a signal ends the exit-code line"
-      .. " with a \"(killed ...)\" note, and its exit code can be 0. Never use this tool to search, read, or inspect files: use"
+      .. " with a \"(killed ...)\" note, and its exit code can be 0, or unknown when a detached process (setsid) still"
+      .. " holds the output after the kill. Never use this tool to search, read, or inspect files: use"
       .. " grep instead of shell grep/rg (it caps results and populates this session's"
       .. " findings list), tree/path_info/glob instead of find/ls, and read_file"
       .. " (offset/limit) instead of cat/head/tail/sed -n/wc. For build/test/lint"
@@ -124,74 +125,29 @@ return function(input, ctx)
   local stdout, stderr = {}, {}
   local out_len, err_len = 0, 0
   local capped = false
-  local proc
-  local finished, timed_out = false, false
   local release = require("straps.registry").try_call("fn.subprocess_acquire", ctx,
     { tool = "bash", bufnr = ctx.bufnr, cmd = cmd }) or function() end
-  -- proc:kill only signals the direct bash child; a compound command's
-  -- grandchildren (and anything holding the stdout/stderr pipes open)
-  -- survive and on_exit never fires. detach=true makes the child a process
-  -- group leader (setsid), so vim.uv.kill(-pid, sig) can signal the whole
-  -- tree. Fall back to proc:kill if the group signal fails outright.
-  local function kill_tree(sig)
-    if not (proc and proc.pid) then return end
-    local ok = pcall(function() assert(vim.uv.kill(-proc.pid, sig)) end)
-    if not ok then pcall(function() proc:kill(sig) end) end
-  end
-  local function stop_for_cap()
-    kill_tree("sigkill")
-  end
+  local run = require("straps.process_group").command(ctx, timeout_ms, release)
   local function take(dst, len_name, chunk)
-    if not chunk or chunk == "" then return end
+    if run.finished or not chunk or chunk == "" then return end
     local len = (len_name == "out") and out_len or err_len
-    if len >= cap then capped = true; stop_for_cap(); return end
+    if len >= cap then capped = true; run.kill(); return end
     local keep = math.min(#chunk, cap - len)
     dst[#dst + 1] = require("straps.state").utf8_cut(chunk, keep)
-    if keep < #chunk then capped = true; stop_for_cap() end
+    if keep < #chunk then capped = true; run.kill() end
     if len_name == "out" then out_len = len + keep else err_len = len + keep end
   end
   local res = ctx.await(function(resolve)
-    local ok_spawn, spawned = pcall(function()
-      return vim.system(
-        { require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd },
-        {
-          text = true,
-          cwd = vim.fn.getcwd(-1, -1),
-          detach = true,
-          stdout = function(_, chunk) take(stdout, "out", chunk) end,
-          stderr = function(_, chunk) take(stderr, "err", chunk) end,
-        },
-        function(out)
-          finished = true
-          release()
-          resolve(out)
-        end)
-    end)
-    if not ok_spawn then
-      finished = true
-      release()
-      resolve({ code = -1, stderr = "bash: could not spawn: " .. tostring(spawned) })
-      return
-    end
-    proc = spawned
-    if ctx.on_cancel then
-      ctx.on_cancel(function() kill_tree("sigkill") end)
-    end
-    -- opts.timeout only SIGTERMs the direct child, the same defect as
-    -- proc:kill above, so the timeout is enforced by hand: SIGTERM the
-    -- group, then SIGKILL it if it has not exited after a grace period.
-    -- The finished guard keeps a stale timer from signalling a recycled pgid.
-    vim.defer_fn(function()
-      if finished then return end
-      timed_out = true
-      kill_tree("sigterm")
-      vim.defer_fn(function()
-        if not finished then kill_tree("sigkill") end
-      end, 2000)
-    end, timeout_ms)
+    local cwd = vim.fn.getcwd(-1, -1)
+    run.start({ require("straps.executable")("bash", cwd), "-lc", cmd }, {
+      text = true,
+      cwd = cwd,
+      stdout = function(_, chunk) take(stdout, "out", chunk) end,
+      stderr = function(_, chunk) take(stderr, "err", chunk) end,
+    }, resolve)
   end)
   local lines = { "exit code: " .. tostring(res.code) }
-  if timed_out then
+  if res.timed_out then
     lines[#lines] = lines[#lines] .. " (killed: exceeded timeout of " .. timeout_ms .. " ms)"
   elseif capped and (res.signal or 0) ~= 0 then
     lines[#lines] = lines[#lines] .. " (killed: output exceeded " .. cap .. " bytes)"
@@ -201,10 +157,13 @@ return function(input, ctx)
   if capped then
     lines[#lines + 1] = "output truncated at " .. cap .. " bytes per stream"
   end
+  if res.held then
+    lines[#lines + 1] = "a detached process still holds the output open; it was not killed, and its later output is not shown"
+  end
   lines[#lines + 1] = "stdout:"
   lines[#lines + 1] = table.concat(stdout)
   lines[#lines + 1] = "stderr:"
-  lines[#lines + 1] = table.concat(stderr) .. (res.stderr or "")
+  lines[#lines + 1] = table.concat(stderr) .. (res.spawn_error and "bash: could not spawn: " .. res.spawn_error or "")
   if nudge then lines[#lines + 1] = nudge end
   return table.concat(lines, "\n")
 end
@@ -282,9 +241,10 @@ return function(input, ctx)
   vim.bo[term_buf].bufhidden = "hide"
 
   local timed_out, finished = false, false
-  local code, resolve_exit
+  local code, resolve_exit, group
   local function on_exit(_, c)
     finished, code = true, c
+    if group then group.leader_exited() end
     release()
     if resolve_exit then resolve_exit(c) end
   end
@@ -305,6 +265,15 @@ return function(input, ctx)
     wipe(term_buf)
     error("run_in_terminal: could not start the terminal job", 0)
   end
+  if not finished then
+    local ok_pid, pid = pcall(vim.fn.jobpid, job)
+    group = require("straps.process_group").track(ok_pid and pid or nil, function() return finished end)
+    if vim.fn.jobwait({ job }, 0)[1] ~= -1 then group.leader_exited() end
+  end
+  local function stop_job()
+    pcall(vim.fn.jobstop, job)
+    if group then group.stop() end
+  end
   vim.b[term_buf].straps_terminal = { session = sid, command = cmd }
   if sid then
     drop_last(sid)
@@ -320,14 +289,7 @@ return function(input, ctx)
   vim.defer_fn(function()
     if not finished then
       timed_out = true
-      pcall(vim.fn.jobstop, job)
-      vim.defer_fn(function()
-        if not finished then
-          local ok_pid, pid = pcall(vim.fn.jobpid, job)
-          pid = ok_pid and tonumber(pid)
-          if pid then pcall(vim.uv.kill, -pid, 9) end
-        end
-      end, 2000)
+      stop_job()
     end
   end, timeout_ms)
   local cancel_requested = false
@@ -335,7 +297,7 @@ return function(input, ctx)
     if cancel_requested then return end
     cancel_requested = true
     release()
-    if not finished then pcall(vim.fn.jobstop, job) end
+    if not finished then stop_job() end
     if not sid and vim.api.nvim_buf_is_valid(term_buf) then
       if shown(term_buf) then
         vim.bo[term_buf].bufhidden = "wipe"
@@ -493,7 +455,8 @@ end
       .. " Neovim's global working directory, and relative paths to existing files"
       .. " in its output resolve against that directory. A run killed by its"
       .. " timeout or by a signal ends the exit-code line with a \"(killed ...)\""
-      .. " note, and its exit code can be 0. Parameters: command (required)"
+      .. " note, and its exit code can be 0, or unknown when a detached process (setsid) still holds the output"
+      .. " after the kill. Parameters: command (required)"
       .. " — the shell command, run via bash -lc; errorformat (optional) — a Vim"
       .. " 'errorformat' string describing the output (e.g."
       .. " \"%f:%l:%c: %m\" for `file:line:col: message`); when omitted, the"
@@ -522,13 +485,12 @@ return function(input, ctx)
   local release = require("straps.registry").try_call("fn.subprocess_acquire", ctx,
     { tool = "run_quickfix", bufnr = ctx.bufnr, cmd = cmd }) or function() end
 
-  local proc
-  local finished, timed_out = false, false
+  local run = require("straps.process_group").command(ctx, timeout_ms, release)
   local run_cwd = vim.fn.getcwd(-1, -1)
   local stream_cap = 262144
   local streams, lens, capped = { out = {}, err = {} }, { out = 0, err = 0 }, false
   local function take(which, chunk)
-    if not chunk or chunk == "" then return end
+    if run.finished or not chunk or chunk == "" then return end
     local len = lens[which]
     if len >= stream_cap then capped = true; return end
     local keep = math.min(#chunk, stream_cap - len)
@@ -537,48 +499,13 @@ return function(input, ctx)
     if keep < #chunk then capped = true end
     lens[which] = len + keep
   end
-  -- Same process-tree defect as tool.bash: proc:kill/opts.timeout only
-  -- signal the direct bash child, so a compound command's grandchildren
-  -- survive and on_exit never fires. detach=true + vim.uv.kill(-pid, sig)
-  -- signals the whole group.
-  local function kill_tree(sig)
-    if not (proc and proc.pid) then return end
-    local ok = pcall(function() assert(vim.uv.kill(-proc.pid, sig)) end)
-    if not ok then pcall(function() proc:kill(sig) end) end
-  end
   local res = ctx.await(function(resolve)
-    local ok_spawn, spawned = pcall(vim.system,
-      { require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd },
-      {
-        text = true,
-        detach = true,
-        cwd = run_cwd,
-        stdout = function(_, chunk) take("out", chunk) end,
-        stderr = function(_, chunk) take("err", chunk) end,
-      },
-      function(out)
-        finished = true
-        release()
-        resolve(out)
-      end)
-    if not ok_spawn then
-      finished = true
-      release()
-      resolve({ code = -1, stdout = "", stderr = "", spawn_error = tostring(spawned) })
-      return
-    end
-    proc = spawned
-    if ctx.on_cancel then
-      ctx.on_cancel(function() kill_tree("sigkill") end)
-    end
-    vim.defer_fn(function()
-      if finished then return end
-      timed_out = true
-      kill_tree("sigterm")
-      vim.defer_fn(function()
-        if not finished then kill_tree("sigkill") end
-      end, 2000)
-    end, timeout_ms)
+    run.start({ require("straps.executable")("bash", vim.fn.getcwd(-1, -1)), "-lc", cmd }, {
+      text = true,
+      cwd = run_cwd,
+      stdout = function(_, chunk) take("out", chunk) end,
+      stderr = function(_, chunk) take("err", chunk) end,
+    }, resolve)
   end)
   if res.spawn_error then
     return "exit code: " .. tostring(res.code) .. " (could not spawn: " .. res.spawn_error .. ")"
@@ -643,13 +570,16 @@ return function(input, ctx)
   -- Compact summary for the agent: the exit code and the parsed locations,
   -- NOT the raw output (which is what the list is for). Cap the listing.
   local out = { "exit code: " .. tostring(res.code) }
-  if timed_out then
+  if res.timed_out then
     out[#out] = out[#out] .. " (killed: exceeded timeout of " .. timeout_ms .. " ms)"
   elseif (res.signal or 0) ~= 0 then
     out[#out] = out[#out] .. " (killed by signal " .. res.signal .. ")"
   end
   if capped then
     out[#out + 1] = "output truncated at " .. stream_cap .. " bytes per stream; entries past the cut were not parsed"
+  end
+  if res.held then
+    out[#out + 1] = "a detached process still holds the output open; it was not killed, and its later output was not parsed"
   end
   if #valid == 0 then
     out[#out + 1] = list_kind .. ": no entries parsed (0 diagnostics)"

@@ -60,6 +60,14 @@ it("refuses truncated and tool terminal statuses", function()
     check(failure and failure.kind == "generation")
   end
 end)
+it("names the output limit when it cuts off a summary", function()
+  _G.summary_completion_response.stop_reason = "max_tokens"
+  local _, err = generate()
+  check(err:find("the model reached its output limit before it finished", 1, true) ~= nil)
+  _G.summary_completion_response.stop_reason = "length"
+  _, err = generate()
+  check(err:find("output limit", 1, true) == nil)
+end)
 it("refuses tool content even with a complete terminal response", function()
   _G.summary_completion_response.content = { { type = "tool_use", name = "exec", input = {} } }
   local candidate, err, failure = generate()

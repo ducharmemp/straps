@@ -114,7 +114,9 @@ end
       .. " the file's native undo history — the user can revert it with `u`,"
       .. " `:earlier`, or undotree. Fails with a clear error when the file"
       .. " changed under this session (another agent or external process is"
-      .. " editing it) — re-read the file and reapply the change. After writing,"
+      .. " editing it) — re-read the file and reapply the change. When the save fails,"
+      .. " or the content has a character the file's encoding cannot represent, the call"
+      .. " errors and the buffer returns to its text before the call. After writing,"
       .. " hook.after_write fires; if it"
       .. " returns a string (e.g. linter output), it is appended to the tool"
       .. " result. Parameters: path (required) — destination file path; content"
@@ -133,6 +135,9 @@ return function(input, ctx)
   local path = input.path
   if type(path) ~= "string" or path == "" then
     error("write_file: path must be a non-empty string", 0)
+  end
+  if type(input.content) ~= "string" then
+    error("write_file: content must be a string; pass an empty string to write an empty file", 0)
   end
   local full = require("straps.state").file_path(path, "write_file")
   local dir = vim.fn.fnamemodify(full, ":h")
@@ -173,7 +178,7 @@ return function(input, ctx)
   -- Split content into buffer lines. A trailing "\n" in the content maps to the
   -- file's final EOL (the buffer's implicit trailing newline), NOT an extra
   -- blank line; content with no trailing newline is written without one.
-  local content = input.content or ""
+  local content = input.content
   local lines = vim.split(content, "\n", { plain = true })
   local eol = true
   if content ~= "" and lines[#lines] == "" then
@@ -182,36 +187,19 @@ return function(input, ctx)
     eol = false -- no trailing newline in the requested content
   end
 
-  local ok, err = pcall(function()
+  local save_note = registry.call("fn.save_file_buf", buf, "write_file", path, function()
     vim.bo[buf].fixendofline = false
     vim.bo[buf].endofline = eol
     if vim.b[buf].straps_quiet_load then vim.b[buf].straps_tool_nofixeol = true end
-    vim.api.nvim_buf_call(buf, function()
-      -- Break the undo sequence so this write is its OWN undo block (does not
-      -- coalesce with an earlier programmatic change to the same buffer), then
-      -- replace the whole buffer in one undoable step and persist it.
-      vim.cmd("let &l:undolevels = &l:undolevels")
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-      vim.cmd("silent write")
-    end)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   end)
-  if not ok then
-    -- E13: the buffer was created for a then-nonexistent file and something
-    -- else created it on disk meanwhile (checktime cannot see never-edited
-    -- buffers). Same competing-editor situation, same guidance.
-    if tostring(err):find("E13", 1, true) then
-      error("write_file: " .. tostring(path) .. " was created on disk by another"
-        .. " agent or external process since this buffer was opened — re-read"
-        .. " the file and reapply your change if it still applies", 0)
-    end
-    error("write_file: failed to write " .. tostring(path) .. ": " .. tostring(err), 0)
-  end
 
   registry.call("fn.mark_seen", ctx and ctx.bufnr, buf, true)
 
   local n = vim.api.nvim_buf_line_count(buf)
   local result = string.format(
     "wrote %s (%d line%s) — undo with u in the buffer", path, n, n == 1 and "" or "s")
+  if type(save_note) == "string" then result = result .. "\n" .. save_note end
   local hook_results, hook_errors = registry.call_hooks("hook.after_write", path, ctx)
   for _, extra in ipairs(hook_results) do
     if type(extra) == "string" and extra ~= "" then
@@ -241,11 +229,13 @@ end
       .. " written to disk, so it lands in the file's native undo history — the"
       .. " user can revert it with `u`, `:earlier`, or undotree. Fails with a"
       .. " clear error when the file changed under this session (another agent"
-      .. " or external process is editing it) — re-read and reapply."
+      .. " or external process is editing it) — re-read and reapply. When the save fails,"
+      .. " or the new text has a character the file's encoding cannot represent, the call"
+      .. " errors and the buffer returns to its text before the call."
       .. " hook.after_write"
       .. " fires (its string return, if any, is appended to the result)."
       .. " Parameters: path (required); old_string (required) — exact text to"
-      .. " replace; new_string (required) — replacement text; replace_all"
+      .. " replace; new_string (required) — replacement text, empty to delete the match; replace_all"
       .. " (optional, default false) — replace every occurrence.",
     input_schema = {
       type = "object",
@@ -261,12 +251,15 @@ end
 return function(input, ctx)
   local registry = require("straps.registry")
   local path = input.path
-  local old, new = input.old_string, input.new_string or ""
+  local old, new = input.old_string, input.new_string
   if type(path) ~= "string" or path == "" then
     error("edit_file: path must be a non-empty string", 0)
   end
   if type(old) ~= "string" or old == "" then
     error("edit_file: old_string must be a non-empty string", 0)
+  end
+  if type(new) ~= "string" then
+    error("edit_file: new_string must be a string; pass an empty string to delete the matched text", 0)
   end
   local full = require("straps.state").file_path(path, "edit_file")
 
@@ -333,38 +326,29 @@ return function(input, ctx)
     return row, off
   end
 
-  local ok, err = pcall(function()
-    vim.api.nvim_buf_call(buf, function()
-      -- Break the undo sequence so this edit is its OWN undo block; then apply
-      -- the replacement as a single undoable change and persist the buffer.
-      vim.cmd("let &l:undolevels = &l:undolevels")
-      if input.replace_all then
-        -- Rebuild the whole text once and set every line in a single undoable
-        -- step, so one `u` reverts all replacements.
-        local parts, idx = {}, 1
-        while true do
-          local s, e = string.find(text, old, idx, true)
-          if not s then break end
-          parts[#parts + 1] = text:sub(idx, s - 1)
-          parts[#parts + 1] = new
-          idx = e + 1
-        end
-        parts[#parts + 1] = text:sub(idx)
-        local out = table.concat(parts)
-        vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(out, "\n", { plain = true }))
-      else
-        -- Single occurrence: a precise set_text over just the matched byte range.
-        local s, e = string.find(text, old, 1, true)
-        local srow, scol = pos_of(s - 1)
-        local erow, ecol = pos_of(e)
-        vim.api.nvim_buf_set_text(buf, srow, scol, erow, ecol, vim.split(new, "\n", { plain = true }))
+  local save_note = registry.call("fn.save_file_buf", buf, "edit_file", path, function()
+    if input.replace_all then
+      -- Rebuild the whole text once and set every line in a single undoable
+      -- step, so one `u` reverts all replacements.
+      local parts, idx = {}, 1
+      while true do
+        local s, e = string.find(text, old, idx, true)
+        if not s then break end
+        parts[#parts + 1] = text:sub(idx, s - 1)
+        parts[#parts + 1] = new
+        idx = e + 1
       end
-      vim.cmd("silent write")
-    end)
+      parts[#parts + 1] = text:sub(idx)
+      local out = table.concat(parts)
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(out, "\n", { plain = true }))
+    else
+      -- Single occurrence: a precise set_text over just the matched byte range.
+      local s, e = string.find(text, old, 1, true)
+      local srow, scol = pos_of(s - 1)
+      local erow, ecol = pos_of(e)
+      vim.api.nvim_buf_set_text(buf, srow, scol, erow, ecol, vim.split(new, "\n", { plain = true }))
+    end
   end)
-  if not ok then
-    error("edit_file: failed to apply edit to " .. tostring(path) .. ": " .. tostring(err), 0)
-  end
 
   registry.call("fn.mark_seen", ctx and ctx.bufnr, buf, true)
 
@@ -372,6 +356,7 @@ return function(input, ctx)
   local result = string.format(
     "edited %s (%d replacement%s) — undo with u in the buffer",
     path, n, n == 1 and "" or "s")
+  if type(save_note) == "string" then result = result .. "\n" .. save_note end
   local hook_results, hook_errors = registry.call_hooks("hook.after_write", path, ctx)
   for _, extra in ipairs(hook_results) do
     if type(extra) == "string" and extra ~= "" then
@@ -398,7 +383,9 @@ end
       .. " set end_line to start_line-1. Hunks are validated for overlap/staleness,"
       .. " buffer edit, saved to disk, and hook.after_write fires. Fails with a"
       .. " clear error when the file changed under this session (another agent"
-      .. " or external process is editing it) — re-read and reapply. This is the"
+      .. " or external process is editing it) — re-read and reapply. When the save fails,"
+      .. " or the new text has a character the file's encoding cannot represent, the call"
+      .. " errors and the buffer returns to its text before the call. This is the"
       .. " structured alternative to exact-string edit_file when line ranges are"
       .. " already known. Parameters: path (required); hunks (required array).",
     input_schema = {
@@ -515,23 +502,17 @@ return function(input, ctx)
     return lines
   end
 
-  local ok, err = pcall(function()
-    vim.api.nvim_buf_call(buf, function()
-      vim.cmd("let &l:undolevels = &l:undolevels")
-      for i = #hunks, 1, -1 do
-        local h = hunks[i]
-        vim.api.nvim_buf_set_lines(buf, h.s - 1, h.e, false, split_replacement(h.text))
-      end
-      vim.cmd("silent write")
-    end)
+  local save_note = registry.call("fn.save_file_buf", buf, "patch_file", path, function()
+    for i = #hunks, 1, -1 do
+      local h = hunks[i]
+      vim.api.nvim_buf_set_lines(buf, h.s - 1, h.e, false, split_replacement(h.text))
+    end
   end)
-  if not ok then
-    error("patch_file: failed to apply patch to " .. tostring(path) .. ": " .. tostring(err), 0)
-  end
   registry.call("fn.mark_seen", ctx and ctx.bufnr, buf, true)
 
   local result = string.format("patched %s (%d hunk%s) — undo with u in the buffer",
     path, #hunks, #hunks == 1 and "" or "s")
+  if type(save_note) == "string" then result = result .. "\n" .. save_note end
   local hook_results, hook_errors = registry.call_hooks("hook.after_write", path, ctx)
   for _, extra in ipairs(hook_results) do
     if type(extra) == "string" and extra ~= "" then
@@ -657,6 +638,7 @@ return function(buf, opts)
     -- files under 10000 lines), so u usually still works.
     local okr = pcall(function()
       vim.api.nvim_buf_call(buf, function() vim.cmd("silent noautocmd edit!") end)
+      if vim.b[buf].straps_session then require("straps.state").note_loaded(buf) end
     end)
     if not okr then return conflict_err(false) end
     vim.b[buf].straps_conflict = nil
@@ -807,6 +789,46 @@ return function(ctx_bufnr, buf, wrote)
   if type(seen) ~= "table" then seen = {} end
   seen[tostring(buf)] = tick
   vim.b[ctx_bufnr].straps_seen_ticks = seen
+end
+]==],
+  })
+
+  -- --------------------------------------------------------- fn.save_file_buf
+
+  define({
+    name = "fn.save_file_buf",
+    kind = "fn",
+    doc = "Change a loaded file buffer and write it to disk; write_file, edit_file and patch_file use it."
+      .. " Called as (buf, tool, path, apply) -> note?. apply() runs inside the buffer and makes the change, which"
+      .. " becomes one undo block. When the buffer's 'fileencoding' is neither empty nor utf-8, each line that the"
+      .. " call changed must convert to that encoding and back without a difference; when the buffer had unsaved"
+      .. " changes, every line is checked. When apply raises, a character does not convert, or the write fails, the"
+      .. " fn returns the buffer to its text before the call (unsaved user text included), restores 'modified',"
+      .. " 'endofline' and 'fixendofline', and raises one line that starts with '<tool>: '. When the write reached"
+      .. " the disk and an autocommand failed after it, the change stays and the fn returns a note for the result.",
+    source = [==[
+return function(buf, tool, path, apply)
+  local save = require("straps.buffer_save")
+  local before = save.snapshot(buf, true)
+  local function refuse(message)
+    save.restore(buf, before)
+    error(tool .. ": " .. message, 0)
+  end
+  local applied, apply_err = pcall(vim.api.nvim_buf_call, buf, apply)
+  if not applied then
+    refuse("could not change the buffer of " .. path .. ": " .. save.error_line(apply_err) .. "; nothing changed")
+  end
+  local char, encoding = save.unconvertible_change(buf, before)
+  if char then refuse(save.unconvertible_message(path, char, encoding)) end
+  local written, err = save.write(buf)
+  if not written then
+    if err:find("^E13:") then
+      refuse(path .. " was created on disk by another agent or external process since this buffer was opened"
+        .. " — re-read the file and reapply your change if it still applies")
+    end
+    refuse("could not save " .. path .. ": " .. err .. "; nothing changed")
+  end
+  return err and save.autocommand_note(err) or nil
 end
 ]==],
   })

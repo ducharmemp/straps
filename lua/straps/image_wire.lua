@@ -1,7 +1,7 @@
 local M = {}
 
 local windows = {
-  anthropic = { ["api-key"] = { ["claude-opus-4-8"] = 200000, ["claude-sonnet-5"] = 200000, ["claude-sonnet-4-6"] = 200000,
+  anthropic = { ["api-key"] = { ["claude-opus-4-8"] = 1000000, ["claude-sonnet-5"] = 1000000, ["claude-sonnet-4-6"] = 1000000,
     ["claude-haiku-4-5-20251001"] = 200000 } },
   openai = { ["api-key"] = { ["gpt-5"] = 400000, ["gpt-5-mini"] = 400000 }, codex = { ["gpt-5"] = 200000 } },
 }

@@ -313,6 +313,18 @@ local function registered_category(scope, category)
   return ok and type(categories) == "table" and vim.islist(categories) and vim.tbl_contains(categories, category)
 end
 
+--- Add a grantable permission category that fn.capability() lists. The default
+--- fn.capability stays in place, so read-only batches keep running in parallel.
+function M.add_category(name)
+  if active ~= nil then
+    error("straps.registry.add_category: call it from trusted configuration outside a session", 0)
+  end
+  if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
+    error("straps.registry.add_category: name must contain only letters, digits, _ and -", 0)
+  end
+  require("straps.extension_policy").add_category(name)
+end
+
 local function tool_policy(spec, origin, scope)
   local policy = require("straps.extension_policy")
   if origin then return policy.tool_category({ name = spec.name, scope = scope }) end
@@ -579,6 +591,8 @@ local function data_copy(value, seen)
   seen[value] = nil
   return out
 end
+
+M.data_copy = data_copy
 
 local execution_bindings = setmetatable({}, { __mode = "k" })
 
@@ -1196,6 +1210,9 @@ function M.dump()
     names = ordered
   end
   local parts = {}
+  for _, category in ipairs(policy.added_categories()) do
+    parts[#parts + 1] = ('require("straps.registry").add_category(%q)'):format(category)
+  end
   for _, name in ipairs(names) do
     -- Render from the global entry directly (render() resolves scoped).
     local saved = M.set_active_scope(nil)

@@ -251,6 +251,17 @@ it("skill.self_extension catalogs exactly the User autocmds lua/ fires", functio
   assert.are.same(sorted_keys(fired), sorted_keys(catalog))
 end)
 
+it("skill.self_extension lists the run reasons that hook.on_run_end's doc lists", function()
+  local source = registry.get("skill.self_extension").source
+  local line = source:match("%- hook%.on_run_end%(ctx, reason%).-The default")
+  local count = 0
+  for reason in registry.get("hook.on_run_end").doc:match('reason is the ending.-%. This base'):gmatch('"([%w_]+)"') do
+    count = count + 1
+    assert.matches('"' .. reason .. '"', line, 1, true)
+  end
+  assert.equals(9, count)
+end)
+
 it("skill.managing_context states the rollover threshold and predecessor marker the code uses", function()
   local source = registry.get("skill.managing_context").source
   local rollover = require("straps.rollover")

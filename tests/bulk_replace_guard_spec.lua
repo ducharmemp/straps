@@ -152,6 +152,112 @@ it("N after the tool keeps a prior ? search direction", function()
   assert.are.equal(5, vim.fn.line("."))
 end)
 
+local function findings_for(files)
+  local items = {}
+  for i, bytes in ipairs(files) do
+    local path = vim.fn.tempname() .. i .. ".txt"
+    local f = assert(io.open(path, "wb"))
+    f:write(bytes)
+    f:close()
+    local buf = vim.fn.bufadd(path)
+    registry.call("fn.load_file_buf", buf)
+    items[i] = { bufnr = buf, filename = path, lnum = 1, text = "FOO" }
+  end
+  require("straps.findings").set_locations(0, { title = "t", items = items }, false)
+  return items
+end
+
+local function bytes_of(path)
+  local f = assert(io.open(path, "rb"))
+  local bytes = f:read("*a")
+  f:close()
+  return bytes
+end
+
+local function buffer_lines(item)
+  return vim.api.nvim_buf_get_lines(item.bufnr, 0, -1, false)
+end
+
+it("refuses the whole call when one file changed on disk, without a prompt", function()
+  local items = findings_for({ "FOO\n", "FOO\n" })
+  vim.fn.writefile({ "FOO", "added outside" }, items[2].filename)
+  vim.uv.fs_utime(items[2].filename, os.time() + 5, os.time() + 5)
+  local ok, err = run({ pattern = "FOO", replacement = "BAR" })
+  assert.is_false(ok)
+  assert.truthy(err:find("nothing changed", 1, true), err)
+  assert.truthy(err:find(items[2].filename .. ": changed on disk", 1, true), err)
+  assert.is_nil(err:find(items[1].filename, 1, true), err)
+  assert.equals("FOO\n", bytes_of(items[1].filename))
+  assert.equals("FOO\nadded outside\n", bytes_of(items[2].filename))
+end)
+
+it("refuses the whole call when another session wrote a file since this session read it", function()
+  local items = findings_for({ "FOO\n", "FOO\n" })
+  local reader, writer = vim.api.nvim_create_buf(false, true), vim.api.nvim_create_buf(false, true)
+  registry.call("tool.read_file", { path = items[1].filename }, { bufnr = reader })
+  registry.call("tool.edit_file", { path = items[1].filename, old_string = "FOO", new_string = "FOO by writer" }, { bufnr = writer })
+  require("straps.findings").set_locations(reader, { title = "t", items = items }, false)
+  local ok, err = pcall(registry.call, "tool.bulk_replace", { pattern = "FOO", replacement = "BAR" }, { bufnr = reader })
+  assert.is_false(ok)
+  assert.truthy(err:find("modified by another agent (session " .. writer, 1, true), err)
+  assert.equals("FOO by writer\n", bytes_of(items[1].filename))
+  assert.equals("FOO\n", bytes_of(items[2].filename))
+end)
+
+it("refuses the whole call when the replacement does not fit one file's encoding", function()
+  local items = findings_for({ "FOO\n", "FOO caf\233\n" })
+  local ok, err = run({ pattern = "FOO", replacement = "→" })
+  assert.is_false(ok)
+  assert.truthy(err:find(items[2].filename .. ": encoded in latin1, which cannot represent \"→\"", 1, true), err)
+  assert.equals("FOO\n", bytes_of(items[1].filename))
+  assert.equals("FOO caf\233\n", bytes_of(items[2].filename))
+end)
+
+it("restores every file when the substituted text does not fit an encoding", function()
+  local items = findings_for({ "FOO\n", "\255 caf\233\n" })
+  local ok, err = run({ pattern = "FOO\\|\255", replacement = "x", dry_run = true })
+  assert.is_false(ok, "a pattern with | is refused")
+  ok, err = run({ pattern = "[FOÿ]\\+", replacement = "\\U&" })
+  assert.is_false(ok)
+  assert.truthy(err:find("cannot represent \"Ÿ\"", 1, true), err)
+  assert.same({ "FOO" }, buffer_lines(items[1]))
+  assert.same({ "ÿ café" }, buffer_lines(items[2]))
+  assert.equals("\255 caf\233\n", bytes_of(items[2].filename))
+end)
+
+it("a failed save restores that file and the later ones and names the files already saved", function()
+  local items = findings_for({ "FOO\n", "FOO\n", "FOO\n" })
+  vim.bo[items[2].bufnr].readonly = true
+  local ok, err = run({ pattern = "FOO", replacement = "BAR" })
+  assert.is_false(ok)
+  assert.truthy(err:find("could not save " .. items[2].filename .. ": E45", 1, true), err)
+  assert.truthy(err:find("already saved with the replacement:\n" .. items[1].filename, 1, true), err)
+  assert.equals("BAR\n", bytes_of(items[1].filename))
+  for i = 2, 3 do
+    assert.same({ "FOO" }, buffer_lines(items[i]))
+    assert.is_false(vim.bo[items[i].bufnr].modified)
+    assert.equals("FOO\n", bytes_of(items[i].filename))
+  end
+end)
+
+it("a file that changes on disk during the substitution is not overwritten and does not prompt", function()
+  local items = findings_for({ "FOO\n" })
+  local findings = require("straps.findings")
+  local real = findings.locations_do
+  findings.locations_do = function(...)
+    local ok, err = real(...)
+    vim.fn.writefile({ "FOO", "added outside" }, items[1].filename)
+    vim.uv.fs_utime(items[1].filename, os.time() + 5, os.time() + 5)
+    return ok, err
+  end
+  local ok, err = run({ pattern = "FOO", replacement = "BAR" })
+  findings.locations_do = real
+  assert.is_false(ok)
+  assert.truthy(err:find("changed on disk", 1, true), err)
+  assert.same({ "FOO" }, buffer_lines(items[1]))
+  assert.equals("FOO\nadded outside\n", bytes_of(items[1].filename))
+end)
+
 it("names the command that ran in the success message", function()
   local out = replaced({ pattern = "FOO", replacement = "B#R" }, { "FOO" }, { "B#R" })
   assert(out:find("`smagic@@B#R@ge`", 1, true), out)

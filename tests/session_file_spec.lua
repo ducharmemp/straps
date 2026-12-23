@@ -351,6 +351,30 @@ local function with_search_dir(ui, body)
 end
 
 for _, engine in ipairs({ "rg", "regex" }) do
+  it("grep_sessions (" .. engine .. "): drops hits inside the system block", function()
+    if engine == "rg" and vim.fn.exepath("rg") == "" then return pending("rg not installed") end
+    with_ui(function(ui)
+      with_search_dir(ui, function()
+        local real_exec = vim.fn.exepath
+        if engine == "regex" then
+          vim.fn.exepath = function(x) if x == "rg" then return "" end return real_exec(x) end
+        end
+        local path = straps.config.session_dir .. "/20260101-000000-1.straps"
+        vim.fn.writefile({ "%%[straps:system]%%", "prompt needle-kk", "needle-kk again", "", "%%[straps:user]%%", "typed needle-kk", "",
+          "%%[straps:assistant]%% needle-kk inline", "answered needle-kk" }, path)
+        local n = grep_wait(ui, "needle-kk")
+        local lines = vim.tbl_map(function(item) return item.lnum end, vim.fn.getqflist())
+        vim.fn.setqflist({}, " ", { title = "unchanged", items = {} })
+        local only_system = grep_wait(ui, "prompt needle-kk")
+        vim.fn.exepath = real_exec
+        assert.are.equal(2, n)
+        assert.are.same({ 6, 9 }, lines)
+        assert.are.equal(0, only_system)
+        assert.are.equal("unchanged", vim.fn.getqflist({ title = 0 }).title)
+      end)
+    end)
+  end)
+
   it("grep_sessions (" .. engine .. "): no hits warns and keeps the quickfix list", function()
     if engine == "rg" and vim.fn.exepath("rg") == "" then return pending("rg not installed") end
     with_ui(function(ui)

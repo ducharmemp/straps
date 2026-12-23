@@ -58,12 +58,13 @@ function M.get(bufnr)
 end
 
 local function write(bufnr, text, replace, suffix)
+  text = state.utf8_scrub(text)
   local blocks = state.block_texts(bufnr)
   local last = state.list_blocks(bufnr)[#blocks]
   local start = replace and last.marker_lnum - 1 or state.transcript_end(bufnr)
   local lines = M.user_lines(text, first_submission(blocks, replace and #blocks), suffix ~= nil)
   if suffix then
-    for _, line in ipairs(vim.split(suffix, "\n", { plain = true })) do lines[#lines + 1] = state.escape_line(line) end
+    for _, line in ipairs(vim.split(state.utf8_scrub(suffix), "\n", { plain = true })) do lines[#lines + 1] = state.escape_line(line) end
   end
   if not replace then table.insert(lines, 1, "") end
   api.nvim_buf_set_lines(bufnr, start, replace and last.last_lnum or start, false, lines)
@@ -71,12 +72,14 @@ local function write(bufnr, text, replace, suffix)
 end
 
 function M.append(bufnr, text)
+  state.ensure_loaded(bufnr)
   local blocks = state.list_blocks(bufnr)
   local last = blocks[#blocks]
   write(bufnr, text, last and last.kind == "user" and not last.attrs and state.last_user_text(bufnr) == "")
 end
 
 function M.mark(bufnr, submitted)
+  state.ensure_loaded(bufnr)
   local blocks = state.list_blocks(bufnr)
   local last = blocks[#blocks]
   if not last or last.kind ~= "user" then return end
@@ -92,7 +95,7 @@ function M.mark(bufnr, submitted)
     local marker = M.user_lines(instruction, original, n < #lines)[1]
     api.nvim_buf_set_lines(bufnr, last.marker_lnum - 1, last.marker_lnum, false, { marker })
     state.persist(bufnr)
-    return
+    return instruction
   end
   if last.attrs then return end
   local text = state.last_user_text(bufnr)
@@ -103,11 +106,11 @@ function M.mark(bufnr, submitted)
     suffix = text:sub(#submitted + 2)
   end
   write(bufnr, submitted or text, true, suffix)
+  return submitted or text
 end
 
 function M.start(bufnr, submitted)
-  M.mark(bufnr, submitted)
-  return require("straps.loop").start(bufnr)
+  return require("straps.loop").start(bufnr, { submitted = M.mark(bufnr, submitted) })
 end
 
 return M

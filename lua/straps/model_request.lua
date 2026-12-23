@@ -1,6 +1,8 @@
 local M = {}
 local registry = require("straps.registry")
 local provider = require("straps.provider")
+local short = require("straps.short_request")
+local ANSWER_TOKENS, TIMEOUT_SECONDS = 1024, 60
 local api = "https://api.openai.com"
 local unavailable = "Model request unavailable: check session, stock provider, model, endpoint and credentials"
 local environments = {
@@ -17,57 +19,80 @@ local function llama_loopback(url)
   return local_host
 end
 
-local function openai_route()
+local function openai_route(stage)
+  stage.check = "stock OpenAI functions"
   for _, name in ipairs({ "openai_oauth_credential", "openai_codex_credential", "openai_codex_request",
     "openai_oauth_refresh", "openai_codex_refresh" }) do
     assert(registry.is_default("fn." .. name))
   end
+  stage.check = "OpenAI credential lookup"
   local key, source, account = registry.call("fn.openai_api_key", { refresh = false, base_url = api })
+  stage.check = "OpenAI authorization header"
   local headers = provider.auth_headers("openai", key)
   assert(#headers == 2)
   local endpoint, expires = api .. "/v1/responses"
   if source == "codex" then
+    stage.check = "Codex credential lookup"
     local cred = registry.call("fn.openai_codex_credential")
     expires = tonumber(cred.expires)
-    assert(expires > require("straps.oauth").now_ms() and cred.access == key and cred.account_id == account)
+    stage.check = "Codex credential expiry"
+    assert(expires > require("straps.oauth").now_ms())
+    stage.check = "Codex account and token match"
+    assert(cred.access == key and cred.account_id == account)
     assert(type(account) == "string" and account:match("^[%w_%-]+$"))
     endpoint = "https://chatgpt.com/backend-api/codex/responses"
   else
+    stage.check = "OpenAI credential source"
     assert(source == "stored" or source == "env")
   end
   return { endpoint = endpoint, headers = headers, account = account, source = source, expires = expires }
 end
 
-local function route(ctx, buf, cancel, resolve_options)
+local function route(ctx, buf, cancel, resolve_options, stage)
+  stage = stage or {}
+  stage.check = "active session buffer"
   assert(buf > 0 and ctx.bufnr == buf and vim.api.nvim_buf_is_loaded(buf) and registry.active_scope() == buf)
+  stage.check = "session cancellation"
   assert(ctx.cancelled == cancel and not cancel())
+  stage.check = "parentless session"
   assert(not registry.scope_parent(buf) and vim.b[buf].straps_parent == nil and not registry.granted(buf)["spawn:gated"])
+  stage.check = "stock provider functions"
   for _, name in ipairs({ "provider", "provider_pref", "model_pref", "api_key_store" }) do assert(registry.is_default("fn." .. name)) end
+  stage.check = "reviewer options"
   local opts = resolve_options()
   local name, model, effort = opts.provider, opts.model, opts.effort
   local cfg = require("straps").config
+  stage.check = "stock provider definition"
   assert(environments[name] and registry.is_default("fn.provider_" .. name))
   local slot = provider.provider_slot(name)
+  stage.check = "provider credential settings"
   assert(slot.key_fn == "fn." .. name .. "_api_key" and registry.is_default(slot.key_fn))
   assert(slot.key_required == (name ~= "llamacpp") and vim.deep_equal(slot.key_env, environments[name]))
   assert(slot.auth_header == (name == "anthropic" and "x-api-key" or "bearer"))
+  stage.check = "provider endpoint settings"
   assert(slot.base_url_key == (name == "anthropic" and "base_url" or name .. "_base_url"))
   if name == "llamacpp" then
     assert(slot.default_base_url == "http://127.0.0.1:8080" and slot.model_key == "llamacpp_model")
     assert(slot.buf_model_var == "straps_llamacpp_model" and slot.default_model == nil)
     if model == nil then model = provider.resolve_model(name, buf, cfg) end
   end
+  stage.check = "model name"
   assert(type(model) == "string" and model ~= "" and not model:find("[%s%c]"))
+  stage.check = "reasoning effort"
   assert(effort == nil or (name == "openai" and vim.tbl_contains({ "off", "low", "medium", "high" }, effort)))
+  stage.check = "provider endpoint"
   local base = provider.base_url(name, cfg)
   local dest
   if name == "openai" then
     assert(base == api)
-    dest = openai_route()
+    dest = openai_route(stage)
   else
+    stage.check = "stock messages function"
     assert(registry.is_default("fn.anthropic_messages"))
+    stage.check = "provider endpoint"
     local loopback = false
     if name == "llamacpp" then loopback = llama_loopback(base) else assert(base == "https://api.anthropic.com") end
+    stage.check = "provider credentials"
     local key, source = registry.call(slot.key_fn)
     if key == nil then
       assert(name == "llamacpp" and source == nil)
@@ -84,15 +109,19 @@ end
 local function freeze(dest, instructions, data)
   assert(type(instructions) == "string" and instructions ~= "" and type(data) == "string" and data ~= "")
   local input = { { role = "user", content = data } }
-  local body = { model = dest.model, instructions = instructions, input = input, store = false, stream = true, max_output_tokens = 1024 }
-  if dest.effort and dest.effort ~= "off" then body.reasoning = { effort = dest.effort } end
-  local argv = { "curl", "-q", "-sS", "-N", "--max-time", "60", "-X", "POST", dest.endpoint,
+  local entry = provider.model_entry(dest.provider, dest.model, require("straps").config)
+  local limit = short.output_tokens(entry, ANSWER_TOKENS)
+  local body = { model = dest.model, instructions = instructions, input = input, store = false, stream = true, max_output_tokens = limit }
+  local effort = dest.effort or short.effort(dest.provider, entry)
+  if effort and effort ~= "off" then body.reasoning = { effort = effort } end
+  local argv = { "curl", "-q", "-sS", "-N", "--max-time", tostring(TIMEOUT_SECONDS), "-X", "POST", dest.endpoint,
     "-H", "Content-Type: application/json", "--data-binary", "@-", "-w", "%{stderr}\nSTRAPS_HTTP_STATUS:%{http_code}\n" }
   vim.list_extend(argv, dest.headers)
   argv[#argv + 1] = "--globoff"
   if dest.loopback then vim.list_extend(argv, { "--noproxy", "*" }) end
   if dest.provider ~= "openai" then
-    body = { model = dest.model, system = instructions, messages = input, max_tokens = 1024, stream = false }
+    body = { model = dest.model, system = instructions, messages = input, stream = false, max_tokens = limit }
+    if effort then body.output_config = { effort = effort } end
     vim.list_extend(argv, { "-H", "anthropic-version: 2023-06-01" })
   elseif dest.source == "codex" then
     local url, headers = registry.call("fn.openai_codex_request", body, {}, dest.account)
@@ -102,7 +131,7 @@ local function freeze(dest, instructions, data)
   else
     body.prompt_cache_key = require("straps.state").codex_session_id()
   end
-  return argv, vim.json.encode(body)
+  return argv, vim.json.encode(body), body.max_tokens or body.max_output_tokens
 end
 
 local function check_item(item)
@@ -114,9 +143,13 @@ end
 local function parse(stream, name)
   if name ~= "openai" then
     local msg = vim.json.decode(stream, { luanil = { object = true } })
-    assert(msg.type == "message" and msg.role == "assistant" and msg.stop_reason == "end_turn" and not msg.error)
-    assert(vim.islist(msg.content) and #msg.content == 1 and msg.content[1].type == "text")
-    local text = msg.content[1].text
+    assert(msg.type == "message" and msg.role == "assistant" and not msg.error)
+    if msg.stop_reason == "max_tokens" then return nil, true end
+    assert(msg.stop_reason == "end_turn")
+    assert(vim.islist(msg.content))
+    local answers = vim.tbl_filter(function(block) return block.type ~= "thinking" and block.type ~= "redacted_thinking" end, msg.content)
+    assert(#answers == 1 and answers[1].type == "text")
+    local text = answers[1].text
     assert(type(text) == "string" and text:find("%S"))
     return text
   end
@@ -139,6 +172,7 @@ local function parse(stream, name)
         assert(not text)
         local event = vim.json.decode(data, { luanil = { object = true } })
         local kind = event.type
+        if kind == "response.incomplete" and event.response.incomplete_details.reason == "max_output_tokens" then return nil, true end
         assert(not pending or pending == kind)
         pending = nil
         assert(kind:match("^response%.") and not kind:find("refusal") and not kind:find("call") and not kind:find("tool"))
@@ -189,6 +223,7 @@ local function send(ctx, argv, body, resolve)
     resolve(result)
   end
   local function abort() finish(nil, true) end
+  local function time_out() finish({ timed_out = true }, true) end
   local function stdout(err, chunk)
     if settled then return end
     if err or (chunk and #chunk > 256 * 1024 - size) then return abort() end
@@ -205,13 +240,15 @@ local function send(ctx, argv, body, resolve)
     if settled then return end
     if result.code == 0 and (result.signal or 0) == 0 and tail:match("\nSTRAPS_HTTP_STATUS:2%d%d\n$") then
       finish(table.concat(chunks))
+    elseif result.code == 28 then
+      time_out()
     else
       finish(nil)
     end
   end
   ctx.on_cancel(abort)
   if settled then return end
-  timer:start(60000, 0, abort)
+  timer:start(TIMEOUT_SECONDS * 1000, 0, time_out)
   local ok, process = pcall(require("straps.provider_transport").system, argv, { stdin = body, stdout = stdout, stderr = stderr }, exit)
   if not ok then return finish(nil) end
   proc = process
@@ -220,8 +257,9 @@ end
 
 function M.prepare(ctx, resolve_options)
   local buf, cancel = ctx.bufnr, ctx.cancelled
-  local ok, dest = pcall(route, ctx, buf, cancel, resolve_options)
-  if not ok then error(unavailable, 0) end
+  local stage = {}
+  local ok, dest = pcall(route, ctx, buf, cancel, resolve_options, stage)
+  if not ok then error("Model request unavailable: failed check: " .. stage.check, 0) end
   local function current()
     local valid, value = pcall(route, ctx, buf, cancel, resolve_options)
     return valid and vim.deep_equal(value, dest)
@@ -236,14 +274,17 @@ function M.prepare(ctx, resolve_options)
       if not current() then error(unavailable, 0) end
     end
     if not current() then error(unavailable, 0) end
-    local built, argv, body = pcall(freeze, dest, instructions, data_json)
+    local built, argv, body, limit = pcall(freeze, dest, instructions, data_json)
     if not built then error("Cannot prepare model request", 0) end
     if #body > 32 * 1024 then error("Model request exceeds 32 KiB", 0) end
     local preview = "Send one request to " .. dest.provider .. "?\nPOST " .. dest.endpoint .. " (" .. dest.source .. ")\n" .. body
-    local approved = require("straps.attention").prompt(ctx, "permission", function()
-      check()
-      return vim.fn.confirm(preview, "&Cancel\n&Send once", 1)
-    end)
+    local function present()
+      return require("straps.attention").prompt(ctx, "permission", function()
+        check()
+        return vim.fn.confirm(preview, "&Cancel\n&Send once", 1)
+      end)
+    end
+    local approved = require("straps.relay").confirm(ctx, present, "model request", preview, "Cancel", "Send once", check)
     if approved ~= 2 then error("Model request denied", 0) end
     check()
     local stream = ctx.await(function(resolve)
@@ -251,7 +292,9 @@ function M.prepare(ctx, resolve_options)
       check()
       send(ctx, argv, body, resolve)
     end)
-    local parsed, text = pcall(parse, stream, dest.provider)
+    if type(stream) == "table" then error("Model request failed: no complete answer within " .. TIMEOUT_SECONDS .. " seconds", 0) end
+    local parsed, text, cut_off = pcall(parse, stream, dest.provider)
+    if parsed and cut_off then error("Model request failed: " .. short.cut_off(limit), 0) end
     if not parsed then error("Model request failed or returned no complete answer", 0) end
     check()
     return text

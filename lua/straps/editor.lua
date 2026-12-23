@@ -3053,13 +3053,13 @@ end
       .. " visible. Use it to propose concrete options — approaches, fixes,"
       .. " names — instead of guessing or asking in prose. Keys in the session"
       .. " window while the question is up: j/k move, <CR> chooses, 1-9 choose"
-      .. " by number, o types a free-text answer (vim.ui.input), <Esc>"
+      .. " by number, o types a free-text answer, <Esc>"
       .. " dismisses. An option is a plain string, or a { label, preview,"
       .. " filetype } object when the choice is between competing"
       .. " implementations: put a sketch of what that option's code or outcome"
       .. " looks like in preview, so the user picks between things they can"
       .. " see; the selected option's preview renders live in a split beside"
-      .. " the session window. Without options: a free-text vim.ui.input"
+      .. " the session window. Without options: a free-text"
       .. " prompt. content (optional) is displayed in a scratch split while the"
       .. " question is up — one proposal shared by the whole question — with"
       .. " optional filetype for highlighting; it closes when the user answers."
@@ -3124,7 +3124,8 @@ end
       .. " you have no memory of making them. Modes: history=true lists the"
       .. " undo states (seq, timestamp, saved/current markers; indented"
       .. " entries are branches) — read-only and auto-allowed; steps=N rewinds"
-      .. " N changes (default 1); to_seq=N jumps to the exact state N — which"
+      .. " N changes (default 1), following each state's parent, so an undone"
+      .. " branch stays undone; to_seq=N jumps to the exact state N — which"
       .. " is also how you REDO: jump forward to the seq the undo result"
       .. " reported; revert_seq=N surgically reverses JUST edit N while"
       .. " keeping every later edit applied (git-revert semantics on an undo"
@@ -3140,7 +3141,7 @@ end
       properties = {
         path = { type = "string", description = "File whose undo tree to inspect or rewind." },
         history = { type = "boolean", description = "List the undo states instead of undoing." },
-        steps = { type = "integer", description = "Rewind this many changes (default 1)." },
+        steps = { type = "integer", description = "Rewind this many changes along the current branch (default 1)." },
         to_seq = { type = "integer", description = "Jump to this exact undo state (enables redo)." },
         revert_seq = { type = "integer", description = "Surgically revert just this edit, keeping later edits." },
       },
@@ -3155,6 +3156,19 @@ return function(input, ctx)
     local t
     vim.api.nvim_buf_call(buf, function() t = vim.fn.undotree() end)
     return type(t) == "table" and t or { entries = {}, seq_cur = 0 }
+  end
+
+  local function parent_states(t)
+    local parents = {}
+    local function walk(entries, parent)
+      for _, e in ipairs(entries or {}) do
+        parents[e.seq] = parent
+        if e.alt then walk(e.alt, parent) end
+        parent = e.seq
+      end
+    end
+    walk(t.entries, 0)
+    return parents
   end
 
   if input.history then
@@ -3224,20 +3238,13 @@ return function(input, ctx)
     seq = math.floor(seq)
     local t = tree()
     local cur_seq = t.seq_cur
-    local found = false
-    local function find(entries)
-      for _, e in ipairs(entries or {}) do
-        if e.seq == seq then found = true; return end
-        if e.alt then find(e.alt) end
-      end
-    end
-    find(t.entries)
-    if not found then
+    local parent_seq = parent_states(t)[seq]
+    if not parent_seq then
       error(string.format("undo_edit: %s: no undo state with seq %d (history=true lists them)", name, seq), 0)
     end
 
     -- Snapshot: current text, text after edit N, text before edit N (its
-    -- parent state — one step earlier from N, correct across branches).
+    -- parent state in the undo tree, which on a branch is not seq N-1).
     local text_cur, text_after, text_before
     local okc, cerr = pcall(function()
       vim.api.nvim_buf_call(buf, function()
@@ -3247,7 +3254,7 @@ return function(input, ctx)
         text_cur = grab()
         vim.cmd("silent undo " .. seq)
         text_after = grab()
-        vim.cmd("silent earlier 1")
+        vim.cmd("silent undo " .. parent_seq)
         text_before = grab()
         vim.cmd("silent undo " .. cur_seq)
       end)
@@ -3373,7 +3380,12 @@ return function(input, ctx)
     cmd = "undo " .. math.floor(seq)
   else
     local steps = math.max(1, math.floor(tonumber(input.steps) or 1))
-    cmd = "earlier " .. steps
+    local parents, seq = parent_states(tree()), before
+    for _ = 1, steps do
+      if not parents[seq] then break end
+      seq = parents[seq]
+    end
+    cmd = "undo " .. seq
   end
   local ok, err = pcall(function()
     vim.api.nvim_buf_call(buf, function()

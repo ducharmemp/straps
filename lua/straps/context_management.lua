@@ -230,6 +230,10 @@ end
 local function protected(bufnr, first, last)
   if held(bufnr) then return true end
   local original, blocks = lines(bufnr), state.list_blocks(bufnr)
+  local answers, questions = state.user_answers(bufnr, blocks)
+  for i = first, last do
+    if answers[i] or questions[i] then return true end
+  end
   for _, pin in ipairs(pins[bufnr] or {}) do
     local block = blocks[pin.last]
     local boundary = block and (block.last_lnum == pin.endpoint or (pin.final and blocks[pin.last + 1]
@@ -286,6 +290,8 @@ end
 
 function M.persist_checked(bufnr, previous_disk)
   if vim.bo[bufnr].buftype ~= "" or vim.api.nvim_buf_get_name(bufnr) == "" then return true, "ephemeral" end
+  local conflict, recorded = state.save_conflict(bufnr)
+  if conflict and recorded then return nil, conflict, "unchanged" end
   local path = vim.api.nvim_buf_get_name(bufnr)
   local data = live_bytes(bufnr)
   local fd, directory, attempted
@@ -295,7 +301,7 @@ function M.persist_checked(bufnr, previous_disk)
     assert(live_bytes(bufnr) == data, "live transcript changed before persistence")
     if state.repair_draft(bufnr) then data = live_bytes(bufnr) end
     attempted = true
-    vim.api.nvim_buf_call(bufnr, function() vim.cmd("silent noautocmd write") end)
+    state.write_transcript(bufnr)
     assert(live_bytes(bufnr) == data, "live transcript changed during persistence")
     assert(disk(path) == data, "transcript write verification failed")
     fd = assert(vim.uv.fs_open(path, "r", 0))
@@ -307,6 +313,7 @@ function M.persist_checked(bufnr, previous_disk)
     assert(vim.uv.fs_close(directory))
     directory = nil
     assert(disk(path) == data, "transcript changed after persistence")
+    state.note_saved(bufnr)
   end)
   if fd then pcall(vim.uv.fs_close, fd) end
   if directory then pcall(vim.uv.fs_close, directory) end
@@ -627,6 +634,12 @@ local function selections(policy, input, ctx, validate)
   return selected
 end
 
+local function summary_thinking_tokens(budget)
+  if not builtin() or not registry.is_default("fn.context_summarize") then return 0 end
+  local entry = require("straps.provider").model_entry(budget.provider, budget.model, require("straps").config)
+  return require("straps.short_request").thinking_tokens(entry)
+end
+
 local function propose(bufnr, ctx, cfg, original, blocks, snapshot, identity, before, tools, note, reason, validate, allowance, guard)
   local policy = assert(registry.bind("fn.context_plan"), "context management: missing policy")
   allowance = allowance or {}
@@ -667,6 +680,7 @@ local function propose(bufnr, ctx, cfg, original, blocks, snapshot, identity, be
           if not attempt then
             local opts = vim.deepcopy(cfg.summary or {})
             opts.config_id = identity
+            opts.thinking_tokens = summary_thinking_tokens(before)
             opts.validate = function() allowance.validate() end
             allowance.validate = validate_selected
             local err, failure
@@ -1066,15 +1080,22 @@ function M.summarize(req, ctx)
   assert(type(req) == "table" and type(req.sources) == "table", "context summary: missing sources")
   local input = { system = req.system,
     messages = { { role = "user", content = { { type = "text", text = vim.json.encode(req.sources) } } } },
-    tools = {}, context_max_output = req.max_output_tokens }
+    tools = {}, context_max_output = req.max_output_tokens, context_thinking_tokens = req.thinking_tokens }
   assert(positive(input.context_max_output), "context summary: missing output limit")
   local isolated = setmetatable({ context_isolated = true, emit = function() end }, { __index = ctx })
   local budget = count(input, isolated)
+  local excess = budget.tokens - budget.limit
+  if excess > 0 and (req.thinking_tokens or 0) > 0 then
+    input.context_thinking_tokens = math.max(0, req.thinking_tokens - excess)
+    budget = count(input, isolated)
+  end
   assert(budget.tokens <= budget.limit, "context summary: provider input allowance exceeded")
   local prepared = prepare(input, isolated)
   assert(prepared.route ~= "codex", "context summary: Codex output-cap support has not been established for summary generation")
   local response = registry.call("fn.provider", input, isolated)
   assert(not cancelled(ctx), "context summary: cancelled")
+  assert(type(response) ~= "table" or response.stop_reason ~= "max_tokens",
+    "context summary: incomplete response: " .. require("straps.short_request").cut_off(positive(prepared.output_reserve)))
   assert(type(response) == "table" and response.complete ~= false
     and (response.stop_reason == "end_turn" or response.stop_reason == "stop"),
     "context summary: incomplete response")

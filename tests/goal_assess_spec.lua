@@ -82,7 +82,7 @@ before_each(function()
     opts.stdout(nil, f.stream:sub(1, 10))
     opts.stdout(nil, f.stream:sub(11))
     opts.stderr(nil, "\nSTRAPS_HTTP_STATUS:" .. f.status .. "\n")
-    exit({ code = 0 })
+    exit({ code = f.code or 0 })
     return { kill = function() f.kills = f.kills + 1 end }
   end
 end)
@@ -92,6 +92,23 @@ after_each(function()
   straps.config.openai_base_url, straps.config.base_url, straps.config.llamacpp_base_url, straps.config.llamacpp_model = nil, nil, nil, nil
   vim.env.http_proxy = fixture.proxy
   vim.b[buf].straps_parent = nil
+end)
+
+it("names the preparation check without disclosing its input or exception", function()
+  local function fails(label)
+    local ok, err = pcall(prepare)
+    check(not ok and err == "Model request unavailable: failed check: " .. label)
+  end
+  vim.b[buf].straps_parent = 1
+  fails("parentless session")
+  vim.b[buf].straps_parent = nil
+  straps.config.openai_base_url = "https://secret.invalid"
+  fails("provider endpoint")
+  straps.config.openai_base_url = nil
+  fixture.source, fixture.expires = "codex", 0
+  fails("Codex credential expiry")
+  registry.call = function() error("secret") end
+  fails("OpenAI credential lookup")
 end)
 
 for _, source in ipairs({ "env", "codex" }) do
@@ -114,7 +131,7 @@ for _, source in ipairs({ "env", "codex" }) do
       check(body.max_output_tokens == nil and vim.tbl_contains(f.argv, "session-id: fresh-id"))
       check(vim.tbl_contains(f.argv, "https://chatgpt.com/backend-api/codex/responses"))
     else
-      check(body.max_output_tokens == 1024 and vim.tbl_contains(f.argv, "https://api.openai.com/v1/responses"))
+      check(body.max_output_tokens == 9216 and vim.tbl_contains(f.argv, "https://api.openai.com/v1/responses"))
     end
     check(not pcall(prepared.request, "review", "{}", function() return true end) and f.sent == 1)
   end)
@@ -204,7 +221,7 @@ for _, name in ipairs({ "anthropic", "llamacpp" }) do
     check(table.concat(f.argv, " "):find("-X POST " .. endpoint, 1, true) ~= nil)
     check(vim.tbl_contains(f.argv, name == "anthropic" and "x-api-key: secret" or "Authorization: Bearer secret"))
     if name == "anthropic" then check(vim.tbl_contains(f.argv, "anthropic-version: 2023-06-01")) end
-    check(body.model == "custom" and body.system == "review" and body.max_tokens == 1024 and not body.stream and not body.tools)
+    check(body.model == "custom" and body.system == "review" and body.max_tokens == 9216 and body.output_config == nil and not body.stream and not body.tools)
     check(vim.deep_equal(body.messages, { { role = "user", content = "{}" } }))
     local prepared = prepare()
     f.key = "changed"
@@ -213,6 +230,28 @@ for _, name in ipairs({ "anthropic", "llamacpp" }) do
     straps.config[name == "anthropic" and "base_url" or "llamacpp_base_url"] = "https://other.example.org"
     check(not prepared.current())
     if name == "anthropic" then check(not pcall(prepare)) end
+  end)
+
+  it("asks for low effort and names the output limit that cuts off a reply from " .. name, function()
+    local f, key = fixture, name == "anthropic" and "models" or "llamacpp_models"
+    local saved = straps.config[key]
+    straps.config[key] = { { id = "custom", thinking = "adaptive", max_output = 5000 } }
+    f.options, f.stream = { provider = name, model = "custom" }, vim.json.encode(vim.tbl_extend("force", reply, { stop_reason = "max_tokens" }))
+    local ok, err = pcall(request)
+    straps.config[key] = saved
+    local body = vim.json.decode(f.body)
+    check(body.output_config.effort == "low" and body.max_tokens == 5000)
+    check(not ok and err == "Model request failed: the model reached its output limit of 5000 tokens before it finished")
+  end)
+
+  it("accepts one answer after thinking blocks from " .. name, function()
+    local f = fixture
+    f.options = { provider = name, model = "custom" }
+    local thinking = { { type = "thinking", thinking = "", signature = "s" }, { type = "redacted_thinking", data = "d" } }
+    f.stream = vim.json.encode(vim.tbl_extend("force", reply, { content = { thinking[1], thinking[2], reply.content[1] } }))
+    check(request() == "answer" and f.sent == 1)
+    f.stream = vim.json.encode(vim.tbl_extend("force", reply, { content = thinking }))
+    check(not pcall(request) and f.sent == 2)
   end)
 
   it("rejects incomplete or extra Messages output from " .. name, function()
@@ -228,6 +267,52 @@ for _, name in ipairs({ "anthropic", "llamacpp" }) do
     check(not pcall(request) and f.kills == 1)
   end)
 end
+
+it("names the output limit that cuts off an OpenAI reply", function()
+  fixture.stream = event("incomplete", { response = { status = "incomplete", incomplete_details = { reason = "max_output_tokens" } } })
+  local ok, err = pcall(request)
+  check(not ok and err == "Model request failed: the model reached its output limit of 9216 tokens before it finished")
+  fixture.stream = event("incomplete", { response = { status = "incomplete", incomplete_details = { reason = "content_filter" } } })
+  ok, err = pcall(request)
+  check(not ok and err == "Model request failed or returned no complete answer")
+end)
+
+it("names the time limit when no complete answer arrives", function()
+  local late = "Model request failed: no complete answer within 60 seconds"
+  fixture.code = 28
+  local ok, err = pcall(request)
+  check(not ok and err == late)
+  fixture.code = 7
+  ok, err = pcall(request)
+  check(not ok and err == "Model request failed or returned no complete answer")
+  local new_timer, killed = vim.uv.new_timer, 0
+  local expire
+  vim.uv.new_timer = function() return { start = function(_, ms, _, cb) check(ms == 60000); expire = cb end, stop = function() end, close = function() end } end
+  transport.system = function() return { kill = function() killed = killed + 1 end } end
+  local await = ctx.await
+  ctx.await = function(start)
+    local result
+    start(function(value) result = value end)
+    expire()
+    return result
+  end
+  ok, err = pcall(request)
+  vim.uv.new_timer, ctx.await = new_timer, await
+  check(not ok and err == late and killed == 1)
+end)
+
+it("asks an OpenAI reasoning model for low effort unless the plugin sets one", function()
+  local saved = straps.config.openai_models
+  straps.config.openai_models = { { id = "gpt-6.1-sol", reasoning = true } }
+  local sent = {}
+  for _, effort in ipairs({ "none", "off", "high" }) do
+    fixture.options = { provider = "openai", model = "gpt-6.1-sol", effort = effort ~= "none" and effort or nil }
+    check(request() == "answer")
+    sent[effort] = (vim.json.decode(fixture.body).reasoning or {}).effort or "omitted"
+  end
+  straps.config.openai_models = saved
+  check(vim.deep_equal(sent, { none = "low", off = "omitted", high = "high" }))
+end)
 
 it("uses the configured local model, bypasses proxies and detects key changes", function()
   local f = fixture

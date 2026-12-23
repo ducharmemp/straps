@@ -20,10 +20,14 @@ local function submit(bufnr, text)
   if active then
     if not loop.steer(bufnr, text) then return end
   else
+    if not loop.can_start(bufnr) then
+      vim.notify("straps: session unavailable, kept the draft", vim.log.levels.WARN)
+      return
+    end
     require("straps.provenance").append(bufnr, text)
   end
   if state.draft_text(bufnr) == text then state.clear_draft(bufnr) end
-  if not active then loop.start(bufnr) end
+  if not active then loop.start(bufnr, { submitted = text }) end
 end
 
 local function phone_queued(bufnr)
@@ -137,7 +141,8 @@ function M.start_goal(bufnr, text, review, limit)
   ready, reason = goal_ready(bufnr, vim.trim(text))
   if not ready then return nil, failure .. ": " .. reason end
   local started
-  ok, started = pcall(require("straps.loop").start, bufnr, { goal = { review = review, remaining = limit } })
+  local goal = { text = text, review = review, remaining = limit }
+  ok, started = pcall(require("straps.loop").start, bufnr, { goal = goal, submitted = text })
   if not ok then return nil, failure .. ": " .. tostring(started) end
   if not started then return nil, failure end
   return true

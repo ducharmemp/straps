@@ -39,7 +39,12 @@ function M.register()
       .. " deleted and no text of your choosing is written — only the receipt —"
       .. " so the human reading the transcript always sees what was removed and"
       .. " why, and the message structure the API requires stays intact."
-      .. " Locked and never excisable: the system block, and everything from"
+      .. " Locked and never excisable: the system block, every block the user"
+      .. " wrote, including an answer to ask_user or ask_app and any other phone message"
+      .. " that ask_app returns, and the ask_user or ask_app call each of them belongs to"
+      .. " (naming one in `blocks` is an error and excises nothing, a"
+      .. " `range` skips it; [straps] notices from the harness or an agent stay"
+      .. " excisable), and everything from"
       .. " the start of the current assistant turn onward (the turn in flight — this very"
       .. " call's own blocks). Excising is idempotent, one undoable step per"
       .. " call (revert with undo_edit on the transcript file). Parameters:"
@@ -148,6 +153,7 @@ return function(input, ctx)
   end
 
   local owners, pending_turns, protected, open_uses = {}, {}, {}, {}
+  local user_words, answered = state.user_answers(bufnr, blocks)
   local owner, role, orphaned = 0, nil, false
   local function push(next_role, i)
     if next_role == "assistant" and role ~= next_role then
@@ -187,10 +193,21 @@ return function(input, ctx)
     if pending_turns[owners[i]] then protected[i] = true end
   end
 
+  local function written_by_user(b)
+    if b.kind ~= "user" or already_excised(b) then return false end
+    if b.attrs then return true end
+    local lines = vim.api.nvim_buf_get_lines(bufnr, b.marker_lnum - 1, b.last_lnum, false)
+    lines[1] = lines[1]:gsub("^%%%%%[straps:[a-z_]+%]%%%%%s?", "")
+    local text = table.concat(lines, "\n")
+    return text:find("%S") ~= nil and state.notice_of(text) == nil
+  end
+
   local function locked(i)
     local b = blocks[i]
     if not b then return "no such block" end
     if b.kind == "system" then return "system prompt" end
+    if user_words[i] or written_by_user(b) then return "written by the user" end
+    if answered[i] and not already_excised(b) then return "question the user answered" end
     if inflight == 0 or i >= inflight then return "turn in flight" end
     if protected[i] then return "pending context delivery" end
     return nil
@@ -199,7 +216,7 @@ return function(input, ctx)
   -- Collect targets (blocks + range), deduped. Out-of-range numbers are dropped
   -- here rather than errored: a block number past the end is a stale index from
   -- an older listing, and the per-block report already says what was skipped.
-  local want, seen = {}, {}
+  local want, seen, named = {}, {}, {}
   local asked = false -- did the caller name ANY target? (list mode if not)
   local function add(i)
     asked = true
@@ -211,6 +228,7 @@ return function(input, ctx)
   end
   if type(input.blocks) == "table" then
     for _, i in ipairs(input.blocks) do add(i) end
+    for _, i in ipairs(want) do named[i] = true end
   end
   if type(input.range) == "table" then
     local from = math.floor(tonumber(input.range.from) or 0)
@@ -274,6 +292,23 @@ return function(input, ctx)
   end
 
   table.sort(want)
+  local refusals = {}
+  for _, rule in ipairs({
+    { "written by the user", "the user wrote", "user text cannot be excised" },
+    { "question the user answered", "the user answered the question in", "it cannot be excised while the answer stays" },
+  }) do
+    local refused = {}
+    for _, i in ipairs(want) do
+      if named[i] and locked(i) == rule[1] then refused[#refused + 1] = tostring(i) end
+    end
+    if #refused > 0 then
+      refusals[#refusals + 1] = ("%s %s %s; %s"):format(rule[2], #refused == 1 and "block" or "blocks",
+        table.concat(refused, ", "), rule[3])
+    end
+  end
+  if #refusals > 0 then
+    error(("transcript_excise: %s, so nothing was excised"):format(table.concat(refusals, "; ")), 0)
+  end
   local skipped = {}
   -- Plan every replacement against ONE snapshot, then apply it as ONE
   -- set_lines over the whole affected span (untouched lines inside the span are

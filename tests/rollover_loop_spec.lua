@@ -127,6 +127,36 @@ local function exercise(during_summary, empty_queue_during_summary)
 end
 
 it('rolls a live run twice with complete predecessors and one tool execution per call', function() exercise(false) end)
+it('keeps the reviewer and spent continuation across two goal rollovers without human submissions', function()
+  local buf = fixture_session()
+  local system, reviews, summaries, requests = vim.system, 0, 0, {}
+  local ok, err = pcall(function()
+    vim.system = function(_, opts, done)
+      local messages = vim.json.decode(opts.stdin).messages
+      local summary = vim.startswith(messages[#messages].content[1].text, 'Write a historical handoff')
+      if summary then summaries = summaries + 1 else requests[#requests + 1] = vim.json.encode(messages) end
+      local text = summary and 'short handoff' or (#requests <= 2 and string.rep('a', 70000) or 'finished')
+      vim.schedule(function() reply(opts, done, { type = 'text', text = text }) end)
+      return { kill = function() end }
+    end
+    local function review()
+      reviews = reviews + 1
+      return { status = 'continue', reason = 'missing evidence ' .. reviews }
+    end
+    assert(require('straps.steering').start_goal(buf, 'Work on this outcome: example', review, 2))
+    assert(vim.wait(5000, function() return not loop.running(buf) end, 5))
+  end)
+  vim.system = system
+  assert(ok, err)
+  assert.equals(2, summaries)
+  assert.equals(3, reviews)
+  for i = 2, 3 do
+    assert.matches('Work on this outcome: example', requests[i], 1, true)
+    assert.matches('untrusted data', requests[i], 1, true)
+    assert.matches('missing evidence ' .. (i - 1), requests[i], 1, true)
+  end
+  assert.matches('continuation limit reached', disk(api.nvim_buf_get_name(buf)), 1, true)
+end)
 it('retries three human interruptions and accepts a harness interruption on the next turn', function()
   local notice = '[straps] NEW NOTICE DURING SUMMARY'
   local run = exercise(function(buf, i)
@@ -196,7 +226,7 @@ it('rejects a summary tool call without executing it or creating a successor', f
   check('summary-tool-rejected', has(table.concat(state.transcript_lines(run.buf), '\n'), 'rollover: incomplete summary'), true)
 end)
 for _, reason in ipairs({ 'limit', 'cancel', 'edit', 'saved', 'draft', 'invalid' }) do
-  it('keeps steering and stops rollover on ' .. reason, function()
+  it('returns steering to the draft and stops rollover on ' .. reason, function()
     local run = exercise(function(buf, i, part)
       if i > 4 then return end
       send(buf, 'PENDING STEER ' .. i)
@@ -215,8 +245,9 @@ for _, reason in ipairs({ 'limit', 'cancel', 'edit', 'saved', 'draft', 'invalid'
     check(reason .. '-dispatch', run.calls, expected)
     check(reason .. '-no-successor', vim.fn.globpath(dir, '*.straps', false, true), run.paths)
     check(reason .. '-effects', run.effects, { 1 })
-    check(reason .. '-queue', vim.b[run.buf].straps_steering, { { source = 'user', text = 'PENDING STEER ' .. attempts } })
-    if reason == 'draft' then check('draft-preserved', state.draft_text(run.buf), 'UNSENT DRAFT') end
+    check(reason .. '-queue', vim.b[run.buf].straps_steering, nil)
+    check(reason .. '-draft', state.draft_text(run.buf),
+      'PENDING STEER ' .. attempts .. (reason == 'draft' and '\n\nUNSENT DRAFT' or ''))
     if reason == 'edit' then check('edit-preserved', api.nvim_buf_get_lines(run.buf, 1, 2, false), { 'EDITED TRANSCRIPT' }) end
   end)
 end

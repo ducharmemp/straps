@@ -57,6 +57,7 @@ b:straps_openai_model	straps.txt	/*b:straps_openai_model*
 b:straps_provider	straps.txt	/*b:straps_provider*
 b:straps_refs_list_at_start	straps.txt	/*b:straps_refs_list_at_start*
 b:straps_run_reason	straps.txt	/*b:straps_run_reason*
+b:straps_save_error	straps.txt	/*b:straps_save_error*
 b:straps_status	straps.txt	/*b:straps_status*
 b:straps_watchers	straps.txt	/*b:straps_watchers*
 context_retrieve	straps.txt	/*context_retrieve*
@@ -107,6 +108,7 @@ fn.provider_pref	straps.txt	/*fn.provider_pref*
 fn.readonly_policy	straps.txt	/*fn.readonly_policy*
 fn.reconcile_buf	straps.txt	/*fn.reconcile_buf*
 fn.render	straps.txt	/*fn.render*
+fn.save_file_buf	straps.txt	/*fn.save_file_buf*
 fn.session_notify	straps.txt	/*fn.session_notify*
 fn.spawn_depth_limit	straps.txt	/*fn.spawn_depth_limit*
 fn.spawn_notice	straps.txt	/*fn.spawn_notice*
@@ -152,6 +154,7 @@ hl-StrapsWinbar	straps.txt	/*hl-StrapsWinbar*
 hl-StrapsWinbarNC	straps.txt	/*hl-StrapsWinbarNC*
 hook.after_tool	straps.txt	/*hook.after_tool*
 hook.after_write	straps.txt	/*hook.after_write*
+hook.before_batch	straps.txt	/*hook.before_batch*
 hook.before_tool	straps.txt	/*hook.before_tool*
 hook.confirm	straps.txt	/*hook.confirm*
 hook.guard	straps.txt	/*hook.guard*
@@ -283,6 +286,7 @@ straps-rollover	straps.txt	/*straps-rollover*
 straps-send-message-tool	straps.txt	/*straps-send-message-tool*
 straps-session	straps.txt	/*straps-session*
 straps-setup	straps.txt	/*straps-setup*
+straps-short-request	straps.txt	/*straps-short-request*
 straps-skill-files	straps.txt	/*straps-skill-files*
 straps-skills	straps.txt	/*straps-skills*
 straps-statusline	straps.txt	/*straps-statusline*

@@ -39,72 +39,408 @@ function M.marker_kind(kind, attrs)
   return "assistant_message"
 end
 local DRAFT_MARKER = "%%[straps:draft]%%"
-local draft_ns = vim.api.nvim_create_namespace("straps.draft")
-local draft_marks = {}
-local marker_marks = {}
+local drafts = {}
+local watched = {}
 
-local function mark_draft(bufnr, row)
-  draft_marks[bufnr] = vim.api.nvim_buf_set_extmark(bufnr, draft_ns, row + 1, 0, { right_gravity = false })
-  marker_marks[bufnr] = vim.api.nvim_buf_set_extmark(bufnr, draft_ns, row, #DRAFT_MARKER, { right_gravity = false })
-end
-
-local function marker_row(bufnr)
-  local id = marker_marks[bufnr]
-  if not id then return nil end
-  local pos = vim.api.nvim_buf_get_extmark_by_id(bufnr, draft_ns, id, {})
-  if not pos[1] or pos[2] ~= #DRAFT_MARKER then return nil end
-  if vim.api.nvim_buf_get_lines(bufnr, pos[1], pos[1] + 1, false)[1] == DRAFT_MARKER then return pos[1] end
-end
-
-local function draft_start(bufnr)
-  local mark = draft_marks[bufnr]
-  if mark == nil then
-    draft_marks[bufnr] = false
-    for i, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
-      if line == DRAFT_MARKER then
-        mark_draft(bufnr, i - 1)
-        return i, i - 1
-      end
+local function first_marker(bufnr, first, last)
+  local offset = vim.api.nvim_buf_get_offset(bufnr, first)
+  for row = first, last - 1 do
+    local following = vim.api.nvim_buf_get_offset(bufnr, row + 1)
+    if following - offset <= #DRAFT_MARKER + 2 and vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1] == DRAFT_MARKER then
+      return row
     end
-  elseif mark then
-    local start = vim.api.nvim_buf_get_extmark_by_id(bufnr, draft_ns, mark, {})[1]
-    if start then
-      if start > 0 and vim.api.nvim_buf_get_lines(bufnr, start - 1, start, false)[1] == DRAFT_MARKER then
-        return start, start - 1
-      end
-      local row = marker_row(bufnr)
-      if row and row <= start then
-        vim.api.nvim_buf_set_extmark(bufnr, draft_ns, row + 1, 0, { id = mark, right_gravity = false })
-        return row + 1, row
-      end
-      return start
-    end
+    offset = following
   end
 end
 
-vim.api.nvim_create_autocmd({ "BufReadPost", "BufUnload" }, {
-  callback = function(ev)
-    if draft_marks[ev.buf] then vim.api.nvim_buf_clear_namespace(ev.buf, draft_ns, 0, -1) end
-    draft_marks[ev.buf] = nil
-    marker_marks[ev.buf] = nil
-    if ev.event == "BufReadPost" and (vim.b[ev.buf].straps_session or vim.bo[ev.buf].filetype == "straps") then
-      draft_start(ev.buf)
+local function find_draft(bufnr)
+  local row = first_marker(bufnr, 0, vim.api.nvim_buf_line_count(bufnr))
+  drafts[bufnr] = { separators = { row }, start = row and row + 1, lines = vim.api.nvim_buf_line_count(bufnr) }
+end
+
+local function moved_row(row, first, old_last, new_last)
+  if first >= row then return row end
+  return new_last - math.min(old_last - row, new_last - first)
+end
+
+local function undoing(bufnr) return vim.fn.undotree(bufnr).synced == 1 end
+
+local function apply_change(bufnr, draft, first, old_last, new_last)
+  local inserted, lines = first_marker(bufnr, first, new_last), vim.api.nvim_buf_line_count(bufnr)
+  if first == 0 and new_last == lines and (inserted or undoing(bufnr)) then
+    return { separators = { inserted }, start = inserted and inserted + 1, lines = lines }
+  end
+  local separators, count = {}, #draft.separators
+  for _, row in ipairs(draft.separators) do
+    if row < first then separators[#separators + 1] = row end
+    if row >= old_last then separators[#separators + 1] = row + new_last - old_last end
+  end
+  local start = draft.start and moved_row(draft.start, first, old_last, new_last)
+  local removed = count > 0 and draft.separators[count] >= first and draft.separators[count] < old_last
+  local separator = separators[#separators]
+  local limit = separator or start
+  local accepted = inserted and (removed or not limit or inserted <= limit
+    or (not separator and first <= start and undoing(bufnr)))
+  if accepted then separators[#separators + 1] = inserted end
+  separator = separators[#separators]
+  local crossed = draft.crossed
+  if crossed and not separator and start and first <= start and start <= new_last and undoing(bufnr) then start = nil end
+  if start and not separator and count == 0 and first < draft.start and draft.start < old_last and old_last ~= new_last then
+    crossed = true
+  end
+  return { separators = separators, start = separator and separator + 1 or start, lines = lines, crossed = crossed },
+    not accepted and inserted or nil
+end
+
+local function follow_change(bufnr, tick, first, old_last, new_last)
+  local before = drafts[bufnr]
+  if not before then return end
+  local insertion = before.insertion
+  before.insertion = nil
+  if insertion and insertion.tick == tick - 1 and new_last == first then
+    if old_last == insertion.first then
+      drafts[bufnr] = apply_change(bufnr, insertion.before, first, old_last, first + insertion.count)
+      return
+    elseif first == insertion.first + insertion.count then
+      drafts[bufnr] = apply_change(bufnr, insertion.before, insertion.first, insertion.first + old_last - first, first)
+      return
     end
+  else
+    insertion = nil
+  end
+  local draft, marker = apply_change(bufnr, before, first, old_last, new_last)
+  if insertion and insertion.marker and before.separators[1] and not draft.separators[1] then
+    local row = insertion.marker < first and insertion.marker or insertion.marker + new_last - old_last
+    draft.separators, draft.start = { row }, row + 1
+  end
+  if old_last == first then
+    draft.insertion = { tick = tick, first = first, count = new_last - first, marker = marker, before = before }
+  end
+  drafts[bufnr] = draft
+end
+
+local function draft_start(bufnr)
+  if not watched[bufnr] then
+    watched[bufnr] = vim.api.nvim_buf_attach(bufnr, false, {
+      on_lines = function(_, buf, tick, first, old_last, new_last) follow_change(buf, tick, first, old_last, new_last) end,
+      on_reload = function(_, buf) find_draft(buf) end,
+      on_detach = function(_, buf) watched[buf], drafts[buf] = nil, nil end,
+    })
+  end
+  if not drafts[bufnr] then find_draft(bufnr) end
+  local draft = drafts[bufnr]
+  local row, start = draft.separators[#draft.separators], draft.start
+  local added = vim.api.nvim_buf_line_count(bufnr) - draft.lines
+  if added == 0 or not start then return start, row end
+  for _, candidate in ipairs(row and { row + math.min(added, 0), row + math.max(added, 0) } or {}) do
+    if vim.api.nvim_buf_get_lines(bufnr, math.max(candidate, 0), candidate + 1, false)[1] == DRAFT_MARKER then
+      return candidate + 1, candidate
+    end
+  end
+  return math.max(start + added, 0)
+end
+
+vim.api.nvim_create_autocmd("BufReadPost", {
+  callback = function(ev)
+    drafts[ev.buf] = nil
+    if vim.b[ev.buf].straps_session or vim.bo[ev.buf].filetype == "straps" then draft_start(ev.buf) end
   end,
 })
 
 local close_pending = {}
+local saved_files = {}
+local unloaded_runs = {}
+
+local function buffer_number(bufnr)
+  return bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
+end
+
+local function file_stamp(path)
+  local st = uv.fs_stat(path)
+  return { path = path, size = st and st.size, sec = st and st.mtime.sec, nsec = st and st.mtime.nsec }
+end
+
+local function show_save_state()
+  pcall(vim.cmd, "redrawstatus!")
+end
+
+local function read_bytes(path)
+  local file = io.open(path, "rb")
+  if not file then return nil end
+  local bytes = file:read("*a")
+  file:close()
+  return bytes
+end
+
+local line_ends = { unix = "\n", dos = "\r\n", mac = "\r" }
+local UTF8_BOM = "\239\187\191"
+
+local function file_ends(bufnr, written)
+  local bo = vim.bo[bufnr]
+  local line_end = line_ends[bo.fileformat]
+  local ended = bo.endofline or (written and bo.fixendofline and not bo.binary)
+  return bo.bomb and UTF8_BOM or "", line_end, ended and line_end or ""
+end
+
+local function buffer_bytes(bufnr, written)
+  local head, line_end, tail = file_ends(bufnr, written)
+  return head .. table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), line_end) .. tail
+end
+
+local CHUNK_LINES = 256
+local first_changed_row = {}
+
+local function track_changes(bufnr)
+  vim.api.nvim_buf_attach(bufnr, false, {
+    on_lines = function(_, buf, _, row) first_changed_row[buf] = math.min(first_changed_row[buf] or 0, row) end,
+    on_reload = function(_, buf) first_changed_row[buf] = 0 end,
+    on_detach = function(_, buf) first_changed_row[buf] = nil end,
+  })
+end
+
+local function written_chunks(bufnr, line_end)
+  local known, changed = saved_files[bufnr], first_changed_row[bufnr]
+  local chunks = known and known.chunks
+  if not changed then track_changes(bufnr) end
+  if not changed or not chunks or known.line_end ~= line_end then chunks, changed = {}, 0 end
+  first_changed_row[bufnr] = math.huge
+  local count = vim.api.nvim_buf_line_count(bufnr)
+  for row = math.floor(changed / CHUNK_LINES) * CHUNK_LINES, count - 1, CHUNK_LINES do
+    chunks[row / CHUNK_LINES + 1] = table.concat(vim.api.nvim_buf_get_lines(bufnr, row, row + CHUNK_LINES, false), line_end)
+  end
+  for i = #chunks, math.ceil(count / CHUNK_LINES) + 1, -1 do chunks[i] = nil end
+  return chunks
+end
+
+local function recorded_bytes(record)
+  if record.chunks then return record.head .. table.concat(record.chunks, record.line_end) .. record.tail end
+  return record.bytes
+end
+
+local function record_file(bufnr, stamp, size)
+  if size and stamp.size ~= size then stamp.sec = nil end
+  saved_files[bufnr] = stamp
+  if vim.b[bufnr].straps_save_error ~= nil then
+    vim.b[bufnr].straps_save_error = nil
+    show_save_state()
+  end
+end
+
+local function record_bytes(bufnr, stamp, bytes)
+  stamp.bytes = bytes
+  record_file(bufnr, stamp, bytes and #bytes)
+end
+
+function M.note_saved(bufnr)
+  bufnr = buffer_number(bufnr)
+  local stamp = file_stamp(vim.api.nvim_buf_get_name(bufnr))
+  stamp.head, stamp.line_end, stamp.tail = file_ends(bufnr, true)
+  stamp.chunks = written_chunks(bufnr, stamp.line_end)
+  local size = #stamp.head + #stamp.tail + #stamp.line_end * (#stamp.chunks - 1)
+  for _, chunk in ipairs(stamp.chunks) do size = size + #chunk end
+  if stamp.size == #stamp.head and size == #stamp.head + #stamp.line_end then
+    stamp.chunks = nil
+    return record_bytes(bufnr, stamp, stamp.head)
+  end
+  record_file(bufnr, stamp, size)
+end
+
+local function fitting_notice(texts)
+  for _, text in ipairs(texts) do
+    if vim.fn.strdisplaywidth(text) <= vim.v.echospace then return text end
+  end
+  return vim.fn.strcharpart(texts[#texts], 0, math.max(1, vim.v.echospace - 1)) .. "…"
+end
+
+function M.note_loaded(bufnr)
+  bufnr = buffer_number(bufnr)
+  local bo, path = vim.bo[bufnr], vim.api.nvim_buf_get_name(bufnr)
+  if bo.modified then
+    if bo.fileencoding ~= "utf-8" then bo.fileencoding = "utf-8" end
+    return
+  end
+  local stamp, bytes = file_stamp(path), read_bytes(path)
+  local modified = false
+  if bytes and not (bo.fileencoding:match("^ucs") or bo.fileencoding:match("^utf%-[13]")) then
+    local text = vim.startswith(bytes, UTF8_BOM) and bytes:sub(#UTF8_BOM + 1) or bytes
+    if bo.fileformat ~= "unix" then text = text:gsub(line_ends[bo.fileformat], "\n") end
+    local valid = M.utf8_decode(text)
+    local lines = vim.split((valid:gsub("\n$", "")), "\n", { plain = true })
+    if not vim.deep_equal(lines, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) then
+      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+      M.reset_draft(bufnr)
+    end
+    if valid ~= text then
+      modified = true
+      bo.readonly = vim.fn.filewritable(path) ~= 1
+      vim.schedule(function()
+        vim.notify(fitting_notice({
+          ("straps: %s holds bytes that are not UTF-8; Straps read each one as Latin-1, and the next save writes UTF-8")
+            :format(vim.fs.basename(path)),
+          "straps: read invalid UTF-8 as Latin-1; the next save writes UTF-8",
+        }), vim.log.levels.WARN)
+      end)
+    end
+  end
+  if bo.fileencoding ~= "utf-8" then bo.fileencoding = "utf-8" end
+  bo.modified = modified
+  record_bytes(bufnr, stamp, bytes)
+end
+
+local CONFLICT_COMMANDS = ":w! keeps this buffer's text; :e! loads the file"
+
+local function unsaved_notice(bufnr, reason, conflict)
+  return fitting_notice({
+    ("straps: %s is not saved: %s"):format(vim.fs.basename(vim.api.nvim_buf_get_name(bufnr)), reason),
+    "straps: not saved: " .. reason,
+    conflict and "straps: not saved. " .. CONFLICT_COMMANDS or nil,
+  })
+end
+
+local function note_unsaved(bufnr, reason, conflict)
+  local known = vim.b[bufnr].straps_save_error ~= nil
+  vim.b[bufnr].straps_save_error = reason
+  if known then return end
+  local notice = unsaved_notice(bufnr, reason, conflict)
+  vim.schedule(function() vim.notify(notice, vim.log.levels.ERROR) end)
+  show_save_state()
+end
+
+local function same_stamp(known, now)
+  return known ~= nil and known.path == now.path and known.size == now.size and known.sec == now.sec and known.nsec == now.nsec
+end
+
+local function file_differs(bufnr)
+  local known = saved_files[bufnr]
+  local now = file_stamp(vim.api.nvim_buf_get_name(bufnr))
+  if now.size == nil or same_stamp(known, now) or (known and known.path ~= now.path) then return false end
+  local bytes = read_bytes(now.path)
+  if known then
+    if bytes ~= recorded_bytes(known) then return true end
+  elseif bytes ~= "" and bytes ~= buffer_bytes(bufnr, true) then
+    return true
+  end
+  record_bytes(bufnr, now, bytes)
+  return false
+end
+
+function M.save_conflict(bufnr)
+  if not file_differs(bufnr) then return nil end
+  local recorded = saved_files[bufnr] ~= nil
+  return (recorded and "the file changed in another process" or "Straps did not see this buffer load its file")
+    .. ". " .. CONFLICT_COMMANDS, recorded
+end
+
+local function note_unseen_write(bufnr)
+  if vim.bo[bufnr].modified or vim.bo[bufnr].buftype ~= "" then return end
+  local now = file_stamp(vim.api.nvim_buf_get_name(bufnr))
+  if now.size == nil or same_stamp(saved_files[bufnr], now) then return end
+  local bytes = read_bytes(now.path)
+  if bytes and bytes == buffer_bytes(bufnr) then record_bytes(bufnr, now, bytes) end
+end
+
+local function holds_transcript(bufnr)
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  return name ~= "" and (vim.b[bufnr].straps_session or vim.bo[bufnr].filetype == "straps" or name:match("%.straps$") ~= nil)
+end
+
+vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost" }, {
+  group = vim.api.nvim_create_augroup("straps_saved_files", { clear = true }),
+  callback = function(ev)
+    if not holds_transcript(ev.buf) then return end
+    if ev.event == "BufReadPost" then
+      M.note_loaded(ev.buf)
+    elseif vim.fn.fnamemodify(ev.match, ":p") == vim.api.nvim_buf_get_name(ev.buf) then
+      M.note_saved(ev.buf)
+    end
+  end,
+})
+
+local function restore_variables(bufnr, vars, closed)
+  local current = vim.b[bufnr]
+  for name, value in pairs(vars) do
+    if name == "straps_steering" and type(value) == "table" and type(current[name]) == "table" then
+      current[name] = vim.list_extend(value, current[name])
+    elseif current[name] == nil and not (closed and name == "straps_watchers") then
+      current[name] = value
+    end
+  end
+end
+
+function M.restore_session(bufnr, closed)
+  local run = unloaded_runs[bufnr]
+  if not run or not run.vars or not vim.api.nvim_buf_is_valid(bufnr) then return end
+  local vars = run.vars
+  run.vars = nil
+  restore_variables(bufnr, vars, closed)
+end
+
+local function restore_unwritten_lines(bufnr, run)
+  if not (run.unwritten or not uv.fs_stat(vim.api.nvim_buf_get_name(bufnr))) then return end
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, run.lines)
+  saved_files[bufnr] = run.stamp
+  M.reset_draft(bufnr)
+  draft_start(bufnr)
+end
+
+local function run_active(bufnr)
+  local loop = package.loaded["straps.loop"]
+  return type(loop) == "table" and type(loop.running) == "function" and loop.running(bufnr)
+end
+
+local function keep_running_session(bufnr)
+  local vars = {}
+  for name, value in pairs(vim.fn.getbufvar(bufnr, "")) do
+    if vim.startswith(name, "straps_") and name ~= "straps_save_error" then vars[name] = value end
+  end
+  unloaded_runs[bufnr] = { vars = vars, stamp = saved_files[bufnr], unwritten = vim.bo[bufnr].modified,
+    reread = vim.api.nvim_get_current_buf() == bufnr, lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false) }
+  vim.b[bufnr].straps_steering = nil
+end
+
+vim.api.nvim_create_autocmd({ "BufEnter", "BufLeave" }, {
+  group = vim.api.nvim_create_augroup("straps_reread", { clear = true }),
+  callback = function(ev)
+    for bufnr, run in pairs(unloaded_runs) do
+      if bufnr ~= ev.buf then run.reread = false end
+    end
+  end,
+})
+
+vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile", "BufUnload", "BufWipeout" }, {
+  group = vim.api.nvim_create_augroup("straps_unloaded_runs", { clear = true }),
+  callback = function(ev)
+    if ev.event == "BufReadPost" or ev.event == "BufNewFile" then
+      local run = unloaded_runs[ev.buf]
+      M.restore_session(ev.buf, not close_pending[ev.buf])
+      unloaded_runs[ev.buf] = nil
+      if run then
+        run.unwritten = run.unwritten and not run.reread
+        restore_unwritten_lines(ev.buf, run)
+      end
+      return
+    end
+    if ev.event == "BufWipeout" then
+      unloaded_runs[ev.buf] = nil
+    elseif vim.api.nvim_buf_is_loaded(ev.buf) and vim.b[ev.buf].straps_session == true and run_active(ev.buf) then
+      keep_running_session(ev.buf)
+    end
+    saved_files[ev.buf] = nil
+  end,
+})
 
 local function session_closed_check(bufnr)
+  local reopened_by_run = close_pending[bufnr] == "reopened by run"
   close_pending[bufnr] = nil
   if vim.v.exiting ~= vim.NIL then return end
-  local kept = vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr)
+  local kept = not reopened_by_run and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr)
   if kept then
     local ok, session = pcall(function() return vim.b[bufnr].straps_session end)
     kept = ok and session == true
   end
   if kept then return end
   pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "StrapsSessionClosed", data = { bufnr = bufnr } })
+  M.restore_session(bufnr, true)
 end
 
 vim.api.nvim_create_autocmd("BufUnload", {
@@ -126,8 +462,7 @@ vim.api.nvim_create_autocmd("FileChangedShellPost", {
 })
 
 function M.reset_draft(bufnr)
-  vim.api.nvim_buf_clear_namespace(bufnr, draft_ns, 0, -1)
-  draft_marks[bufnr], marker_marks[bufnr] = nil, nil
+  drafts[bufnr] = nil
   draft_start(bufnr)
 end
 
@@ -167,27 +502,25 @@ function M.repair_draft(bufnr)
     vim.api.nvim_buf_set_text(bufnr, start - 1, #prev, start - 1, #prev, { "", DRAFT_MARKER })
   else
     vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { DRAFT_MARKER })
-    vim.api.nvim_buf_del_extmark(bufnr, draft_ns, draft_marks[bufnr])
-    if marker_marks[bufnr] then vim.api.nvim_buf_del_extmark(bufnr, draft_ns, marker_marks[bufnr]) end
-    mark_draft(bufnr, 0)
   end
   undo_break(bufnr)
   return start
 end
 vim.api.nvim_create_autocmd("BufWritePre", {
   callback = function(ev)
-    if draft_marks[ev.buf] and (vim.b[ev.buf].straps_session or vim.bo[ev.buf].filetype == "straps") then
+    if drafts[ev.buf] and (vim.b[ev.buf].straps_session or vim.bo[ev.buf].filetype == "straps") then
       M.repair_draft(ev.buf)
     end
   end,
 })
+
 function M.open_draft(bufnr, opts)
+  M.ensure_loaded(bufnr)
   local unmodified = opts and opts.keep_unmodified and not vim.bo[bufnr].modified
   local row = M.repair_draft(bufnr)
   if not row then
     row = vim.api.nvim_buf_line_count(bufnr)
     vim.api.nvim_buf_set_lines(bufnr, row, row, false, { DRAFT_MARKER, "" })
-    mark_draft(bufnr, row)
   elseif row + 1 == vim.api.nvim_buf_line_count(bufnr) then
     vim.api.nvim_buf_set_lines(bufnr, -1, -1, false, { "" })
   end
@@ -199,7 +532,21 @@ function M.draft_text(bufnr)
   if start then return table.concat(vim.api.nvim_buf_get_lines(bufnr, start, -1, false), "\n") end
 end
 
+function M.prepend_draft(bufnr, text)
+  M.open_draft(bufnr)
+  local row = M.draft_row(bufnr)
+  local lines = vim.split(M.utf8_scrub(text), "\n", { plain = true })
+  if M.draft_text(bufnr):find("%S") then
+    lines[#lines + 1] = ""
+    vim.api.nvim_buf_set_lines(bufnr, row + 1, row + 1, false, lines)
+  else
+    vim.api.nvim_buf_set_lines(bufnr, row + 1, -1, false, lines)
+  end
+  M.persist(bufnr)
+end
+
 function M.clear_draft(bufnr)
+  M.ensure_loaded(bufnr)
   local row = M.repair_draft(bufnr)
   if row then
     vim.api.nvim_buf_set_lines(bufnr, row + 1, -1, false, { "" })
@@ -208,6 +555,7 @@ function M.clear_draft(bufnr)
 end
 
 function M.replace_transcript(bufnr, replacement)
+  M.ensure_loaded(bufnr)
   local row = M.repair_draft(bufnr)
   if not row then return vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, replacement) end
   local old = M.transcript_lines(bufnr)
@@ -402,6 +750,7 @@ function M.simulate_edit(name, input, old)
 end
 
 local REPLACEMENT = "\239\191\189"
+M.REPLACEMENT = REPLACEMENT
 
 local byte = string.byte
 
@@ -431,7 +780,7 @@ local function seq_len(s, j, c)
   return len
 end
 
-local function scrub_by_byte(s)
+local function scrub_by_byte(s, latin1)
   local n, i, start, out = s:len(), 1, 1, nil
   while i <= n do
     local c = byte(s, i)
@@ -444,7 +793,7 @@ local function scrub_by_byte(s)
       else
         out = out or {}
         out[#out + 1] = s:sub(start, i - 1)
-        out[#out + 1] = REPLACEMENT
+        out[#out + 1] = latin1 and vim.fn.nr2char(c, true) or REPLACEMENT
         i = i + 1
         start = i
       end
@@ -455,6 +804,11 @@ local function scrub_by_byte(s)
   end
   out[#out + 1] = s:sub(start)
   return table.concat(out)
+end
+
+function M.utf8_decode(s)
+  if M.utf8_scrub(s) == s then return s end
+  return scrub_by_byte(s, true)
 end
 
 local jit_status = type(rawget(_G, "jit")) == "table" and jit.status or nil
@@ -489,6 +843,24 @@ function M.utf8_scrub(s)
   out[#out + 1] = s:sub(start)
   return table.concat(out)
 end
+
+function M.utf8_split(s)
+  for back = 1, math.min(3, #s) do
+    local c = byte(s, -back)
+    if c >= 0xC2 and c <= 0xF4 then
+      local len = c < 0xE0 and 2 or c < 0xF0 and 3 or 4
+      local rest = back < len and s:sub(-back)
+      for _, filler in ipairs(rest and { "\128", "\191" } or {}) do
+        if seq_len(rest .. filler:rep(len - back), 1, c) then return s:sub(1, -back - 1), rest end
+      end
+      break
+    elseif c < 0x80 then
+      break
+    end
+  end
+  return s, ""
+end
+
 M._utf8_scrub_by_byte = scrub_by_byte
 M._utf8_scrub_byte_scan_min = BYTE_SCAN_MIN
 
@@ -615,7 +987,9 @@ M.block_texts = parse_blocks
 --- Parse the transcript into { system = string|nil, messages = message[] }
 --- shaped for the Anthropic Messages API. Runs of assistant + tool_use blocks
 --- and runs of tool_result blocks each collapse into one message; adjacent
---- same-role messages are merged (the API requires alternation).
+--- same-role messages are merged (the API requires alternation). When a
+--- tool_use block's content is not a JSON object, its input is empty and
+--- invalid_tool_use holds the first such block's list_blocks index.
 function M.parse(bufnr, first_block)
   local blocks = parse_blocks(bufnr)
   local system = nil
@@ -626,6 +1000,7 @@ function M.parse(bufnr, first_block)
   end
 
   local messages = {}
+  local invalid_tool_use
   -- tool_use ids of the CURRENT assistant message, not yet answered. The API
   -- requires a tool_result's tool_use_id to name a tool_use in the immediately
   -- preceding assistant message, so the set resets whenever a NEW assistant
@@ -677,7 +1052,10 @@ function M.parse(bufnr, first_block)
       -- to the API; skip it rather than ship a null-id block that 400s.
       if id and name then
         local ok, input = pcall(vim.json.decode, b.content ~= "" and b.content or "{}")
-        if not ok then
+        if not ok or type(input) ~= "table" or (#input > 0 and vim.islist(input)) then
+          invalid_tool_use = invalid_tool_use or i
+          input = vim.empty_dict()
+        elseif next(input) == nil then
           input = vim.empty_dict()
         end
         push("assistant", {
@@ -712,7 +1090,33 @@ function M.parse(bufnr, first_block)
   end
   flush_orphans()
 
-  return { system = system, messages = messages }
+  return { system = system, messages = messages, invalid_tool_use = invalid_tool_use }
+end
+
+function M.pair_tool_uses(messages)
+  for i = #messages, 1, -1 do
+    if messages[i].role == "assistant" then
+      local reply = messages[i + 1]
+      local answered, results = {}, 0
+      for _, part in ipairs(reply and reply.content or {}) do
+        if part.type == "tool_result" then answered[part.tool_use_id], results = true, results + 1 end
+      end
+      local missing = {}
+      for _, part in ipairs(messages[i].content) do
+        if part.type == "tool_use" and not answered[part.id] then
+          answered[part.id] = true
+          missing[#missing + 1] = { type = "tool_result", tool_use_id = part.id, is_error = true,
+            content = "[straps: the result of this call is missing from the transcript]" }
+        end
+      end
+      if #missing > 0 and not reply then
+        table.insert(messages, i + 1, { role = "user", content = missing })
+      else
+        for n, part in ipairs(missing) do table.insert(reply.content, results + n, part) end
+      end
+    end
+  end
+  return messages
 end
 
 function M.messages(bufnr, first_block)
@@ -794,6 +1198,35 @@ function M.assistant_turn_start(blocks, count)
   end
   if count == 1 then return start end
 end
+
+local function holds_user_answer(bufnr, block, tool)
+  if tool ~= "ask_user" and tool ~= "ask_app" then return false end
+  local first = ""
+  for _, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, block.first_lnum - 1, block.last_lnum, false)) do
+    if line:find("%S") then
+      first = line
+      break
+    end
+  end
+  if tool == "ask_user" then return first:find("^user answered") ~= nil or first:find("^user chose option") ~= nil end
+  local ok, message = pcall(vim.json.decode, first)
+  return ok and type(message) == "table" and (type(message.note) == "string" or type(message.reply_to) == "string")
+end
+
+function M.user_answers(bufnr, blocks)
+  local answers, questions, calls = {}, {}, {}
+  for i, block in ipairs(blocks) do
+    local attrs = block.attrs or {}
+    if block.kind == "tool_use" and attrs.id and attrs.name then
+      calls[attrs.id] = i
+    elseif block.kind == "tool_result" and attrs.is_error ~= true then
+      local call = attrs.id and calls[attrs.id]
+      if call and holds_user_answer(bufnr, block, blocks[call].attrs.name) then answers[i], questions[call] = true, true end
+    end
+  end
+  return answers, questions
+end
+
 function M._blocks_cache_size()
   local n = 0
   for _ in pairs(blocks_cache) do
@@ -803,6 +1236,7 @@ function M._blocks_cache_size()
 end
 
 local function with_pin(bufnr, mutate)
+  M.ensure_loaded(bufnr)
   M.repair_draft(bufnr)
   local last = M.transcript_end(bufnr)
   local pinned = {}
@@ -859,24 +1293,88 @@ end
 --- Best-effort write of a file-backed session buffer to its file. No-op unless
 --- the buffer is normal (buftype == ""), has a name, and is valid — so the
 --- scratch buffers tests build directly are never touched. noautocmd keeps the
---- write from firing user autocmds / LSP / our own hooks. Never throws.
+--- write from firing user autocmds / LSP / our own hooks. Never throws and
+--- never prompts. When the file changed in another process, or the write
+--- fails, it leaves the file alone, sets b:straps_save_error to the reason and
+--- notifies once until a write or a reload succeeds.
 function M.persist(bufnr)
-  if not (bufnr and vim.api.nvim_buf_is_valid(bufnr)) then
+  if not (bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr)) then
     return
   end
   if vim.bo[bufnr].buftype ~= "" then
     return
   end
-  if vim.api.nvim_buf_get_name(bufnr) == "" then
+  bufnr = buffer_number(bufnr)
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name == "" or M.has_uri_scheme(name) then
     return
   end
   -- Nothing to write if the buffer is already in sync with its file; skip the
   -- write so we do not churn the file's mtime (which reorders list_sessions)
   -- on no-op block boundaries.
-  pcall(vim.api.nvim_buf_call, bufnr, function()
+  local reason, conflict
+  local ran, failure = pcall(vim.api.nvim_buf_call, bufnr, function()
     M.repair_draft(bufnr)
-    if vim.bo[bufnr].modified then vim.cmd("silent noautocmd write") end
+    if not vim.bo[bufnr].modified then return end
+    reason = M.save_conflict(bufnr)
+    conflict = reason ~= nil
+    if conflict then return end
+    local ok, err = pcall(M.write_transcript, bufnr)
+    if ok then return M.note_saved(bufnr) end
+    reason = require("straps.buffer_save").error_line(err)
   end)
+  if not ran and vim.bo[bufnr].modified then reason = require("straps.buffer_save").error_line(failure) end
+  if reason then note_unsaved(bufnr, reason, conflict) end
+end
+
+function M.write_transcript(bufnr)
+  local known, name = saved_files[bufnr], vim.api.nvim_buf_get_name(bufnr)
+  local force = known and known.path == name and not vim.bo[bufnr].readonly and vim.fn.filewritable(name) == 1
+  vim.api.nvim_buf_call(bufnr, function() vim.cmd(force and "silent noautocmd write!" or "silent noautocmd write") end)
+end
+
+function M.with_transcript_options(load)
+  local modelines, encodings = vim.o.modelines, vim.go.fileencodings
+  vim.o.modelines, vim.go.fileencodings = 0, "utf-8"
+  local ok, err = pcall(load)
+  vim.o.modelines, vim.go.fileencodings = modelines, encodings
+  assert(ok, err)
+end
+
+local function load_transcript(bufnr)
+  M.with_transcript_options(function() vim.fn.bufload(bufnr) end)
+  if not saved_files[bufnr] then M.note_loaded(bufnr) end
+end
+
+-- Apply the durable session buffer options (buftype="" so :w / persist work).
+-- On nvim >= 0.12, also sets fsync=false: the buffer is the state and the
+-- file is a mirror rewritten at every block boundary, so persist()'s :write
+-- need not fsync each time.
+local function apply_session_opts(bufnr)
+  vim.bo[bufnr].buftype = ""
+  vim.bo[bufnr].bufhidden = "hide"
+  vim.bo[bufnr].swapfile = false
+  vim.bo[bufnr].filetype = "straps"
+  vim.b[bufnr].straps_session = true
+  if vim.fn.has("nvim-0.12") == 1 then
+    vim.bo[bufnr].fsync = false
+  end
+end
+
+function M.ensure_loaded(bufnr)
+  bufnr = buffer_number(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then return end
+  if vim.api.nvim_buf_is_loaded(bufnr) then return note_unseen_write(bufnr) end
+  local path = vim.api.nvim_buf_get_name(bufnr)
+  if path == "" or M.has_uri_scheme(path) or vim.bo[bufnr].buftype ~= "" then return end
+  M.restore_session(bufnr, not close_pending[bufnr])
+  local run = unloaded_runs[bufnr]
+  unloaded_runs[bufnr] = nil
+  load_transcript(bufnr)
+  apply_session_opts(bufnr)
+  if run then restore_unwritten_lines(bufnr, run) end
+  draft_start(bufnr)
+  if close_pending[bufnr] then close_pending[bufnr] = "reopened by run" end
 end
 
 -- Path of the companion metadata file (durable session title, pinned
@@ -1229,7 +1727,8 @@ end
 --- nothing and warns; the next successful request replaces it. A transcript
 --- with assistant turns and no saved provider warns once that it will use the
 --- global provider (a transcript copied without its .meta, or one older than
---- the pin). Does not modify content. Returns the bufnr.
+--- the pin). Changes content only to read bytes that are not UTF-8 as Latin-1. Returns
+--- the bufnr.
 function M.open_session_file(path)
   local abspath = vim.fn.fnamemodify(path, ":p")
   local bufnr = vim.fn.bufnr(abspath)
@@ -1239,11 +1738,9 @@ function M.open_session_file(path)
     require("straps.session_tools").resumed(bufnr, abspath)
   end
   if not vim.api.nvim_buf_is_loaded(bufnr) then
-    local modelines = vim.o.modelines
-    vim.o.modelines = 0
-    local ok, err = pcall(vim.fn.bufload, bufnr)
-    vim.o.modelines = modelines
-    assert(ok, err)
+    load_transcript(bufnr)
+  elseif vim.bo[bufnr].fileencoding ~= "utf-8" then
+    M.note_loaded(bufnr)
   end
   vim.bo[bufnr].buftype = ""
   vim.bo[bufnr].swapfile = false
@@ -1288,9 +1785,13 @@ function M.open_session_file(path)
       end
     end
     if found > 0 then
-      vim.notify("straps: " .. vim.fn.fnamemodify(abspath, ":t")
-        .. " has no saved provider; it will use the global provider (pick one with :StrapsProvider)",
-        vim.log.levels.WARN)
+      vim.schedule(function()
+        vim.notify(fitting_notice({
+          ("straps: %s has no saved provider; it will use the global provider (pick one with :StrapsProvider)")
+            :format(vim.fs.basename(abspath)),
+          "straps: no saved provider; using the global one (:StrapsProvider)",
+        }), vim.log.levels.WARN)
+      end)
     end
   end
   return bufnr
@@ -1304,7 +1805,7 @@ function M.append(bufnr, kind, attrs, text)
   end
   local lines = { marker }
   if text ~= nil and text ~= "" then
-    for _, l in ipairs(vim.split(text, "\n", { plain = true })) do
+    for _, l in ipairs(vim.split(M.utf8_scrub(text), "\n", { plain = true })) do
       lines[#lines + 1] = escape_line(l)
     end
   end
@@ -1334,6 +1835,7 @@ function M.holds_assistant_marker(bufnr, row, phase)
 end
 
 function M.set_marker_phase(bufnr, row, from, to)
+  M.ensure_loaded(bufnr)
   local old, new = M.marker_kind("assistant", { phase = from }), M.marker_kind("assistant", { phase = to })
   vim.api.nvim_buf_set_text(bufnr, row, #MARKER_PREFIX, row, #MARKER_PREFIX + #old, { new })
   M.persist(bufnr)
@@ -1353,7 +1855,7 @@ local function write_text(bufnr, locate, text, output)
   with_pin(bufnr, function()
     local row = locate()
     if not row then return end
-    local pieces = vim.split(text, "\n", { plain = true })
+    local pieces = vim.split(M.utf8_scrub(text), "\n", { plain = true })
     local start, before, head
     if row < 0 then
       vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, pieces)
@@ -1422,6 +1924,7 @@ end
 
 --- Append an empty user marker unless the last block already is one.
 function M.ensure_trailing_user(bufnr)
+  M.ensure_loaded(bufnr)
   local blocks = parse_blocks(bufnr)
   local last = blocks[#blocks]
   if last and last.kind == "user" and last.content == "" then
@@ -1436,6 +1939,8 @@ end
 --- through escape_line like append's, so piped text that reads as a marker
 --- cannot forge a block. Errors unless the last block is an empty user block.
 function M.seed_user(bufnr, text, instruction)
+  M.ensure_loaded(bufnr)
+  text = M.utf8_scrub(text)
   local blocks = parse_blocks(bufnr)
   local last = blocks[#blocks]
   if not (last and last.kind == "user" and last.content == "") then
@@ -1462,11 +1967,12 @@ end
 --- elsewhere), after a blank line when the block already has content. Lines
 --- are escaped like seed_user's.
 function M.add_to_trailing_user(bufnr, text)
+  M.ensure_loaded(bufnr)
   if M.last_user_text(bufnr) == nil then
     M.append(bufnr, "user", nil, "")
   end
   local lines = (M.last_user_text(bufnr) or "") ~= "" and { "" } or {}
-  for _, l in ipairs(vim.split(text, "\n", { plain = true })) do
+  for _, l in ipairs(vim.split(M.utf8_scrub(text), "\n", { plain = true })) do
     lines[#lines + 1] = escape_line(l)
   end
   with_pin(bufnr, function()
@@ -1560,48 +2066,49 @@ end
 
 local session_n = 0
 
--- Apply the durable session buffer options (buftype="" so :w / persist work).
--- On nvim >= 0.12, also sets fsync=false: the buffer is the state and the
--- file is a mirror rewritten at every block boundary, so persist()'s :write
--- need not fsync each time.
-local function apply_session_opts(bufnr)
-  vim.bo[bufnr].buftype = ""
-  vim.bo[bufnr].bufhidden = "hide"
-  vim.bo[bufnr].swapfile = false
-  vim.bo[bufnr].filetype = "straps"
-  vim.b[bufnr].straps_session = true
-  if vim.fn.has("nvim-0.12") == 1 then
-    vim.bo[bufnr].fsync = false
+local function create_session_file(dir)
+  while true do
+    session_n = session_n + 1
+    local path = vim.fn.fnamemodify(dir .. "/" .. os.date("%Y%m%d-%H%M%S") .. "-" .. session_n .. ".straps", ":p")
+    local fd, err, code = uv.fs_open(path, "wx", 420)
+    if fd then
+      uv.fs_close(fd)
+      return path
+    end
+    if code ~= "EEXIST" then error(err, 0) end
   end
 end
 
 --- Create a durable, file-backed session buffer: buffer name = an absolute
 --- <date>-<n>.straps path under session_dir(), buftype="" so :w works; then
---- system block + trailing empty user marker, persisted to disk. If the dir
+--- system block + trailing empty user marker, persisted to disk. The file is
+--- created exclusively, so another Neovim's session of the same second and
+--- number keeps its file and this one takes the next free number. If the dir
 --- can't be created/written, degrade to an ephemeral nofile buffer
 --- (straps://session/n, notify once) so the harness still runs.
 --- @param opts table? forwarded to fn.system_prompt (e.g. { subagent = true,
 ---   readonly = true, tools = {...} } from tool.spawn, so the composed
 ---   prompt can adapt to the child's shape).
 function M.new_session(opts)
-  session_n = session_n + 1
   local bufnr
   local dir = M.session_dir()
   if dir then
+    local path
     local ok = pcall(function()
-      local fname = os.date("%Y%m%d-%H%M%S") .. "-" .. session_n .. ".straps"
-      local path = vim.fn.fnamemodify(dir .. "/" .. fname, ":p")
+      path = create_session_file(dir)
       local b = vim.fn.bufadd(path)
-      vim.fn.bufload(b)
+      require("straps.quiet_load").with_ignored({ "BufEnter", "BufWinEnter" }, function() load_transcript(b) end)
       apply_session_opts(b)
       bufnr = b
     end)
     if not ok then
+      if path then os.remove(path) end
       bufnr = nil
     end
   end
   if not bufnr then
     -- Ephemeral fallback: no persistence, but the harness still runs.
+    session_n = session_n + 1
     bufnr = vim.api.nvim_create_buf(true, false)
     vim.api.nvim_buf_set_name(bufnr, "straps://session/" .. session_n)
     vim.bo[bufnr].buftype = "nofile"
@@ -1621,6 +2128,10 @@ function M.new_session(opts)
   M.append(bufnr, "system", nil, prompt) -- persists (block boundary)
   M.ensure_trailing_user(bufnr) -- persists
   return bufnr
+end
+
+for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+  if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buftype == "" and holds_transcript(bufnr) then M.note_loaded(bufnr) end
 end
 
 return M

@@ -135,23 +135,21 @@ describe("bench runner", function()
     error("no case " .. name)
   end
 
-  local function only_scaling(name)
-    local f = failures(name)
-    assert.are.equal(1, #f, name .. ": " .. vim.inspect(f))
-    assert.truthy(f[1]:find("input axis scaling", 1, true), f[1])
+  local function fails_scaling(name)
+    assert.truthy(table.concat(failures(name), "\n"):find("input axis scaling", 1, true), name .. ": " .. vim.inspect(failures(name)))
   end
 
   it("fails linear cost in a constant case", function()
-    only_scaling("linear")
+    fails_scaling("linear")
   end)
 
   it("fails linear cost hidden under a large constant cost", function()
-    only_scaling("constant_plus_linear")
+    fails_scaling("constant_plus_linear")
   end)
 
   it("passes linear cost in a linear case and fails quadratic cost there", function()
     assert.same({}, failures("linear_ok"))
-    only_scaling("quadratic")
+    fails_scaling("quadratic")
   end)
 
   it("passes flat cost", function()

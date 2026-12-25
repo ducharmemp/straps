@@ -754,6 +754,43 @@ it("takes no conversation line as draft when an undo removes a pasted marker aft
   assert.is_nil((state.draft_text(buf)))
 end)
 
+it("takes no conversation line as draft when an undo restores a deleted end of the conversation", function()
+  local buf = transcript(conversation(4), { "x", "y" })
+  vim.cmd("silent 10delete")
+  undo_break()
+  vim.cmd("silent 9delete")
+  vim.cmd("silent undo")
+  assert.is_nil((state.draft_text(buf)))
+  state.append(buf, "assistant", nil, "answer")
+  vim.cmd("silent undo")
+  vim.cmd("silent undo")
+  assert_boundary(buf, conversation(4), { "x", "y" })
+  for _ = 1, 2 do vim.cmd("silent redo") end
+  assert.is_nil((state.draft_text(buf)))
+end)
+
+it("keeps a line pasted below the marker in the draft when the marker is deleted next", function()
+  local buf = transcript(conversation(4), { "x", "y" })
+  vim.api.nvim_buf_set_lines(buf, 10, 10, false, { "pasted" })
+  undo_break()
+  vim.cmd("silent 10delete")
+  assert.equals("pasted\nx\ny", (state.draft_text(buf)))
+end)
+
+for _, command in ipairs({ "%s/$/ changed/", "%!cat" }) do
+  it("takes no conversation line as draft when undos of " .. command .. " and of a pasted marker return the old text", function()
+    local buf = transcript(conversation(4), { "x", "y" })
+    vim.api.nvim_buf_set_lines(buf, 7, 7, false, { DRAFT })
+    undo_break()
+    vim.cmd("silent " .. command)
+    undo_break()
+    vim.cmd("silent undo")
+    vim.cmd("silent undo")
+    assert.same(joined(conversation(4), { "x", "y" }), buffer_lines(buf))
+    assert.is_nil((state.draft_text(buf)))
+  end)
+end
+
 it("takes no appended line as draft when a redo returns to a text that had no draft", function()
   local buf, path = transcript(conversation(4), { "x", "y" })
   vim.cmd("silent 10delete")
@@ -1095,7 +1132,7 @@ for name, reloads in pairs({ ["reloads, deleted markers, edits"] = true, ["delet
         assert.same(vim.list_extend(lines, current.draft), buffer_lines(buf), label)
         if not current.marker and state.draft_text(buf) == nil then
           unknown = unknown + 1
-          assert.is_true(reloads, label)
+          assert.is_true(reloads or vim.tbl_contains(current.draft, DRAFT), label)
           assert.same(lines, state.transcript_lines(buf), label)
         elseif not current.marker and reloads and vim.tbl_contains(current.draft, DRAFT) then
           assert.is_true(state.transcript_end(buf) >= #current.history, label)
@@ -1122,7 +1159,7 @@ for name, reloads in pairs({ ["reloads, deleted markers, edits"] = true, ["delet
     end
     assert.equals(reloads and 10 or 9, vim.tbl_count(seen))
     assert.is_true(known > 50)
-    assert.equals(reloads, unknown > 10)
+    if reloads then assert.is_true(unknown > 10) end
   end)
 end
 

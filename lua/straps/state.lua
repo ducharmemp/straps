@@ -83,10 +83,17 @@ local function apply_change(bufnr, draft, first, old_last, new_last)
   local limit = separator or start
   local accepted = inserted and (removed or not limit or inserted <= limit
     or (not separator and first <= start and undoing(bufnr)))
+  local found = draft.found
+  if accepted then
+    found = found and undoing(bufnr)
+  elseif inserted and not separator then
+    found = found or undoing(bufnr)
+  end
   if accepted then separators[#separators + 1] = inserted end
   separator = separators[#separators]
   if removed and not separator and draft.found and undoing(bufnr) and first_marker(bufnr, new_last, lines) then start = nil end
-  local crossed = draft.crossed
+  local lost = start and not separator and first == old_last and first == draft.start and undoing(bufnr)
+  local crossed = draft.crossed or lost
   if crossed and not separator and start and first <= start and start <= new_last and undoing(bufnr) then start = nil end
   if start and not separator and count == 0 and first < draft.start and draft.start < old_last and old_last ~= new_last then
     crossed = true
@@ -95,7 +102,7 @@ local function apply_change(bufnr, draft, first, old_last, new_last)
     separators = separators,
     start = separator and separator + 1 or start,
     lines = lines,
-    found = draft.found and not accepted,
+    found = found,
     crossed = crossed,
   }, not accepted and inserted or nil
 end
@@ -105,7 +112,7 @@ local function follow_change(bufnr, tick, first, old_last, new_last)
   if not before then return end
   local insertion = before.insertion
   before.insertion = nil
-  if insertion and insertion.tick == tick - 1 and new_last == first then
+  if insertion and insertion.tick == tick - 1 and new_last == first and (not insertion.seq or insertion.seq == vim.fn.undotree(bufnr).seq_last) then
     if old_last == insertion.first then
       drafts[bufnr] = apply_change(bufnr, insertion.before, first, old_last, first + insertion.count)
       return
@@ -122,7 +129,8 @@ local function follow_change(bufnr, tick, first, old_last, new_last)
     draft.separators, draft.start = { row }, row + 1
   end
   if old_last == first then
-    draft.insertion = { tick = tick, first = first, count = new_last - first, marker = marker, before = before }
+    local seq = before.start and first >= before.start and vim.fn.undotree(bufnr).seq_last
+    draft.insertion = { seq = seq, tick = tick, first = first, count = new_last - first, marker = marker, before = before }
   end
   drafts[bufnr] = draft
 end

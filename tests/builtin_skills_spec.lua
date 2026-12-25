@@ -672,14 +672,14 @@ describe("skill.inspecting_editor", function()
 
     it("names the sourced script that set the option", function()
       local out = verbose_after({ "vim.o.number = not vim.o.number" })
-      assert(out:find("Last set from " .. script, 1, true), out)
+      assert(out:find("Last set from " .. vim.fn.fnamemodify(script, ":~"), 1, true), out)
     end)
 
     it("names the sourced script, not a requiring module, for an option set in a nested require", function()
       assert(flat:find("it names the sourced script that started the chain of requires", 1, true),
         "skill no longer states the limit")
       local out = verbose_after({ 'require("skills_verbose_outer")' })
-      assert(out:find("Last set from " .. script, 1, true), out)
+      assert(out:find("Last set from " .. vim.fn.fnamemodify(script, ":~"), 1, true), out)
       assert.is_nil(out:find("skills_verbose_", 1, true))
     end)
 
@@ -690,7 +690,7 @@ describe("skill.inspecting_editor", function()
         'vim.api.nvim_create_autocmd("User", { group = vim.api.nvim_create_augroup("skills_verbose_probe", {}),',
         '  pattern = "SkillsVerboseProbe", callback = function() vim.o.number = not vim.o.number end })',
       }, function() vim.api.nvim_exec_autocmds("User", { pattern = "SkillsVerboseProbe" }) end)
-      assert(out:find("Last set from " .. script, 1, true), out)
+      assert(out:find("Last set from " .. vim.fn.fnamemodify(script, ":~"), 1, true), out)
     end)
 
     it('says "Lua" for an option set in a scheduled callback', function()

@@ -1066,8 +1066,8 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
     the boundary is draft text. When a marker that was pasted above the
     separator goes away, the earlier separator counts again.
   - `:move` and a filter insert a copy and then delete the old lines, in
-    consecutive changedticks. The callback joins the two changes: a filter
-    replaces its lines, and the separator moves with `:move`.
+    consecutive changedticks and one undo block. The callback joins the two
+    changes: a filter replaces its lines, and the separator moves with `:move`.
   - Neovim updates folds after a change and before `on_lines`. When the line
     count differs from the recorded one, `draft_start` therefore looks for the
     separator at the old row and at the row shifted by the difference.
@@ -1078,8 +1078,10 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   or of a single change of every line, restores text whose separator the user
   had deleted. It also occurs when the user deletes lines on both sides of a
   boundary that has no separator and undoes that deletion, and when an undo
-  removes a separator that a load or reload found while a later marker line
-  exists. After such a state, a redo that removes the separator again also
+  puts lines back exactly at such a boundary: the change does not show on which
+  side they were. The third case is an undo that removes a separator while a
+  later marker line exists, if a load, a reload, a change of the whole buffer
+  or an earlier undo made it the separator. After such a state, a redo that removes the separator again also
   leaves no draft. The former draft text is conversation until an undo restores
   the separator or the user types a marker line. If that restored text holds a marker line that the user typed in
   the draft, that line is the separator, and the draft lines above it are

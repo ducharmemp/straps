@@ -140,7 +140,7 @@
           # inside a headless Neovim, so the specs see vim.* like the plugin does.
           # procps: agent_ux_spec's process-tree kill cases poll pgrep/pkill.
           nativeBuildInputs = [
-            pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.gzip pkgs.procps
+            pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.gzip pkgs.procps pkgs.util-linux
             pkgs.luajitPackages.busted pkgs.luajitPackages.nlua
           ];
           dontBuild = true;

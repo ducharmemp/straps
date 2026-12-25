@@ -125,6 +125,7 @@ local function submit(buf, source, capture)
       local function answer(choice)
         if choice ~= 2 then return revoke(buf, item) end
         if not current(buf, item) or loop.running(buf) then return refuse("PNG submission changed") end
+        require("straps.migrations").check(buf)
         item.text = text .. "\n\n" .. receipt
         local submitted = require("straps.provenance").mark(buf, text)
         state.add_to_trailing_user(buf, receipt)

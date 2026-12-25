@@ -34,7 +34,7 @@ function M.register()
   agents.register_spawn()     -- spawn, spawn_wait
   session.register()          -- transcript_excise, hook.on_run_start.reply_refs, hook.on_run_end.reply_refs
   search.register()           -- glob, path_info, tree, grep, bulk_replace
-  selfext.register()          -- registry_list, registry_get, registry_define, skill, eval_lua
+  selfext.register()          -- registry_list, registry_get, registry_define, skill, eval_lua, fn.skill_pointers, hook.after_tool.skill_pointers
   net.register()              -- fetch_url
   agents.register_tools()     -- agents, models, send_message, watch_agent, unwatch_agent
   permissions.register()      -- fn.capability, fn.readonly_policy, hook.confirm

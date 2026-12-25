@@ -361,6 +361,8 @@ local function fitting_notice(texts)
   return vim.fn.strcharpart(texts[#texts], 0, math.max(1, vim.v.echospace - 1)) .. "…"
 end
 
+M.fitting_notice = fitting_notice
+
 function M.note_loaded(bufnr)
   bufnr = buffer_number(bufnr)
   local bo, path = vim.bo[bufnr], vim.api.nvim_buf_get_name(bufnr)
@@ -709,11 +711,20 @@ function M.has_uri_scheme(name)
   return type(name) == "string" and name:match(URI_SCHEME) ~= nil
 end
 
+local function absolute(path)
+  local full = vim.fn.fnamemodify(path, ":p")
+  if full:sub(1, 1) == "/" or M.has_uri_scheme(full) then return full end
+  return vim.fn.getcwd() .. "/" .. full
+end
+
 function M.file_path(path, tool)
   if M.has_uri_scheme(path) then
     error((tool and tool .. ": " or "") .. "not a file path: " .. path, 0)
   end
-  return vim.fn.fnamemodify(path, ":p")
+  if vim.fn.fnamemodify(path, ":p"):sub(1, 1) ~= "/" and vim.fn.getcwd() == "" then
+    error((tool and tool .. ": " or "") .. "the working directory does not exist, so a full path is needed: " .. path, 0)
+  end
+  return absolute(path)
 end
 
 local MAX_LINKS = 40
@@ -734,13 +745,8 @@ local function lexical(parts)
   return "/" .. table.concat(out, "/")
 end
 
-function M.path_key(path)
-  local full = vim.fn.fnamemodify(path, ":p")
-  if M.has_uri_scheme(full) then return path end
-  local real = uv.fs_realpath(full)
-  if real then return real end
-  if full:sub(1, 1) ~= "/" then return full end
-  local pending, at, resolved, links, missing = components(full), 1, {}, 0, false
+local function follow(full)
+  local pending, at, resolved, links, missing = components(full), 1, {}, {}, false
   while at <= #pending do
     local part = pending[at]
     at = at + 1
@@ -754,8 +760,8 @@ function M.path_key(path)
       local stat = uv.fs_lstat(here)
       local target = stat and stat.type == "link" and uv.fs_readlink(here)
       if target then
-        links = links + 1
-        if links > MAX_LINKS then return lexical(components(full)) end
+        links[#links + 1] = here
+        if #links > MAX_LINKS then return lexical(components(full)), links, false end
         if target:sub(1, 1) == "/" then resolved = {} end
         local rest = components(target)
         for i = at, #pending do rest[#rest + 1] = pending[i] end
@@ -766,7 +772,28 @@ function M.path_key(path)
       end
     end
   end
-  return "/" .. table.concat(resolved, "/")
+  return "/" .. table.concat(resolved, "/"), links, true
+end
+
+function M.path_key(path)
+  local full = absolute(path)
+  if M.has_uri_scheme(full) then return path end
+  local real = uv.fs_realpath(full)
+  if real then return real end
+  return (follow(full))
+end
+
+function M.path_links(path)
+  if M.has_uri_scheme(absolute(path)) then return {}, true end
+  local home, rest = path:match("^(~[^/]*)(.*)$")
+  local full = path
+  if home then
+    full = absolute(home) .. rest
+  elseif path:sub(1, 1) ~= "/" then
+    full = vim.fn.getcwd() .. "/" .. path
+  end
+  local target, links, complete = follow(full)
+  return links, complete and target == M.path_key(path)
 end
 
 local function file_buffer(b)
@@ -777,7 +804,7 @@ local function file_buffer(b)
 end
 
 function M.find_buf(path)
-  local full = vim.fn.fnamemodify(path, ":p")
+  local full = absolute(path)
   local candidates = {}
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     local name = file_buffer(b)
@@ -796,8 +823,8 @@ function M.file_text(path)
   if buf and vim.api.nvim_buf_is_loaded(buf) then
     return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
   end
-  local full = vim.fn.fnamemodify(path, ":p")
-  if vim.fn.filereadable(full) == 1 then
+  local resolves, full = pcall(M.file_path, path)
+  if resolves and vim.fn.filereadable(full) == 1 then
     return table.concat(vim.fn.readfile(full), "\n")
   end
   return ""
@@ -1380,7 +1407,7 @@ function M.session_dir()
     -- Resolve symlinks (e.g. macOS TMPDIR: /var/folders/... -> /private/var/
     -- folders/...) so every path this module builds from the dir agrees with
     -- vim.fn.bufadd's buffer name, which nvim already resolves internally.
-    -- Without this, new_session()'s path and list_sessions()'s glob(dir/*)
+    -- Without this, new_session()'s path and list_sessions()'s paths
     -- can describe the same file with two different strings, and any
     -- string-equality comparison between them (ui.all_sessions' loaded/saved
     -- exclusion, tests) silently fails to match.
@@ -1779,7 +1806,9 @@ end
 --- List *.straps transcripts in session_dir as
 --- { {path, name, mtime, summary}, ... }, sorted most-recent first. `summary`
 --- is the durable title or first user prompt (state.session_summary), nil when
---- the transcript has no prompt yet. pcall-safe; {} on any error or missing dir.
+--- the transcript has no prompt yet. opts.exclude omits a set of absolute
+--- paths; opts.limit returns only that many of the most recent sessions and
+--- reads no other transcript. pcall-safe; {} on any error or missing dir.
 function M.list_sessions(opts)
   local ok, result = pcall(function()
     local dir = M.session_dir()
@@ -1794,20 +1823,18 @@ function M.list_sessions(opts)
     end
     local exclude = (type(opts) == "table" and type(opts.exclude) == "table") and opts.exclude or nil
     local entries = {}
-    for _, p in ipairs(vim.fn.glob(dir .. "/*.straps", false, true)) do
-      local abs = vim.fn.fnamemodify(p, ":p")
-      if not (exclude and exclude[abs]) then
-        entries[#entries + 1] = {
-          path = abs,
-          name = vim.fn.fnamemodify(abs, ":t"),
-          mtime = vim.fn.getftime(abs),
-          summary = M.session_summary(abs),
-        }
-      end
+    local root = vim.fn.fnamemodify(dir, ":p"):gsub("/+$", "")
+    for name in vim.fs.dir(root) do
+      local abs = root .. "/" .. name
+      local wanted = vim.endswith(name, ".straps") and not vim.startswith(name, ".") and not (exclude and exclude[abs])
+      local stat = wanted and uv.fs_stat(abs)
+      if stat then entries[#entries + 1] = { path = abs, name = name, mtime = stat.mtime.sec } end
     end
     table.sort(entries, function(a, b)
       return a.mtime > b.mtime
     end)
+    if type(opts) == "table" and opts.limit then entries = vim.list_slice(entries, 1, opts.limit) end
+    for _, entry in ipairs(entries) do entry.summary = M.session_summary(entry.path) end
     return entries
   end)
   if ok and type(result) == "table" then

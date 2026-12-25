@@ -1,11 +1,13 @@
 -- straps.registry: the late-bound registry (heart of the plugin).
--- Entries are Lua source strings compiled on define and looked up by name at
--- every call site, so redefining an entry takes effect on the very next call.
+-- Entries are Lua source strings looked up by name at every call site, so
+-- redefining an entry takes effect on the very next call. define compiles its
+-- source at once; define_default compiles on the entry's first use.
 --
 -- Storage is private to this module. Callers see read-only copies of entries
 
 local M = {}
 local reports = require("straps.call_report")
+local load = load
 
 -- name -> { name, kind, doc, input_schema, source, fn, version, seq, scope }
 -- This is the GLOBAL scope. scope on an entry is the owning bufnr, or nil
@@ -339,6 +341,34 @@ local function tool_policy(spec, origin, scope)
   return category, resolver
 end
 
+local function compile(name, source)
+  local chunk, err = load(source, "straps:" .. name)
+  if not chunk then
+    error(("straps.registry.define: %s: source does not compile: %s"):format(name, err), 0)
+  end
+  local ok, fn = pcall(chunk)
+  if not ok then
+    error(("straps.registry.define: %s: source raised on load: %s"):format(name, tostring(fn)), 0)
+  end
+  if type(fn) ~= "function" then
+    error(("straps.registry.define: %s: source chunk must return a function (got %s)"):format(name, type(fn)), 0)
+  end
+  return fn
+end
+
+local compile_on_first_use = {
+  __index = function(entry, key)
+    if key ~= "fn" then return nil end
+    local ok, fn = pcall(compile, entry.name, entry.source)
+    if not ok then
+      local reason = fn
+      fn = function() error(reason, 0) end
+    end
+    rawset(entry, "fn", fn)
+    return fn
+  end,
+}
+
 --- Define (or redefine) an entry. Raises on invalid spec or bad source; the
 --- previous entry, if any, is left untouched on failure.
 --- Scope targeting (opts.scope):
@@ -347,7 +377,7 @@ end
 ---   "global"  -> the global registry, regardless of active scope
 ---   <bufnr>   -> that buffer's overlay (created as needed)
 --- hook.guard.* entries are global-only and refused once frozen.
-local function define(spec, opts, origin, owner, replay)
+local function define(spec, opts, origin, owner, replay, defer_compile)
   if type(spec) ~= "table" then
     error("straps.registry.define: spec must be a table", 0)
   end
@@ -414,20 +444,8 @@ local function define(spec, opts, origin, owner, replay)
     fn = function()
       return body
     end
-  else
-    local chunk, err = load(spec.source, "straps:" .. spec.name)
-    if not chunk then
-      error(("straps.registry.define: %s: source does not compile: %s"):format(spec.name, err), 0)
-    end
-    local ok
-    ok, fn = pcall(chunk)
-    if not ok then
-      error(("straps.registry.define: %s: source raised on load: %s"):format(spec.name, tostring(fn)), 0)
-    end
-    if type(fn) ~= "function" then
-      error(("straps.registry.define: %s: source chunk must return a function (got %s)")
-        :format(spec.name, type(fn)), 0)
-    end
+  elseif guard or not defer_compile then
+    fn = compile(spec.name, spec.source)
   end
 
   local target = guard and guards or (scope_buf and ensure_scope(scope_buf).entries or entries)
@@ -463,6 +481,7 @@ local function define(spec, opts, origin, owner, replay)
     scope = scope_buf,
     origin = scope_buf and scope_buf == owner and spec.kind == "tool" and origin or nil,
   }
+  if not fn then setmetatable(entry, compile_on_first_use) end
   local previous = target[spec.name]
   target[spec.name] = entry
   if replay then replay.entry = entry end
@@ -510,12 +529,13 @@ function M.restore_session_tool(bufnr, spec, run, ctx)
 end
 --- Define only if the name is absent GLOBALLY; used for builtin defaults so
 --- re-running setup() never clobbers user redefinitions. Always global —
---- builtins are the root of every scope chain.
+--- builtins are the root of every scope chain. The source compiles on first
+--- use; a source that does not compile raises from each call to the entry.
 function M.define_default(spec)
   if entries[spec.name] then
     return view(entries[spec.name])
   end
-  local definition = M.define(spec, { scope = "global" })
+  local definition = define(spec, { scope = "global" }, nil, nil, nil, true)
   if default_identities[definition.name] == nil then default_identities[definition.name] = definition.identity end
   return definition
 end
@@ -642,6 +662,34 @@ function M.gated_confirm_unprompted(ctx)
   return own ~= nil and own.identity == stock and running ~= nil and running.identity == stock
 end
 
+local function grants_cover(session, allowed, name, cap, key)
+  if cap == "read" or (cap and allowed["cap:" .. tostring(cap)]) or allowed[key] then return true end
+  local watch = (name == "watch_agent" or name == "unwatch_agent") and resolve_in(session, "tool." .. name)
+  return cap == "spawn" and watch ~= nil and watch ~= false and watch.identity == default_identities["tool." .. name]
+end
+
+local function stock_send_message(session, name)
+  local message = name == "send_message" and resolve_in(session, "tool.send_message")
+  return message ~= nil and message ~= false and message.identity == default_identities["tool.send_message"]
+end
+
+--- False when the gate of a spawned session refuses every call of tool `name`, whatever its input: the session is
+--- gated, fn.capability is the default, the tool declares a category without a resolver, and no grant covers it.
+function M.child_can_call(session, name)
+  local allowed = session and grants[session]
+  if not allowed or not allowed["spawn:gated"] then return true end
+  local classifier, entry = resolve_in(session, "fn.capability"), resolve_in(session, "tool." .. tostring(name))
+  if not classifier or classifier.identity ~= default_identities["fn.capability"] then return true end
+  if not entry or entry.capability_resolver then return true end
+  local previous = active
+  active = session
+  local ok, cap = pcall(classifier.fn, name)
+  local key = M.tool_grant_key(name)
+  active = previous
+  if not ok or type(cap) ~= "string" then return true end
+  return grants_cover(session, allowed, name, cap, key) or stock_send_message(session, name)
+end
+
 function M.child_permission(name, input, ctx)
   local session = ctx and ctx.bufnr
   local allowed = session and grants[session]
@@ -663,13 +711,8 @@ function M.child_permission(name, input, ctx)
     local reason, path = require("straps.protected_paths").match_tool_call(name, input)
     if reason then return false, "subagent: " .. tostring(name) .. " names a protected path (" .. path .. " is " .. reason .. ")" end
   end
-  if cap == "read" or (cap and allowed["cap:" .. tostring(cap)]) or allowed[key] then return true end
-  local watch = (name == "watch_agent" or name == "unwatch_agent") and resolve_in(session, "tool." .. name)
-  if cap == "spawn" and watch and watch.identity == default_identities["tool." .. name] then return true end
-  local message = name == "send_message" and resolve_in(session, "tool.send_message")
-  if message and message.identity == default_identities["tool.send_message"] and type(input) == "table" and input.to == "parent" then
-    return true
-  end
+  if grants_cover(session, allowed, name, cap, key) then return true end
+  if stock_send_message(session, name) and type(input) == "table" and input.to == "parent" then return true end
   local names = {}
   for key in pairs(allowed) do if key ~= "spawn:gated" then names[#names + 1] = key end end
   if #names == 0 then return false, "readonly subagent: " .. tostring(name) .. " is not allowed" end

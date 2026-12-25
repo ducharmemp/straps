@@ -216,3 +216,38 @@ for name, run in pairs(calls) do
     assert.equals(before, after)
   end)
 end
+
+for name, run in pairs({
+  bash = function(command) return registry.call("tool.bash", { command = command, timeout_ms = 8000 }, context()) end,
+  ["a pipeline command"] = function(command)
+    return require("straps.pipeline").run_command(command, nil, context(), { cap = 262144, timeout_ms = 8000, tool = "capture" })
+  end,
+}) do
+  it(name .. " that prints too much returns when a detached process holds its output open", function()
+    local path, read = pid_file()
+    local command = ("setsid bash -c 'echo $$ > %s; exec sleep 30' & while [ ! -s %s ]; do sleep 0.01; done; head -c 600000 /dev/zero | tr '\\0' x; sleep 30")
+      :format(path, path)
+    local before = registry.subprocess_state().in_flight
+    local opened = tracks_groups and descriptors()
+    local started = vim.uv.hrtime()
+    local ok, result = pcall(run, command)
+    local elapsed = (vim.uv.hrtime() - started) / 1e6
+    local pid = read()
+    local survived = alive(pid)
+    if survived then vim.uv.kill(pid, 9) end
+    assert.is_true(ok, result)
+    assert.is_true(survived)
+    assert.is_true(elapsed < process_group.held_ms + 3000, "took " .. elapsed)
+    if name == "bash" then
+      assert.truthy(result:find("output truncated at 262144 bytes per stream", 1, true), result:sub(1, 300))
+      assert.truthy(result:find("a detached process still holds the output open", 1, true), result:sub(1, 300))
+      assert.is_nil(result:find("exceeded timeout", 1, true))
+    else
+      assert.is_true(result.overflow)
+      assert.is_false(result.timed_out)
+      assert.equals("unknown", result.code)
+    end
+    assert.equals(before, registry.subprocess_state().in_flight)
+    if tracks_groups then assert.equals(opened, descriptors()) end
+  end)
+end

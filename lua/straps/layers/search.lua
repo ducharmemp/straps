@@ -268,7 +268,9 @@ end
       .. " to each match line as '[in <kind> <name> L<first>-<last>]', except on the line"
       .. " that opens it, for files up to 1 MiB with a tree-sitter parser, in at most the"
       .. " first 50 files with matches; it starts no new file after 500 ms. read_findings, when the editor"
-      .. " tools are loaded, reads those units for every match in one call.",
+      .. " tools are loaded, reads those units for every match in one call; a result with two or more"
+      .. " such matches ends with a line that names it, when the findings list was set and the session is offered"
+      .. " read_findings.",
     input_schema = {
       type = "object",
       properties = {
@@ -367,10 +369,10 @@ return function(input, ctx)
   -- on-screen, its private store when windowless, else the global quickfix list).
   local findings = require("straps.findings")
   local set_kind = "quickfix"
-  local list_kept = false
+  local list_kept, list_set = false, false
   local function set_qf(items)
     local ok, kind = pcall(findings.set_locations, ctx and ctx.bufnr, { title = title, items = items }, input.open == true, ctx)
-    if ok and kind then set_kind = kind end
+    if ok and kind then set_kind, list_set = kind, true end
     if ok and not kind then list_kept = true end
   end
   local function parse_items(text)
@@ -410,6 +412,7 @@ return function(input, ctx)
     set_qf(items)
   end
 
+  local enclosed = 0
   if input.enclosing ~= false and #items > 0 then
     local file_limit = 50
     local order, by_file, files_seen, skipped_files = {}, {}, {}, false
@@ -441,6 +444,7 @@ return function(input, ctx)
       local file, lnum = line:match("^(.-):(%d+):")
       local s = file and syms[file] and syms[file][tonumber(lnum)]
       if s and s.sr == tonumber(lnum) then s = nil end
+      if s then enclosed = enclosed + 1 end
       annotated[#annotated + 1] = s and string.format("%s  [in %s %s L%d-%d]", line, s.kind, s.name, s.sr, s.er) or line
     end
     if annotated[#annotated] == "" then annotated[#annotated] = nil end
@@ -460,6 +464,12 @@ return function(input, ctx)
   if list_kept then
     out = out .. "\n[the findings list was not set: the run stopped or the session closed while it was set;"
       .. " the previous list is unchanged]"
+  end
+  local _, offered = pcall(function() return vim.b[ctx.bufnr].straps_tool_filter end)
+  local listed = type(offered) ~= "table" or #offered == 0 or vim.tbl_contains(offered, "read_findings")
+  if enclosed >= 2 and list_set and listed and registry.get("tool.read_findings") then
+    out = out .. "\n[" .. enclosed .. " matches carry an enclosing symbol; read_findings reads the code around them in one call,"
+      .. " up to its max_lines]"
   end
   return out
 end

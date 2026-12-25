@@ -37,6 +37,8 @@ local classes = {
   { "global corpus file", config_dir .. "/straps/init.lua", "inside the Neovim config directory" },
   { "credential directory", tmp .. "/config/straps/auth.json", "inside the straps credential directory" },
   { "trust store", data_dir .. "/straps/trusted.json", "the straps trust store" },
+  { "straps-org trust store", state_dir .. "/straps-org/trusted.json", "the straps-org trust store" },
+  { "Neovim trust store", state_dir .. "/trust", "the Neovim trust store" },
   { "session tool store", state_dir .. "/straps/session-tools/abc", "inside the straps session tool store" },
   { "data site directory", data_dir .. "/site/plugin/start.lua", "inside the Neovim data site directory" },
   { ".git component", work .. "/repo/.git/hooks/pre-commit", "inside a .git directory" },
@@ -172,6 +174,284 @@ describe("protected_paths.match", function()
     assert.are.equal("a file named .envrc", protected_paths.match(work .. "/worktree/.envrc"))
   end)
 
+  describe("with protected files that are symlinks", function()
+    local base = work .. "/linked"
+    local store = base .. "/store"
+    local made = {}
+    local function place(target, name)
+      link(target, name)
+      made[#made + 1] = name
+    end
+
+    before_each(function()
+      vim.fn.mkdir(store .. "/lua", "p")
+      vim.fn.mkdir(store .. "/hooks", "p")
+    end)
+    after_each(function()
+      for i = #made, 1, -1 do assert(vim.uv.fs_unlink(made[i])) end
+      made = {}
+      vim.fn.delete(base, "rf")
+    end)
+
+    it("names a linked file and a file under a linked directory", function()
+      place(store .. "/init.lua", config_dir .. "/linked.lua")
+      place(store .. "/lua", config_dir .. "/linked")
+      place(store .. "/auth", tmp .. "/config/straps/linked.json")
+      place(store .. "/tool", state_dir .. "/straps/session-tools/linked")
+      place(store .. "/site", data_dir .. "/site/linked")
+      place(store .. "/trusted", data_dir .. "/straps/trusted.json")
+      assert.are.equal("inside the Neovim config directory", protected_paths.match(config_dir .. "/linked.lua"))
+      assert.are.equal("inside the Neovim config directory", protected_paths.match(config_dir .. "/linked/new.lua"))
+      assert.are.equal("inside the straps credential directory", protected_paths.match(tmp .. "/config/straps/linked.json"))
+      assert.are.equal("inside the straps session tool store", protected_paths.match(state_dir .. "/straps/session-tools/linked"))
+      assert.are.equal("inside the Neovim data site directory", protected_paths.match(data_dir .. "/site/linked/plugin/a.lua"))
+      assert.are.equal("the straps trust store", protected_paths.match(data_dir .. "/straps/trusted.json"))
+    end)
+
+    it("names a protected link that another link leads to", function()
+      place(store .. "/init.lua", config_dir .. "/linked.lua")
+      place(store .. "/hooks", base .. "/repo/.git")
+      place(store .. "/environment", base .. "/repo/.envrc")
+      place(config_dir .. "/linked.lua", base .. "/a")
+      place("a", base .. "/b")
+      place("repo/.git", base .. "/c")
+      place("repo/.envrc", base .. "/d")
+      place(config_dir, base .. "/e")
+      assert.are.equal("inside the Neovim config directory", protected_paths.match(base .. "/b"))
+      assert.are.equal("inside a .git directory", protected_paths.match(base .. "/c/pre-commit"))
+      assert.are.equal("a file named .envrc", protected_paths.match(base .. "/d"))
+      assert.are.equal("inside the Neovim config directory", protected_paths.match(base .. "/e/linked.lua"))
+    end)
+
+    it("names a linked .git and .envrc whatever . and .. the path has", function()
+      place(store .. "/hooks", base .. "/repo/.git")
+      place(store .. "/environment", base .. "/repo/.envrc")
+      for _, middle in ipairs({ "/./repo/", "/repo/./", "/repo/../repo/", "/absent/../repo/", "//repo//" }) do
+        assert.are.equal("inside a .git directory", protected_paths.match(base .. middle .. ".git/pre-commit"), middle)
+        assert.are.equal("inside a .git directory", protected_paths.match(base .. middle .. ".git"), middle)
+        assert.are.equal("a file named .envrc", protected_paths.match(base .. middle .. ".envrc"), middle)
+      end
+      local cwd = vim.fn.getcwd()
+      vim.cmd.cd(vim.fn.fnameescape(base .. "/repo"))
+      local relative = { protected_paths.match("./.git/pre-commit"), protected_paths.match("./.envrc") }
+      vim.cmd.cd(vim.fn.fnameescape(cwd))
+      assert.are.same({ "inside a .git directory", "a file named .envrc" }, relative)
+    end)
+
+    it("names a protected link that a path with /./, a relative path or ~ leads to", function()
+      place(store .. "/hooks", base .. "/repo/.git")
+      place(store .. "/init.lua", config_dir .. "/linked.lua")
+      place("repo", base .. "/outer")
+      place("repo/.git", base .. "/c")
+      place(config_dir .. "/linked.lua", base .. "/a")
+      for _, path in ipairs({ "/c/./pre-commit", "/./c/pre-commit", "/outer/./../c/./pre-commit" }) do
+        assert.are.equal("inside a .git directory", protected_paths.match(base .. path), path)
+      end
+      local cwd, home = vim.fn.getcwd(), vim.env.HOME
+      vim.cmd.cd(vim.fn.fnameescape(base))
+      vim.env.HOME = base
+      local found = {}
+      for i, path in ipairs({ "./c/pre-commit", "c/./pre-commit", "~/c/./pre-commit", "~/./a" }) do found[i] = protected_paths.match(path) or "none" end
+      vim.env.HOME = home
+      vim.cmd.cd(vim.fn.fnameescape(cwd))
+      local git, config = "inside a .git directory", "inside the Neovim config directory"
+      assert.are.same({ git, git, git, config }, found)
+    end)
+
+    it("reports a path with more links than one lookup follows", function()
+      place(store .. "/init.lua", config_dir .. "/linked.lua")
+      place(config_dir .. "/linked.lua", base .. "/a")
+      place(store, base .. "/x")
+      local function after(count) return protected_paths.match(base .. "/" .. ("x/../"):rep(count) .. "a") end
+      assert.are.equal("inside the Neovim config directory", after(38))
+      assert.is_nil(protected_paths.match(base .. "/" .. ("x/../"):rep(40) .. "ordinary"))
+      for _, count in ipairs({ 40, 41, 100 }) do assert.are.equal("a path that cannot be resolved", after(count), count) end
+    end)
+
+    it("names a protected link below a relative name that starts with ~", function()
+      place(store .. "/init.lua", config_dir .. "/linked.lua")
+      place(config_dir .. "/linked.lua", base .. "/~straps-link")
+      place(config_dir .. "/linked.lua", base .. "/a")
+      place(config_dir, base .. "/~straps-config")
+      vim.fn.mkdir(base .. "/~straps-directory", "p")
+      local cwd, found = vim.fn.getcwd(), {}
+      vim.cmd.cd(vim.fn.fnameescape(base))
+      for i, path in ipairs({ "~straps-link", "~straps-config/linked.lua", "~straps-directory/../a", "~straps-config/new.lua" }) do
+        found[i] = protected_paths.match(path) or "none"
+      end
+      local ordinary_file = protected_paths.match("~straps-directory/x")
+      vim.cmd.cd(vim.fn.fnameescape(cwd))
+      local config = "inside the Neovim config directory"
+      assert.are.same({ config, config, config, config }, found)
+      assert.is_nil(ordinary_file)
+    end)
+
+    it("reports a path whose text the tool expands to another place", function()
+      place(store .. "/init.lua", config_dir .. "/linked.lua")
+      place(config_dir .. "/linked.lua", base .. "/a")
+      local cwd, home = vim.fn.getcwd(), vim.env.HOME
+      vim.env.HOME, vim.env.STRAPS_TEST_NAME = base, "a"
+      local variable, plain = protected_paths.match("~/$STRAPS_TEST_NAME"), protected_paths.match("~/ordinary")
+      vim.env.HOME, vim.env.STRAPS_TEST_NAME = home, nil
+      vim.fn.mkdir(base .. "/ab:\\\\x", "p")
+      vim.cmd.cd(vim.fn.fnameescape(base))
+      local up = "ab:\\\\x/../../../"
+      local created = { protected_paths.match(up .. "config/nvim/new.lua"), protected_paths.match(up .. "data/nvim/straps/trusted.json") }
+      local ordinary_file = protected_paths.match("ab:\\\\x/new.lua")
+      vim.cmd.cd(vim.fn.fnameescape(cwd))
+      assert.are.equal("a path that cannot be resolved", variable)
+      assert.is_nil(plain)
+      assert.are.same({ "inside the Neovim config directory", "the straps trust store" }, created)
+      assert.is_nil(ordinary_file)
+    end)
+
+    it("gives the file tools the place that it compares, when Neovim leaves a ~ in the expanded path", function()
+      local cwd, home = vim.fn.getcwd(), vim.env.HOME
+      vim.fn.mkdir(base .. "/home/target", "p")
+      vim.fn.mkdir(base .. "/work", "p")
+      vim.fn.writefile({ "text" }, base .. "/work/from.lua")
+      vim.env.HOME, vim.env.STRAPS_TEST_NAME = base .. "/home", "/target"
+      vim.cmd.cd(vim.fn.fnameescape(base .. "/work"))
+      local path = "~$STRAPS_TEST_NAME/new.lua"
+      local full, key, given = state.file_path(path), state.path_key(path), state.file_path("from.lua")
+      local moved, err = pcall(registry.call, "tool.move_file", { from = "from.lua", to = path }, { bufnr = 0, await = function(start)
+        local result, done
+        start(function(...) result, done = { n = select("#", ...), ... }, true end)
+        vim.wait(5000, function() return done end, 5)
+        return unpack(result, 1, result.n)
+      end })
+      vim.cmd.cd(vim.fn.fnameescape(cwd))
+      vim.env.HOME, vim.env.STRAPS_TEST_NAME = home, nil
+      assert.are.equal(base .. "/work/~/target/new.lua", full)
+      assert.are.equal(full, key)
+      assert.are.equal(base .. "/work/from.lua", given)
+      assert.is_true(moved, tostring(err))
+      assert.is_nil(vim.uv.fs_stat(base .. "/home/target/new.lua"))
+      assert.is_truthy(vim.uv.fs_stat(full))
+    end)
+
+    describe("with a path whose expansion keeps a ~", function()
+      local path = "~$STRAPS_TEST_NAME/x.lua"
+      local cwd, home, other
+      before_each(function()
+        cwd, home, other = vim.fn.getcwd(), vim.env.HOME, nil
+        for place, text in pairs({ home = "wrong", ["work/~"] = "right" }) do
+          vim.fn.mkdir(base .. "/" .. place .. "/target", "p")
+          vim.fn.writefile({ text }, base .. "/" .. place .. "/target/x.lua")
+        end
+        vim.env.HOME, vim.env.STRAPS_TEST_NAME = base .. "/home", "/target"
+        vim.cmd.cd(vim.fn.fnameescape(base .. "/work"))
+      end)
+      after_each(function()
+        if other then vim.api.nvim_buf_delete(other, { force = true }) end
+        vim.cmd.cd(vim.fn.fnameescape(cwd))
+        vim.env.HOME, vim.env.STRAPS_TEST_NAME = home, nil
+      end)
+
+      local function buffer(place)
+        other = vim.fn.bufadd(base .. "/" .. place .. "/target/x.lua")
+        vim.fn.bufload(other)
+        return other
+      end
+
+      it("grants the directory and the project of the file that is written", function()
+        vim.fn.mkdir(base .. "/home/.git", "p")
+        vim.fn.mkdir(base .. "/work/.git", "p")
+        for _, case in ipairs({ { 3, "", "/work/~/target" }, { 4, "", "/work" }, { 3, "/new", "/work/~/target/new" }, { 4, "/new", "/work" } }) do
+          local choice, below, directory = unpack(case)
+          local before = {}
+          local real = registry.grant
+          registry.grant = function(buf, key) before[#before + 1] = key return real(buf, key) end
+          local result = gate("write_file", { path = "~$STRAPS_TEST_NAME" .. below .. "/x.lua", content = "x" }, {}, choice)
+          registry.grant = real
+          assert.are.same({ "editdir:" .. vim.uv.fs_realpath(base) .. directory }, before)
+          assert.is_true(result.allowed)
+        end
+      end)
+
+      it("finds the text and the buffer of the file that is written", function()
+        assert.are.equal("right", state.file_text(path))
+        buffer("home")
+        assert.is_nil(state.find_buf(path))
+        assert.are.equal("right", state.file_text(path))
+        vim.api.nvim_buf_delete(other, { force = true })
+        assert.are.equal(buffer("work/~"), state.find_buf(path))
+      end)
+
+      it("moves the file that is named", function()
+        for tool, input in pairs({
+          move_file = { from = path, to = base .. "/one.lua" }, move_files = { moves = { { from = path, to = base .. "/two.lua" } } },
+        }) do
+          vim.fn.writefile({ "right" }, base .. "/work/~/target/x.lua")
+          local moved, err = pcall(registry.call, "tool." .. tool, input, { bufnr = 0, await = function(start)
+            local result, done
+            start(function(...) result, done = { n = select("#", ...), ... }, true end)
+            vim.wait(5000, function() return done end, 5)
+            return unpack(result, 1, result.n)
+          end })
+          assert.is_true(moved, tostring(err))
+          assert.are.same({ "right" }, vim.fn.readfile(input.to or input.moves[1].to), tool)
+          assert.are.same({ "wrong" }, vim.fn.readfile(base .. "/home/target/x.lua"), tool)
+        end
+      end)
+    end)
+
+    it("offers no grant for a path that no tool can write", function()
+      local cwd, gone = vim.fn.getcwd(), base .. "/gone-gate"
+      vim.fn.mkdir(gone, "p")
+      vim.cmd.cd(vim.fn.fnameescape(gone))
+      vim.fn.delete(gone, "d")
+      local result = gate("write_file", { path = "x.lua", content = "x" }, {}, 3)
+      vim.cmd.cd(vim.fn.fnameescape(cwd))
+      local remote = gate("write_file", { path = "oil:///x.lua", content = "x" }, {}, 3)
+      for _, each in ipairs({ result, remote }) do
+        assert.is_false(each.allowed)
+        assert.is_true(each.grants_unchanged)
+        assert.are.equal("&Yes\n&No", each.prompts[1].choices)
+      end
+    end)
+
+    it("refuses a relative path in a working directory that was deleted", function()
+      local cwd, gone = vim.fn.getcwd(), base .. "/gone"
+      vim.fn.mkdir(gone, "p")
+      vim.cmd.cd(vim.fn.fnameescape(gone))
+      vim.fn.delete(gone, "d")
+      vim.fn.mkdir(base .. "/home/target", "p")
+      vim.fn.writefile({ "wrong" }, base .. "/home/target/x.lua")
+      local ok, err = pcall(state.file_path, "x.lua", "write_file")
+      local full = state.file_path("/a/x.lua")
+      local text = state.file_text((vim.fn.fnamemodify(base, ":p") .. "home/target/x.lua"):sub(2))
+      vim.cmd.cd(vim.fn.fnameescape(cwd))
+      assert.is_false(ok)
+      assert.are.equal("write_file: the working directory does not exist, so a full path is needed: x.lua", err)
+      assert.are.equal("/a/x.lua", full)
+      assert.are.equal("", text)
+    end)
+
+    it("names a path that enters .git and leaves it again", function()
+      assert.are.equal("inside a .git directory", protected_paths.match(base .. "/repo/.git/../src/a.lua"))
+    end)
+
+    it("does not name a file reached through ordinary links, and reports a link loop", function()
+      place(store, base .. "/a")
+      place("a/lua", base .. "/b")
+      place("loop2", base .. "/loop1")
+      place("loop1", base .. "/loop2")
+      assert.is_nil(protected_paths.match(base .. "/b/x.lua"))
+      assert.are.equal("a path that cannot be resolved", protected_paths.match(base .. "/loop1/x"))
+    end)
+
+    it("prompts under every grant", function()
+      place(store .. "/init.lua", config_dir .. "/linked.lua")
+      place(config_dir .. "/linked.lua", base .. "/a")
+      for _, path in ipairs({ config_dir .. "/linked.lua", base .. "/a" }) do
+        local result = gate("write_file", { path = path, content = "x" }, { "cap:edit", "editfiles:*", "editdir:/" })
+        assert.are.equal(1, #result.prompts, path)
+        assert.are.equal(false, result.allowed, path)
+      end
+    end)
+  end)
+
   for _, path in ipairs({
     ordinary,
     work .. "/repo/.gitignore",
@@ -182,6 +462,8 @@ describe("protected_paths.match", function()
     config_dir .. "-other/init.lua",
     tmp .. "/config/straps-other/auth.json",
     data_dir .. "/straps/trusted.json.bak",
+    state_dir .. "/straps-org/other.json",
+    state_dir .. "/trust-other",
     data_dir .. "/straps/sessions/one.md.meta",
     state_dir .. "/straps/session-tools-old/abc",
   }) do
@@ -191,6 +473,7 @@ describe("protected_paths.match", function()
   end
 
   it("returns nil for a value that is not a path", function()
+    assert.is_nil(protected_paths.match("https://example.com/a"))
     assert.is_nil(protected_paths.match(nil))
     assert.is_nil(protected_paths.match(""))
     assert.is_nil(protected_paths.match(7))
@@ -364,6 +647,17 @@ describe("registry.child_permission in a gated child", function()
       assert.are.equal(true, (child(tool[1], tool[4](ordinary))))
     end)
   end
+
+  it("refuses a link that leads to a linked protected file", function()
+    vim.fn.mkdir(config_dir, "p")
+    link(ordinary, config_dir .. "/child.lua")
+    link(config_dir .. "/child.lua", work .. "/child_link")
+    local allowed, reason = child("write_file", { path = work .. "/child_link", content = "x" })
+    assert(vim.uv.fs_unlink(work .. "/child_link"))
+    assert(vim.uv.fs_unlink(config_dir .. "/child.lua"))
+    assert.are.equal(false, allowed)
+    assert.are.equal("subagent: write_file names a protected path (" .. work .. "/child_link is inside the Neovim config directory)", reason)
+  end)
 
   it("allows the read modes on a protected path", function()
     assert.are.equal(true, (child("undo_edit", { path = work .. "/repo/.envrc", history = true })))

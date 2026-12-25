@@ -91,7 +91,7 @@ it("openai = false: health does not suggest a :StrapsLogin openai command", func
   local orig = {}
   for _, k in ipairs({ "start", "ok", "warn", "error", "info" }) do
     orig[k] = vim.health[k]
-    vim.health[k] = function(msg, advice) rec[#rec + 1] = tostring(msg) .. " " .. vim.inspect(advice) end
+    vim.health[k] = function(msg, advice) rec[#rec + 1] = k .. ": " .. tostring(msg) .. " " .. vim.inspect(advice) end
   end
   local saved_provider, saved_xdg = straps.config.provider, vim.env.XDG_CONFIG_HOME
   straps.config.provider = "openai"
@@ -101,7 +101,8 @@ it("openai = false: health does not suggest a :StrapsLogin openai command", func
   for k, f in pairs(orig) do vim.health[k] = f end
   assert(ok, tostring(err))
   local text = table.concat(rec, "\n")
-  assert(text:find("openai layer disabled", 1, true), text)
+  assert(text:find("error: provider is openai, but the openai layer is disabled", 1, true), text)
+  assert(text:find("info: openai layer disabled", 1, true), text)
   assert(not text:find(":StrapsLogin openai", 1, true), "health suggested a command that errors:\n" .. text)
 end)
 

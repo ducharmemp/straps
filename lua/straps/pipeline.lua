@@ -409,7 +409,7 @@ local function advertised(name, bufnr)
     if (depth or 0) >= max_depth or (grants["spawn:gated"] == true and not grants["cap:spawn"]) then return false end
   end
   if name == "ask_user" and parent ~= nil then return false end
-  return true
+  return reg.child_can_call(bufnr, name)
 end
 
 local function check_tool_name(name, what, bufnr)

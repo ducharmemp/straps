@@ -75,6 +75,29 @@ local function parse_straps_args(args)
   return cats, instruction
 end
 
+-- A session argument is an explicit path or the basename of a saved session.
+local function saved_session(arg, name)
+  if vim.fn.filereadable(arg) == 1 then return vim.fn.fnamemodify(arg, ":p") end
+  for _, s in ipairs(require("straps.state").list_sessions()) do
+    if s.name == arg then return s.path end
+  end
+  vim.notify(("straps: no such session: %s (try :%s<Tab>)"):format(arg, name), vim.log.levels.WARN)
+end
+
+local function complete_session(arglead)
+  local ok, state = pcall(require, "straps.state")
+  if not ok then
+    return {}
+  end
+  local names = {}
+  for _, s in ipairs(state.list_sessions()) do
+    if s.name:find(arglead, 1, true) == 1 then
+      names[#names + 1] = s.name
+    end
+  end
+  return names
+end
+
 command("Straps", function(opts)
   local cats, instruction = parse_straps_args(opts.args)
   require("straps.ui").open_session(split_cmd_of(opts.smods), {
@@ -138,31 +161,11 @@ command("StrapsResume", function(opts)
   if arg == "" then
     return ui.resume_session(nil, split) -- most recent
   end
-  if vim.fn.filereadable(arg) == 1 then
-    return ui.resume_session(vim.fn.fnamemodify(arg, ":p"), split) -- explicit path
-  end
-  -- Treat the arg as a session basename and resolve it to a full path.
-  for _, s in ipairs(require("straps.state").list_sessions()) do
-    if s.name == arg then
-      return ui.resume_session(s.path, split)
-    end
-  end
-  vim.notify("straps: no such session: " .. arg .. " (try :StrapsResume<Tab>)", vim.log.levels.WARN)
+  local path = saved_session(arg, "StrapsResume")
+  if path then return ui.resume_session(path, split) end
 end, {
   nargs = "?",
-  complete = function(arglead)
-    local ok, state = pcall(require, "straps.state")
-    if not ok then
-      return {}
-    end
-    local names = {}
-    for _, s in ipairs(state.list_sessions()) do
-      if s.name:find(arglead, 1, true) == 1 then
-        names[#names + 1] = s.name
-      end
-    end
-    return names
-  end,
+  complete = complete_session,
   bang = true,
   desc = "straps: resume a saved session (no arg = most recent; ! = pick via picker)",
 })
@@ -176,6 +179,38 @@ command("StrapsRename", function(opts)
   -- No arg: prompt (pre-filled with current title). Arg: set it directly.
   ui.rename_session(target, opts.args ~= "" and opts.args or nil)
 end, { nargs = "?", desc = "straps: give this session a durable title (no arg = prompt)" })
+
+command("StrapsRestoreTranscripts", function(opts)
+  require("straps.migrations").restore_command(opts.args)
+end, {
+  nargs = "?",
+  complete = function(lead)
+    local names = vim.tbl_map(function(one) return one.name end, require("straps.migrations").backups())
+    return vim.tbl_filter(function(name) return vim.startswith(name, lead) end, names)
+  end,
+  desc = "straps: put back the transcripts that a tool migration changed (no arg = pick a backup)",
+})
+
+command("StrapsMigrateTranscripts", function(opts)
+  local migrations = require("straps.migrations")
+  if opts.bang then
+    if opts.args == "" then return migrations.migrate_restored_command() end
+    return vim.notify("straps: :StrapsMigrateTranscripts takes a session or !, not both", vim.log.levels.WARN)
+  end
+  if opts.args == "" then
+    local bufnr = resolve_session()
+    return bufnr and migrations.migrate_command({ bufnr = bufnr })
+  end
+  local path = saved_session(opts.args, "StrapsMigrateTranscripts")
+  if not path then return end
+  if not path:find("%.straps$") then return vim.notify("straps: not a .straps file: " .. path, vim.log.levels.WARN) end
+  migrations.migrate_command({ path = path })
+end, {
+  nargs = "?",
+  bang = true,
+  complete = complete_session,
+  desc = "straps: give a session the new tool names of a migration, also after a restore (no arg = this session; ! = all restored)",
+})
 
 command("StrapsSearch", function(opts)
   require("straps.ui").grep_sessions(opts.args)
@@ -360,7 +395,7 @@ vim.api.nvim_create_user_command("StrapsEgg", function(opts)
 end, {
   nargs = 1,
   complete = function(lead)
-    return vim.tbl_filter(function(name) return vim.startswith(name, lead) end, { "firefly", "exoskeleton" })
+    return vim.tbl_filter(function(name) return vim.startswith(name, lead) end, require("straps.eggs").names())
   end,
   desc = "straps: play a session easter egg",
 })

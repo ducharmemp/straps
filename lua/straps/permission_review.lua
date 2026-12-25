@@ -292,6 +292,7 @@ end
 function M.add(entry)
   seq = seq + 1
   entry.seq = seq
+  entry.cwd = vim.fn.getcwd()
   entries[#entries + 1] = entry
   register_lifecycle()
   M.changed()
@@ -372,7 +373,6 @@ end
 local function decide(entry, index)
   if blocked() or entry.decided then return end
   entry.decided = true
-  close_review()
   M.remove(entry)
   entry.done(index)
 end
@@ -601,6 +601,59 @@ function M.review(target)
     close_review()
   end
   return open_entry(resolve(target))
+end
+
+local ANSWERS = { yes = "y", no = "n" }
+
+local function answer_index(entry, answer)
+  if entry.mode ~= "deferred" or not entry.done or not reviewable_spec(entry.spec) then return nil end
+  for _, choice in ipairs(entry.spec.choices) do
+    if choice.key == ANSWERS[answer] and choice.label == answer and type(choice.index) == "number" then return choice.index end
+  end
+end
+
+local function review_text(entry)
+  local spec = type(entry.spec) == "table" and entry.spec or nil
+  local title = single_line(spec and spec.title or request_text(entry))
+  return spec and title .. "\n" .. table.concat((review_body(entry)), "\n") or title
+end
+
+function M.requests(target)
+  local out = {}
+  for _, entry in ipairs(entries) do
+    if target == nil or entry.bufnr == target then
+      local spec = type(entry.spec) == "table" and entry.spec or {}
+      out[#out + 1] = {
+        id = entry.seq,
+        bufnr = entry.bufnr,
+        title = single_line(spec.title or request_text(entry)),
+        request = request_text(entry),
+        text = review_text(entry),
+        answerable = answer_index(entry, "yes") ~= nil and answer_index(entry, "no") ~= nil,
+      }
+    end
+  end
+  return out
+end
+
+function M.answer(id, answer, shown)
+  if blocked() then return false, "an answer is refused while a tool body runs" end
+  if vim.in_fast_event() then return false, "answer from the main loop" end
+  if type(answer) ~= "string" or not ANSWERS[answer] then return false, 'answer "yes" or "no"' end
+  local entry
+  for _, active in ipairs(entries) do
+    if active.seq == id then entry = active end
+  end
+  if not entry or entry.decided then return false, "the request is no longer pending" end
+  local index = answer_index(entry, answer)
+  if not index then return false, "answer this request in its own review" end
+  if answer == "yes" then
+    if vim.fn.getcwd() ~= entry.cwd then return false, "this window has another directory than the request" end
+    if shown ~= review_text(entry) then return false, "the request changed since it was shown" end
+  end
+  local ok, err = pcall(decide, entry, index)
+  if not ok then return false, "the answer failed: " .. tostring(err) end
+  return true
 end
 
 function M.review_or_notify(target)

@@ -85,10 +85,14 @@ end
 function M.command(ctx, timeout_ms, release)
   local run = { finished = false }
   local group
-  local timed_out = false
+  local timed_out, killed = false, false
+  local end_if_held
 
   function run.kill()
-    if group then group.kill() end
+    if killed or not group then return end
+    killed = true
+    group.kill()
+    end_if_held()
   end
 
   function run.start(argv, options, resolve)
@@ -99,7 +103,7 @@ function M.command(ctx, timeout_ms, release)
       result.timed_out = timed_out
       resolve(result)
     end
-    local function end_if_held()
+    end_if_held = function()
       vim.defer_fn(function()
         group.close()
         finish({ code = "unknown", held = true })

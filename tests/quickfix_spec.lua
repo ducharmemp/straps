@@ -8,7 +8,8 @@
 -- flag); bulk_replace editing every file in a seeded quickfix list (undoably,
 -- with a file count); its dry_run and empty-list paths; locations_do
 -- restoring the session window's buffer + view; the windowless-session store;
--- focus kept when a list opens; c/n flag rejection; grep's open parameter.
+-- focus kept when a list opens; c/n flag rejection; grep's open parameter;
+-- the line that names read_findings on a grep result.
 
 local here = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(here, ":p"), ":h:h")
@@ -736,6 +737,85 @@ it("grep on a single file names the file, annotates it, and fills the findings l
   local out = grep({ pattern = "local x = ENC_NEEDLE", path = dir .. "/m.lua" })
   assert.truthy(out:find("m.lua:4:  local x = ENC_NEEDLE  [in function alpha L3-6]", 1, true), out)
   assert.are.equal(1, #vim.fn.getqflist())
+end)
+
+local READ_FINDINGS_LINE = "[2 matches carry an enclosing symbol; read_findings reads the code around them in one call, up to its max_lines]"
+
+it("grep names read_findings when two matches carry an enclosing symbol", function()
+  local out = grep({ pattern = "ENC_NEEDLE", path = enclosing_dir() })
+  assert.truthy(out:find(READ_FINDINGS_LINE, 1, true), out)
+end)
+
+it("grep does not name read_findings for one enclosed match", function()
+  local out = grep({ pattern = "local x = ENC_NEEDLE", path = enclosing_dir() })
+  assert.truthy(out:find("[in function alpha L3-6]", 1, true), out)
+  assert.falsy(out:find("read_findings", 1, true), out)
+end)
+
+it("grep does not name read_findings when the session's tool filter omits it", function()
+  vim.b.straps_tool_filter = { "grep", "read_file" }
+  finally(function() vim.b.straps_tool_filter = nil end)
+  local out = grep({ pattern = "ENC_NEEDLE", path = enclosing_dir() })
+  assert.truthy(out:find("[in function M.beta L8-10]", 1, true), out)
+  assert.falsy(out:find("read_findings", 1, true), out)
+end)
+
+it("grep names read_findings when the session's tool filter is an empty list", function()
+  vim.b.straps_tool_filter = {}
+  finally(function() vim.b.straps_tool_filter = nil end)
+  local out = grep({ pattern = "ENC_NEEDLE", path = enclosing_dir() })
+  assert.truthy(out:find(READ_FINDINGS_LINE, 1, true), out)
+end)
+
+it("grep names read_findings when the session's tool filter includes it", function()
+  vim.b.straps_tool_filter = { "grep", "read_findings" }
+  finally(function() vim.b.straps_tool_filter = nil end)
+  local out = grep({ pattern = "ENC_NEEDLE", path = enclosing_dir() })
+  assert.truthy(out:find(READ_FINDINGS_LINE, 1, true), out)
+end)
+
+it("grep does not name read_findings when that tool is not registered", function()
+  registry.remove("tool.read_findings", { scope = "global" })
+  finally(function() require("straps.editor").register() end)
+  local out = grep({ pattern = "ENC_NEEDLE", path = enclosing_dir() })
+  assert.truthy(out:find("[in function M.beta L8-10]", 1, true), out)
+  assert.falsy(out:find("read_findings", 1, true), out)
+end)
+
+it("grep does not name read_findings when the findings list was not set", function()
+  local findings = require("straps.findings")
+  local saved = findings.slice_ms
+  findings.slice_ms = 0
+  finally(function() findings.slice_ms = saved end)
+  local s = vim.api.nvim_create_buf(false, true)
+  vim.b[s].straps_session = true
+  finally(function() vim.api.nvim_buf_delete(s, { force = true }) end)
+  local stopped = false
+  local pacer = findings.pacer
+  findings.pacer = function(...)
+    stopped = true
+    return pacer(...)
+  end
+  finally(function() findings.pacer = pacer end)
+  local dir = enclosing_dir()
+  local out = drive(function(ctx)
+    ctx.bufnr = s
+    ctx.cancelled = function() return stopped end
+    return registry.call("tool.grep", { pattern = "ENC_NEEDLE", path = dir }, ctx)
+  end)
+  assert.truthy(out:find("[the findings list was not set", 1, true), out)
+  assert.truthy(out:find("[in function M.beta L8-10]", 1, true), out)
+  assert.falsy(out:find("read_findings", 1, true), out)
+end)
+
+it("grep does not name read_findings when setting the findings list raises", function()
+  local findings = require("straps.findings")
+  local saved = findings.set_locations
+  findings.set_locations = function() error("set_locations failed") end
+  finally(function() findings.set_locations = saved end)
+  local out = grep({ pattern = "ENC_NEEDLE", path = enclosing_dir() })
+  assert.truthy(out:find("[in function M.beta L8-10]", 1, true), out)
+  assert.falsy(out:find("read_findings", 1, true), out)
 end)
 
 it("grep enclosing=false returns the raw matches", function()

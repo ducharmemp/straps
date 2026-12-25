@@ -26,6 +26,7 @@ $OPENAI_API_KEY	straps.txt	/*$OPENAI_API_KEY*
 :StrapsJumpUnread	straps.txt	/*:StrapsJumpUnread*
 :StrapsLogin	straps.txt	/*:StrapsLogin*
 :StrapsLogout	straps.txt	/*:StrapsLogout*
+:StrapsMigrateTranscripts	straps.txt	/*:StrapsMigrateTranscripts*
 :StrapsModel	straps.txt	/*:StrapsModel*
 :StrapsOutline	straps.txt	/*:StrapsOutline*
 :StrapsPermission	straps.txt	/*:StrapsPermission*
@@ -33,6 +34,7 @@ $OPENAI_API_KEY	straps.txt	/*$OPENAI_API_KEY*
 :StrapsProvider	straps.txt	/*:StrapsProvider*
 :StrapsRegistry	straps.txt	/*:StrapsRegistry*
 :StrapsRename	straps.txt	/*:StrapsRename*
+:StrapsRestoreTranscripts	straps.txt	/*:StrapsRestoreTranscripts*
 :StrapsResume	straps.txt	/*:StrapsResume*
 :StrapsResume!	straps.txt	/*:StrapsResume!*
 :StrapsSearch	straps.txt	/*:StrapsSearch*
@@ -41,6 +43,7 @@ $OPENAI_API_KEY	straps.txt	/*$OPENAI_API_KEY*
 :StrapsSteer	straps.txt	/*:StrapsSteer*
 :StrapsStop	straps.txt	/*:StrapsStop*
 StrapsBlocked	straps.txt	/*StrapsBlocked*
+StrapsCredentialsChanged	straps.txt	/*StrapsCredentialsChanged*
 StrapsFanout	straps.txt	/*StrapsFanout*
 StrapsRunEnd	straps.txt	/*StrapsRunEnd*
 StrapsRunStart	straps.txt	/*StrapsRunStart*
@@ -110,6 +113,7 @@ fn.reconcile_buf	straps.txt	/*fn.reconcile_buf*
 fn.render	straps.txt	/*fn.render*
 fn.save_file_buf	straps.txt	/*fn.save_file_buf*
 fn.session_notify	straps.txt	/*fn.session_notify*
+fn.skill_pointers	straps.txt	/*fn.skill_pointers*
 fn.spawn_depth_limit	straps.txt	/*fn.spawn_depth_limit*
 fn.spawn_notice	straps.txt	/*fn.spawn_notice*
 fn.starts_segment	straps.txt	/*fn.starts_segment*
@@ -153,6 +157,7 @@ hl-StrapsToolOk	straps.txt	/*hl-StrapsToolOk*
 hl-StrapsWinbar	straps.txt	/*hl-StrapsWinbar*
 hl-StrapsWinbarNC	straps.txt	/*hl-StrapsWinbarNC*
 hook.after_tool	straps.txt	/*hook.after_tool*
+hook.after_tool.skill_pointers	straps.txt	/*hook.after_tool.skill_pointers*
 hook.after_write	straps.txt	/*hook.after_write*
 hook.before_batch	straps.txt	/*hook.before_batch*
 hook.before_tool	straps.txt	/*hook.before_tool*
@@ -184,6 +189,7 @@ straps-agents	straps.txt	/*straps-agents*
 straps-agents-tool	straps.txt	/*straps-agents-tool*
 straps-api	straps.txt	/*straps-api*
 straps-api-delivery	straps.txt	/*straps-api-delivery*
+straps-api-permission	straps.txt	/*straps-api-permission*
 straps-attention	straps.txt	/*straps-attention*
 straps-auto	straps.txt	/*straps-auto*
 straps-capture-pipe	straps.txt	/*straps-capture-pipe*
@@ -270,6 +276,7 @@ straps-keys	straps.txt	/*straps-keys*
 straps-layers	straps.txt	/*straps-layers*
 straps-llamacpp	straps.txt	/*straps-llamacpp*
 straps-mappings	straps.txt	/*straps-mappings*
+straps-migrations	straps.txt	/*straps-migrations*
 straps-model-request	straps.txt	/*straps-model-request*
 straps-models-tool	straps.txt	/*straps-models-tool*
 straps-multiplayer	straps.txt	/*straps-multiplayer*
@@ -278,6 +285,7 @@ straps-parser	straps.txt	/*straps-parser*
 straps-permission-review	straps.txt	/*straps-permission-review*
 straps-persistent-entries	straps.txt	/*straps-persistent-entries*
 straps-privacy	straps.txt	/*straps-privacy*
+straps-provider-selection	straps.txt	/*straps-provider-selection*
 straps-providers	straps.txt	/*straps-providers*
 straps-quickstart	straps.txt	/*straps-quickstart*
 straps-registry	straps.txt	/*straps-registry*

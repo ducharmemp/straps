@@ -1,5 +1,6 @@
 -- straps/layers/selfext.lua — the SELF-EXTENSION layer: registry inspection
--- and (re)definition (registry_list/get/define), skill loading, eval_lua.
+-- and (re)definition (registry_list/get/define), skill loading, eval_lua,
+-- and the skill pointers appended to tool results.
 -- Future prompt-fragment slot: fn.system_prompt_layer.selfext.
 
 local M = {}
@@ -673,6 +674,94 @@ return function(input, ctx)
     end
   end
   return table.concat(parts, "\n")
+end
+]==],
+  })
+
+  -- ----------------------------------------------------------- skill pointers
+
+  define({
+    name = "fn.skill_pointers",
+    kind = "fn",
+    doc = "Return the rules hook.after_tool.skill_pointers applies: a list of"
+      .. " { skill = \"skill.<name>\", match = function(name, input, result, ok) }. A rule whose match"
+      .. " returns true for a tool call points the agent at that skill. Redefine to add, drop or"
+      .. " change rules.",
+    source = [==[
+return function()
+  local function path_of(input) return type(input.path) == "string" and input.path or "" end
+  return {
+    { skill = "skill.running_checks", match = function(name)
+      return name == "run_in_terminal" or name == "run_quickfix"
+    end },
+    { skill = "skill.choosing_edit_tools", match = function(name, _, _, ok)
+      return (name == "edit_file" or name == "patch_file") and ok == false
+    end },
+    { skill = "skill.inspecting_editor", match = function(name) return name == "eval_lua" end },
+    { skill = "skill.writing_skills", match = function(name, input)
+      if name == "registry_define" then
+        return input.kind == "skill" or (type(input.name) == "string" and input.name:sub(1, 6) == "skill.")
+      end
+      return (name == "write_file" or name == "edit_file" or name == "patch_file")
+        and path_of(input):match("SKILL%.md$") ~= nil
+    end },
+    { skill = "skill.editing_neovim_config", match = function(name, input)
+      if name ~= "read_file" or path_of(input) == "" then return false end
+      local path_key = require("straps.state").path_key
+      local function inside(path, dir) return path == dir or path:sub(1, #dir + 1) == dir .. "/" end
+      local config = vim.fn.stdpath("config")
+      return inside(path_key(input.path), path_key(config))
+        or inside(vim.fs.normalize(vim.fn.fnamemodify(input.path, ":p")), vim.fs.normalize(config))
+    end },
+  }
+end
+]==],
+  })
+
+  define({
+    name = "hook.after_tool.skill_pointers",
+    kind = "hook",
+    doc = "Subscriber to hook.after_tool: on the first tool call in a session that matches a"
+      .. " fn.skill_pointers rule, append one line to the result naming that skill and its load"
+      .. " trigger. One line per call: a call that matches two rules names the first, and the second"
+      .. " stays available for a later call. Each skill is named at most once per session, and not"
+      .. " after the session loaded it with the skill tool. Does nothing in a session whose tool list"
+      .. " omits skill or when tool.skill is not registered.",
+    source = [==[
+return function(name, input, result, ok, ctx)
+  local bufnr = ctx and ctx.bufnr
+  if type(bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(bufnr) or type(result) ~= "string" then return end
+  local filter = vim.b[bufnr].straps_tool_filter
+  if type(filter) == "table" and #filter > 0 and not vim.tbl_contains(filter, "skill") then return end
+  local registry = require("straps.registry")
+  if not registry.get("tool.skill") then return end
+  input = type(input) == "table" and input or {}
+  local seen = vim.b[bufnr].straps_skill_pointed
+  seen = type(seen) == "table" and seen or {}
+  local function is_skill(key)
+    local entry = registry.get(key)
+    return entry and entry.kind == "skill" and entry or nil
+  end
+  local changed, pointed = false, false
+  if name == "skill" and ok == true and type(input.name) == "string" then
+    local key = "skill." .. input.name:gsub("^skill%.", "")
+    if not seen[key] then seen[key], changed = true, true end
+  end
+  local listed, rules = pcall(registry.try_call, "fn.skill_pointers")
+  for _, rule in ipairs(listed and type(rules) == "table" and rules or {}) do
+    local entry = not pointed and type(rule) == "table" and type(rule.skill) == "string" and not seen[rule.skill]
+      and type(rule.match) == "function" and is_skill(rule.skill)
+    if entry then
+      local called, matched = pcall(rule.match, name, input, result, ok)
+      if called and matched == true then
+        seen[rule.skill], changed, pointed = true, true, true
+        local doc = tostring(entry.doc or ""):match("^[^\n]*")
+        result = result .. "\n[" .. rule.skill .. ": " .. doc .. " Load it with the skill tool.]"
+      end
+    end
+  end
+  if changed then vim.b[bufnr].straps_skill_pointed = seen end
+  if pointed then return result end
 end
 ]==],
   })

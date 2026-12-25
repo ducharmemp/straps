@@ -85,6 +85,19 @@ function M.is_provider(name)
   return false
 end
 
+function M.run_on_stored(on_stored)
+  if not on_stored then return end
+  local ok, err = pcall(on_stored)
+  if not ok then
+    vim.notify("straps: the credential was stored, but the step after it failed: " .. (tostring(err):gsub("^straps: ", "")), vim.log.levels.ERROR)
+  end
+end
+
+function M.credentials_changed(provider, action, kind)
+  pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "StrapsCredentialsChanged", modeline = false,
+    data = { provider = provider, action = action, kind = kind } })
+end
+
 -- The M.PROVIDERS slot for name; the anthropic slot for nil or an unknown name,
 -- so a statusline lookup never raises. Use is_provider to validate a name.
 -- The returned slot is the shared table in M.PROVIDERS; treat it as read-only.
@@ -655,7 +668,10 @@ return function()
   -- the spawn category) — a tool the model cannot use should not be offered —
   -- and hiding ask_user from every subagent (straps_parent set): the parent
   -- holds the conversation the child lacks, so a child's question belongs
-  -- in its final reply, not in a picker in front of the user.
+  -- in its final reply, not in a picker in front of the user. A gated child
+  -- (readonly or allow) also loses every tool its gate refuses for every input
+  -- (registry.child_can_call): a readonly child is not offered bash. A scope
+  -- that resolves a redefined fn.capability keeps its whole list.
   local scope = registry.active_scope()
   if scope then
     local filter, depth
@@ -686,6 +702,13 @@ return function()
       local kept = {}
       for _, t in ipairs(tools) do
         if t.name ~= "ask_user" then kept[#kept + 1] = t end
+      end
+      tools = kept
+    end
+    if grants["spawn:gated"] == true then
+      local kept = {}
+      for _, t in ipairs(tools) do
+        if registry.child_can_call(scope, t.name) then kept[#kept + 1] = t end
       end
       tools = kept
     end
@@ -2607,6 +2630,12 @@ return function(opts, done)
   local oauth = require("straps.oauth")
   local relogin = "; run :StrapsLogin openai"
   local finished, release = false, nil
+  local function run_on_stored()
+    if not stored then return end
+    local on_stored = rec.on_stored
+    rec.on_stored = nil
+    require("straps.provider").run_on_stored(on_stored)
+  end
   local function finish(err, cred)
     if finished then return end
     finished = true
@@ -2659,7 +2688,9 @@ return function(opts)
   local registry = require("straps.registry")
   local oauth = require("straps.oauth")
   local key_note
+  local stored = false
   local function report(err)
+    if stored then require("straps.provider").credentials_changed("openai", "stored", "chatgpt") end
     if opts.on_done then
       pcall(opts.on_done, err, key_note and key_note:gsub("^; ", "") or nil)
     elseif err then
@@ -2739,11 +2770,18 @@ return function(opts)
   oauth.close_listener(rec)
 
   local finished, release = false, nil
+  local function run_on_stored()
+    if not stored then return end
+    local on_stored = rec.on_stored
+    rec.on_stored = nil
+    require("straps.provider").run_on_stored(on_stored)
+  end
   local function finish_login(err)
     if finished then return end
     finished = true
     if oauth.pending_login == rec then oauth.pending_login = nil end
     if release then pcall(release) end
+    run_on_stored()
     report(err)
   end
   local cancelled_msg = "ChatGPT login cancelled"
@@ -2772,6 +2810,7 @@ return function(opts)
           local refused = origin_error()
           if refused then return finish_login(refused .. "; the ChatGPT login was not saved") end
           registry.call("fn.openai_oauth_credential", cred)
+          stored = true
           -- One stored openai credential: the ChatGPT login replaces a stored
           -- key. The login is saved either way, so a failed delete is a note.
           local ok_key, removed, key_path = pcall(registry.call, "fn.api_key_store", "openai", false)
@@ -2784,6 +2823,7 @@ return function(opts)
           if oauth.pending_login == rec then oauth.pending_login = nil end
           release = nil
           pcall(rel)
+          run_on_stored()
           local ok_out, out_err = pcall(registry.call, "fn.openai_codex_logout", function(lerr, what)
             if lerr then
               key_note = (key_note or "") .. "; could not sign out of the Codex login ("
@@ -2886,6 +2926,12 @@ return function(opts, done)
   local oauth = require("straps.oauth")
   local relogin = "; run :StrapsLogin openai codex"
   local finished, release = false, nil
+  local function run_on_stored()
+    if not stored then return end
+    local on_stored = rec.on_stored
+    rec.on_stored = nil
+    require("straps.provider").run_on_stored(on_stored)
+  end
   local function finish(err, cred)
     if finished then return end
     finished = true
@@ -2934,7 +2980,9 @@ return function(opts)
   local registry = require("straps.registry")
   local oauth = require("straps.oauth")
   local notes = {}
+  local stored = false
   local function report(err)
+    if stored then require("straps.provider").credentials_changed("openai", "stored", "codex") end
     local note = #notes > 0 and table.concat(notes, "; ") or nil
     if opts.on_done then
       pcall(opts.on_done, err, note)
@@ -3013,11 +3061,18 @@ return function(opts)
   oauth.close_listener(rec)
 
   local finished, release = false, nil
+  local function run_on_stored()
+    if not stored then return end
+    local on_stored = rec.on_stored
+    rec.on_stored = nil
+    require("straps.provider").run_on_stored(on_stored)
+  end
   local function finish_login(err)
     if finished then return end
     finished = true
     if oauth.pending_codex_login == rec then oauth.pending_codex_login = nil end
     if release then pcall(release) end
+    run_on_stored()
     report(err)
   end
   local cancelled_msg = "Codex login cancelled"
@@ -3064,9 +3119,11 @@ return function(opts)
           local refused = origin_error()
           if refused then return finish_login(refused .. "; the Codex login was not saved") end
           registry.call("fn.openai_codex_credential", cred)
+          stored = true
           if oauth.pending_codex_login == rec then oauth.pending_codex_login = nil end
           release = nil
           pcall(rel)
+          run_on_stored()
           remove_others()
         end)
         if not ok_save then finish_login(save_err) end
@@ -3632,8 +3689,8 @@ cleanup.
 
 Every tool, hook and core function in this harness -- including the
 provider that talks to the API and the hook that asks the user for
-confirmation -- is a registry entry: a Lua source string, compiled when
-defined, looked up by name on every call. You have full access:
+confirmation -- is a registry entry: a Lua source string, compiled by
+the time it is first called, looked up by name on every call. You have full access:
 
 - registry_list shows every entry. Tools are named "tool.NAME", hooks
   "hook.NAME", core functions "fn.NAME", skills "skill.NAME".
@@ -4539,7 +4596,8 @@ function M.register()
   define({
     name = "fn.build_tools",
     kind = "fn",
-    doc = "Map every tool.* registry entry to a provider-agnostic tool definition.",
+    doc = "Map every tool.* registry entry the session is offered to a provider-agnostic tool definition. A spawned"
+      .. " session's tools list, the spawn depth limit, its grants and its parent (no ask_user) remove entries.",
     source = BUILD_TOOLS_SRC,
   })
   define({

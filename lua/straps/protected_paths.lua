@@ -21,14 +21,29 @@ function M.match(path)
   if type(path) ~= "string" or path == "" then return nil end
   if path:find("\0", 1, true) then return "a path with a NUL byte" end
   local path_key = require("straps.state").path_key
-  local key = path_key(path)
-  if within(key, path_key(vim.fn.stdpath("config"))) then return "inside the Neovim config directory" end
+  local places, complete = require("straps.state").path_links(path)
+  table.insert(places, 1, path_key(path))
   local credentials = require("straps.oauth").config_dir()
-  if credentials and within(key, path_key(credentials)) then return "inside the straps credential directory" end
-  if key == path_key(vim.fn.stdpath("data") .. "/straps/trusted.json") then return "the straps trust store" end
-  if within(key, path_key(vim.fn.stdpath("state") .. "/straps/session-tools")) then return "inside the straps session tool store" end
-  if within(key, path_key(vim.fn.stdpath("data") .. "/site")) then return "inside the Neovim data site directory" end
-  return named(vim.fn.fnamemodify(path, ":p")) or named(key)
+  local directories = {
+    { path_key(vim.fn.stdpath("config")), "inside the Neovim config directory" },
+    { credentials and path_key(credentials), "inside the straps credential directory" },
+    { path_key(vim.fn.stdpath("data") .. "/straps/trusted.json"), "the straps trust store" },
+    { path_key(vim.fn.stdpath("state") .. "/straps-org/trusted.json"), "the straps-org trust store" },
+    { path_key(vim.fn.stdpath("state") .. "/trust"), "the Neovim trust store" },
+    { path_key(vim.fn.stdpath("state") .. "/straps/session-tools"), "inside the straps session tool store" },
+    { path_key(vim.fn.stdpath("data") .. "/site"), "inside the Neovim data site directory" },
+  }
+  for _, place in ipairs(places) do
+    for _, directory in ipairs(directories) do
+      if directory[1] and within(place, directory[1]) then return directory[2] end
+    end
+  end
+  table.insert(places, 1, vim.fn.fnamemodify(path, ":p"))
+  for _, place in ipairs(places) do
+    local reason = named(place)
+    if reason then return reason end
+  end
+  return not complete and "a path that cannot be resolved" or nil
 end
 
 local function path_argument(input) return { input.path } end

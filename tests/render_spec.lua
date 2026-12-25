@@ -693,6 +693,109 @@ it("system block folds to a labelled summary (not shown inline in full)", functi
   assert(ui.foldexpr(5) == 0, "the following user marker must not open a fold")
 end)
 
+describe("foldexpr in the temporary autocmd window", function()
+  local FOLD_EXPR = "v:lua.require'straps.ui'.foldexpr(v:lnum)"
+  local function scratch(lines)
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    return buf
+  end
+  local function fold_levels(win, count)
+    return vim.api.nvim_win_call(win, function()
+      local levels = {}
+      for l = 1, count do levels[l] = vim.fn.foldlevel(l) end
+      return levels
+    end)
+  end
+  local function finally(cleanup, ok, ...)
+    cleanup()
+    if not ok then error((...), 0) end
+    return ...
+  end
+
+  it("evaluates the expression on a hidden buffer edited through nvim_buf_call and runs no transcript lookup", function()
+    local hidden = scratch({ "one", "two", "three" })
+    local foldexpr, transcript_end = ui.foldexpr, state.transcript_end
+    local evaluations, lookups, win_type = 0, 0, nil
+    ui.foldexpr = function(lnum)
+      evaluations = evaluations + 1
+      return foldexpr(lnum)
+    end
+    state.transcript_end = function(b)
+      if b == hidden then lookups = lookups + 1 end
+      return transcript_end(b)
+    end
+    finally(function() ui.foldexpr, state.transcript_end = foldexpr, transcript_end end, pcall(vim.api.nvim_buf_call, hidden, function()
+      local method, expr = vim.wo[0][0].foldmethod, vim.wo[0][0].foldexpr
+      win_type = vim.fn.win_gettype()
+      vim.wo[0][0].foldexpr, vim.wo[0][0].foldmethod = FOLD_EXPR, "expr"
+      local ok, err = pcall(vim.api.nvim_buf_set_text, hidden, 0, 0, 0, 1, { "x" })
+      vim.wo[0][0].foldmethod, vim.wo[0][0].foldexpr = method, expr
+      assert(ok, err)
+    end))
+    assert.are.equal("autocmd", win_type)
+    assert.is_true(evaluations > 0)
+    assert.are.equal(0, lookups)
+  end)
+
+  it("returns 0 for a marker line there and the fold level in a window that shows the buffer", function()
+    local hidden = scratch({ "%%[straps:system]%%", "body" })
+    local inside = vim.api.nvim_buf_call(hidden, function() return { vim.fn.win_gettype(), ui.foldexpr(1) } end)
+    assert.are.same({ "autocmd", 0 }, inside)
+    vim.cmd("split")
+    local win = vim.api.nvim_get_current_win()
+    local shown = finally(function() vim.api.nvim_win_close(win, true) end, pcall(function()
+      vim.api.nvim_win_set_buf(win, hidden)
+      return { vim.fn.win_gettype(), ui.foldexpr(1) }
+    end))
+    assert.are.same({ "", ">1" }, shown)
+  end)
+
+  it("updates fold levels in a window of another tabpage when a marker is added through nvim_buf_call", function()
+    local buf = scratch({ "%%[straps:system]%%", "body one", "body two", "%%[straps:user]%%", "hi", "plain one", "plain two" })
+    local first = vim.api.nvim_get_current_tabpage()
+    vim.cmd("tabnew")
+    local other, win = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_win()
+    local before, win_type, after = finally(function()
+      vim.api.nvim_set_current_tabpage(other)
+      vim.cmd("tabclose")
+      vim.api.nvim_set_current_tabpage(first)
+    end, pcall(function()
+      vim.api.nvim_win_set_buf(win, buf)
+      vim.wo[win].foldmethod, vim.wo[win].foldexpr = "expr", FOLD_EXPR
+      vim.api.nvim_set_current_tabpage(first)
+      local levels = fold_levels(win, 7)
+      local kind = vim.api.nvim_buf_call(buf, function()
+        vim.api.nvim_buf_set_lines(buf, 5, 6, false, { "%%[straps:tool_use]%%" })
+        return vim.fn.win_gettype()
+      end)
+      return levels, kind, fold_levels(win, 7)
+    end))
+    assert.are.same({ 1, 1, 1, 0, 0, 0, 0 }, before)
+    assert.are.equal("autocmd", win_type)
+    assert.are.same({ 1, 1, 1, 0, 0, 1, 1 }, after)
+  end)
+
+  it("computes fold levels when a buffer edited while hidden is then shown", function()
+    local hidden = scratch({ "%%[straps:user]%%", "hi" })
+    vim.api.nvim_buf_call(hidden, function()
+      local method, expr = vim.wo[0][0].foldmethod, vim.wo[0][0].foldexpr
+      vim.wo[0][0].foldexpr, vim.wo[0][0].foldmethod = FOLD_EXPR, "expr"
+      local ok, err = pcall(vim.api.nvim_buf_set_lines, hidden, 2, 2, false, { "%%[straps:tool_use]%%", "{}" })
+      vim.wo[0][0].foldmethod, vim.wo[0][0].foldexpr = method, expr
+      assert(ok, err)
+    end)
+    vim.cmd("split")
+    local win = vim.api.nvim_get_current_win()
+    local levels = finally(function() vim.api.nvim_win_close(win, true) end, pcall(function()
+      vim.api.nvim_win_set_buf(win, hidden)
+      vim.wo[win].foldmethod, vim.wo[win].foldexpr = "expr", FOLD_EXPR
+      return fold_levels(win, 4)
+    end))
+    assert.are.same({ 0, 0, 1, 1 }, levels)
+  end)
+end)
+
 it("the system block starts folded closed", function()
   local sbuf = vim.api.nvim_create_buf(false, true)
   vim.bo[sbuf].filetype = "straps"

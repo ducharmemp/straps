@@ -124,7 +124,8 @@ local function check_api_key()
   local entry = registry and registry.get(slot.key_fn)
   if not entry then
     if provider == "openai" and (config.layers or {}).openai == false then
-      health.info("openai layer disabled (setup{ layers = { openai = false } }) — skipping key check")
+      health.error("provider is openai, but the openai layer is disabled (setup{ layers = { openai = false } }); every request will fail",
+        { "remove openai = false from layers in setup{}, or run :StrapsProvider to choose another provider" })
     else
       health.warn(slot.key_fn .. " is not registered (setup() has not run yet)",
         { "Call require('straps').setup{} in your config." })
@@ -254,6 +255,57 @@ local function check_sessions()
   else
     health.error("session dir is not writable: " .. dir,
       { "New sessions degrade to ephemeral buffers; :StrapsResume will find nothing." })
+  end
+end
+
+local function old_name_places(migrations)
+  local out = {}
+  local function look(label, text)
+    local name = text and migrations.names_old(text)
+    if name then out[#out + 1] = label .. " names " .. name end
+  end
+  local function read(path)
+    local ok, lines = pcall(vim.fn.readfile, path)
+    return ok and table.concat(lines, "\n") or nil
+  end
+  local own = vim.fn.stdpath("config") .. "/straps/init.lua"
+  look(own, read(own))
+  local project = vim.fs.find(".straps.lua", { upward = true, path = vim.fn.getcwd() })[1]
+  if project then look(project, read(project)) end
+  local registry = require("straps.registry")
+  for _, name in ipairs(registry.names("skill")) do look(name, (registry.get(name) or {}).source) end
+  local sessions = vim.fn.escape(require("straps.state").session_dir() or "", "\\*?[{`$")
+  for _, path in ipairs(vim.fn.glob(sessions .. "/*.tools.json", true, true)) do look(path, read(path)) end
+  return out
+end
+
+local function check_migrations()
+  health.start("straps: tool migrations")
+  local migrations = require("straps.migrations")
+  local status, size, count = migrations.status(), 0, 0
+  health.info(#status.steps == 0 and "no plugin has registered a migration" or "registered: " .. table.concat(status.steps, ", "))
+  for _, name in ipairs(status.defined) do
+    health.info("saved sessions wait, because the tool " .. name .. " is still defined")
+  end
+  if #status.steps > 0 and status.missing_call then
+    health.warn("saved sessions keep old tool names, because this system cannot ask other Neovims safely: " .. status.missing_call,
+      { "A run in a session changes that session." })
+  end
+  if status.waiting then
+    health.warn("saved sessions wait, because not every other Neovim answered: " .. status.waiting,
+      { "Close it or answer its prompt. The next start tries again. A run in a session changes that session." })
+  end
+  for path, reason in vim.spairs(status.named) do health.warn(path .. " keeps old tool names: " .. reason) end
+  for _, place in ipairs(#status.old_names > 0 and old_name_places(migrations) or {}) do
+    health.warn(place, { "Straps does not change this text. Use the new name there." })
+  end
+  if #status.damaged > 0 then health.warn("damaged entries of the migration record: " .. table.concat(status.damaged, ", ")) end
+  for _, one in ipairs(migrations.backups()) do
+    size, count = size + one.size, count + 1
+    for _, damage in ipairs(one.damaged) do health.warn("backup " .. one.name .. ": " .. damage) end
+  end
+  if count > 0 then
+    health.info(("%d backup%s of changed sessions, %.1f MB: %s"):format(count, count == 1 and "" or "s", size / 1e6, status.folder))
   end
 end
 
@@ -578,6 +630,7 @@ function M.check()
   check_curl()
   check_api_key()
   check_sessions()
+  check_migrations()
   check_parser()
   check_global()
   check_project()

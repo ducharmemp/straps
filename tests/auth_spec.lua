@@ -1543,3 +1543,90 @@ it("fn.list_models for llamacpp sends the stored key as a Bearer header", functi
   clear_keys()
   assert(argv:find("Authorization: Bearer sk-llama-list", 1, true), argv)
 end)
+
+local credential_events = dofile(root .. "/tests/helpers/credential_events.lua")
+
+it("StrapsCredentialsChanged fires once for a stored key and once for a deleted one, and not for a cancel, a refusal or an empty logout", function()
+  clear_keys()
+  local function events(answer, fn)
+    return credential_events(function() with_input(answer, function() capture_notify(fn) end) end)
+  end
+  local order = {}
+  local id = vim.api.nvim_create_autocmd("User", { pattern = "StrapsCredentialsChanged",
+    callback = function() order[#order + 1] = "event" end })
+  events("sk-ant-order", function() ui.login({ "anthropic" }, { on_stored = function() order[#order + 1] = "on_stored" end }) end)
+  vim.api.nvim_del_autocmd(id)
+  assert.are.same({ "on_stored", "event" }, order)
+  clear_keys()
+  assert.are.same({}, events("", function() ui.login({ "anthropic" }) end))
+  assert.are.same({}, events("two words", function() ui.login({ "anthropic" }) end))
+  assert.are.same({ { provider = "anthropic", action = "stored", kind = "key" } },
+    events("sk-ant-event", function() ui.login({ "anthropic" }) end))
+  assert.are.same({ { provider = "anthropic", action = "deleted" } }, events("", function() ui.logout({ "anthropic" }) end))
+  assert.are.same({}, events("", function() ui.logout({ "anthropic" }) end))
+end)
+
+it("ui.login reports an error from on_stored and keeps the key", function()
+  clear_keys()
+  local msgs
+  with_input("sk-ant-kept", function()
+    msgs = capture_notify(function() ui.login({ "anthropic" }, { on_stored = function() error("no switch", 0) end }) end)
+  end)
+  local failure = assert(has(msgs, "the step after it failed: no switch"), vim.inspect(msgs))
+  assert.are.equal(vim.log.levels.ERROR, failure.level)
+  assert.are.equal("sk-ant-kept", (registry.call("fn.api_key_store", "anthropic")))
+  clear_keys()
+end)
+
+it("ui.set_provider persists the provider, keeps to config.provider when that is set, and refuses an unknown name", function()
+  registry.call("fn.provider_pref", "anthropic")
+  capture_notify(function() ui.set_provider("openai") end)
+  assert.are.equal("openai", registry.call("fn.provider_pref"))
+  assert.is_nil(straps.config.provider)
+  local loud = capture_notify(function() ui.set_provider("anthropic") end)
+  local quiet = capture_notify(function() ui.set_provider("openai", { quiet = true }) end)
+  assert.is_true(#loud > 0)
+  assert.are.equal(0, #quiet)
+  assert.are.equal("openai", registry.call("fn.provider_pref"))
+  straps.config.provider = "anthropic"
+  capture_notify(function() ui.set_provider("llamacpp") end)
+  assert.are.equal("llamacpp", straps.config.provider)
+  assert.are.equal("openai", registry.call("fn.provider_pref"))
+  capture_notify(function() ui.set_provider("nonesuch") end)
+  assert.are.equal("llamacpp", straps.config.provider)
+  straps.config.provider = nil
+  registry.call("fn.provider_pref", "anthropic")
+end)
+
+it("ui.pick_model with a provider sets that provider's global model from a session and reports the pick", function()
+  straps.config.llamacpp_model = nil
+  vim.cmd("enew")
+  local buf = vim.api.nvim_get_current_buf()
+  vim.b[buf].straps_session = true
+  local picked, prompt = nil, nil
+  local cancel, labels = true, nil
+  local original = ui.pick
+  ui.pick = function(items, opts, done)
+    prompt, labels = opts.prompt, vim.tbl_map(opts.format_item, items)
+    done(not cancel and items[1] or nil)
+  end
+  local ok, err = pcall(function()
+    with_entry("fn.list_models", "return function(_, cb) cb({ { id = 'local-one' } }) end", function()
+      local function pick() ui.pick_model({ provider = "llamacpp", on_picked = function(id) picked = id end }) end
+      capture_notify(pick)
+      assert.is_nil(picked)
+      cancel = false
+      capture_notify(pick)
+      assert.are.same({ "  local-one" }, labels)
+      capture_notify(pick)
+      assert.are.same({ "* local-one" }, labels)
+    end)
+  end)
+  ui.pick = original
+  assert(ok, tostring(err))
+  assert.are.equal("local-one", picked)
+  assert.are.equal("straps: select llamacpp model (global)", prompt)
+  assert.are.equal("local-one", registry.call("fn.model_pref", "llamacpp"))
+  assert.is_nil(vim.b[buf].straps_llamacpp_model)
+  vim.cmd("bwipeout!")
+end)

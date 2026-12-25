@@ -98,6 +98,79 @@ it("define_default only defines when absent", function()
   eq(registry.call("fn.dd2"), "builtin", "absent entry defined")
 end)
 
+it("define_default compiles on first use, once", function()
+  _G.default_compiles = 0
+  registry.define_default{ name = "fn.compiles_late", kind = "fn",
+    source = '_G.default_compiles = _G.default_compiles + 1 return function(n) return n * 2 end' }
+  eq(_G.default_compiles, 0, "not compiled by define_default")
+  registry.get("fn.compiles_late")
+  eq(_G.default_compiles, 0, "not compiled by get")
+  local original = _G.load
+  _G.load = function() error("replaced load was used") end
+  local ok, value = pcall(registry.call, "fn.compiles_late", 4)
+  _G.load = original
+  eq({ ok, value }, { true, 8 }, "first call uses the load captured at startup")
+  eq(registry.bind("fn.compiles_late")(5), 10, "bind returns the compiled function")
+  eq(_G.default_compiles, 1, "compiled once")
+end)
+
+it("define still compiles at once", function()
+  _G.define_compiles = 0
+  registry.define{ name = "fn.compiles_now", kind = "fn",
+    source = '_G.define_compiles = _G.define_compiles + 1 return function() end' }
+  eq(_G.define_compiles, 1)
+end)
+
+it("a default with bad source raises from each call and reaches the caller as a tool error", function()
+  registry.define_default{ name = "fn.bad_default", kind = "fn", source = "not lua ((" }
+  for _ = 1, 2 do
+    local ok, err = pcall(registry.call, "fn.bad_default")
+    eq(ok, false)
+    assert(err:find("fn.bad_default: source does not compile", 1, true), err)
+  end
+  registry.define_default{ name = "tool.bad_default", kind = "tool", capability = "read", source = "return 42" }
+  local allowed, _, run = registry.gate_tool("bad_default", {})
+  eq(allowed, true)
+  local ran, ok, err = pcall(run)
+  eq({ ran, ok }, { true, false }, "the runner returns the failure")
+  assert(err:find("must return a function", 1, true), err)
+  registry.remove("fn.bad_default")
+  registry.remove("tool.bad_default")
+  eq(registry.any_tool_executing(), false, "execution state is released")
+end)
+
+it("a guard default compiles at once", function()
+  local ok, err = pcall(registry.define_default, { name = "hook.guard.bad_default", kind = "hook", source = "not lua ((" })
+  eq(ok, false)
+  assert(err:find("does not compile", 1, true), err)
+  eq(#registry.guard_entries(), 0)
+end)
+
+it("every default Straps registers compiles to a function", function()
+  local script = vim.fn.tempname() .. ".lua"
+  vim.fn.writefile(vim.split([[
+    vim.opt.rtp:prepend(vim.env.STRAPS_UNDER_TEST)
+    require("straps").setup({ session_dir = vim.fn.tempname(), terminal_status = false })
+    local registry, checked, bad = require("straps.registry"), 0, {}
+    for _, name in ipairs(registry.names()) do
+      local entry = registry.get(name)
+      if entry.kind ~= "skill" then
+        local chunk, err = load(entry.source, name)
+        local ok, fn = pcall(chunk or error, err)
+        checked = checked + 1
+        if not ok or type(fn) ~= "function" then bad[#bad + 1] = name .. ": " .. tostring(err or fn) end
+      end
+    end
+    io.stdout:write(vim.json.encode({ checked = checked, bad = bad }))
+  ]], "\n"), script)
+  local result = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-l", script },
+    { text = true, env = { STRAPS_UNDER_TEST = root } }):wait(20000)
+  eq(result.code, 0, result.stderr)
+  local report = vim.json.decode(result.stdout)
+  eq(#report.bad, 0, table.concat(report.bad, "\n"))
+  assert(report.checked > 100, "checked only " .. report.checked)
+end)
+
 it("remove", function()
   registry.define{ name = "fn.gone", kind = "fn", source = "return function() end" }
   registry.remove("fn.gone")

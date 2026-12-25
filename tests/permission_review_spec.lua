@@ -1352,6 +1352,217 @@ describe("children and async tools", function()
   end)
 end)
 
+describe("requests and answer", function()
+  local function only(buf)
+    local list = review.requests(buf)
+    assert.are.equal(1, #list)
+    return list[1]
+  end
+
+  local function outcome(buf)
+    return table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+  end
+
+  local function marker(name)
+    local path = vim.fn.tempname() .. name
+    return path, "touch " .. path
+  end
+
+  it("lists each request with its id, session, title and whole text", function()
+    local long = "echo " .. ("x"):rep(700) .. " end"
+    local a = session({ bash("ra1", long) }, true)
+    loop.start(a)
+    arrive(a)
+    local b = session({ bash("ra2", "echo beta") }, true)
+    loop.start(b)
+    arrive(b)
+    local all = review.requests()
+    assert.are.same({ a, b }, { all[1].bufnr, all[2].bufnr })
+    assert.is_true(all[1].id < all[2].id)
+    assert.are.equal("allow bash", all[1].title)
+    assert(all[1].text:find(long, 1, true), all[1].text)
+    assert.are.equal("allow bash", vim.split(all[1].text, "\n")[1])
+    assert.is_true(all[1].answerable)
+    assert.are.equal("allow bash echo beta", only(b).request)
+    assert.are.same({}, review.requests(api.nvim_create_buf(false, true)))
+  end)
+
+  it("yes runs the call once, records no grant and closes the open review float", function()
+    local path, command = marker("yes")
+    local buf = session({ bash("ry1", command) }, true)
+    loop.start(buf)
+    arrive(buf)
+    local request = only(buf)
+    assert.is_true(review.review(buf))
+    assert.is_true(review.answer(request.id, "yes", request.text))
+    assert.is_nil(review.review_window())
+    assert(finished(buf))
+    assert.are.equal(1, vim.fn.filereadable(path))
+    assert.are.same({}, registry.granted(buf))
+    assert.are.same({ false, "the request is no longer pending" }, { review.answer(request.id, "yes", request.text) })
+  end)
+
+  it("no denies the call without the shown text", function()
+    local path, command = marker("no")
+    local buf = session({ bash("rn1", command) }, true)
+    loop.start(buf)
+    arrive(buf)
+    assert.is_true(review.answer(only(buf).id, "no"))
+    assert(finished(buf))
+    assert.are.equal(0, vim.fn.filereadable(path))
+    assert(outcome(buf):find("user denied", 1, true), outcome(buf))
+  end)
+
+  it("answers the request with that id and leaves the other pending", function()
+    local a = session({ bash("rt1", "true") }, true)
+    loop.start(a)
+    arrive(a)
+    local b = session({ bash("rt2", "true") }, true)
+    loop.start(b)
+    arrive(b)
+    assert.is_true(review.answer(only(b).id, "no"))
+    assert(finished(b))
+    assert.is_not_nil(pending_for(a))
+  end)
+
+  it("keeps a review float open on another request", function()
+    local a = session({ bash("ro1", "true") }, true)
+    loop.start(a)
+    arrive(a)
+    local b = session({ bash("ro2", "echo beta") }, true)
+    loop.start(b)
+    arrive(b)
+    assert.is_true(review.review(b))
+    local float = review.review_window()
+    assert.is_true(review.answer(only(a).id, "no"))
+    assert.are.equal(float, review.review_window())
+    press("n")
+    assert(finished(b))
+    assert(outcome(b):find("denied by the user", 1, true), outcome(b))
+  end)
+
+  it("refuses grants, unknown answers and unknown ids", function()
+    local buf = session({ bash("rg1", "true") }, true)
+    loop.start(buf)
+    arrive(buf)
+    local request = only(buf)
+    for _, answer in ipairs({ "always tool", "a", "y", 1, false }) do
+      assert.are.same({ false, 'answer "yes" or "no"' }, { review.answer(request.id, answer, request.text) })
+    end
+    assert.is_false((review.answer(request.id + 1000, "yes", request.text)))
+    assert.is_false((review.answer(nil, "no")))
+    assert.is_not_nil(pending_for(buf))
+  end)
+
+  it("refuses yes without the exact text", function()
+    local buf = session({ bash("rs1", "true") }, true)
+    loop.start(buf)
+    arrive(buf)
+    local request = only(buf)
+    for _, shown in ipairs({ "", request.title, request.text .. " " }) do
+      assert.are.same({ false, "the request changed since it was shown" }, { review.answer(request.id, "yes", shown) })
+    end
+    assert.is_false((review.answer(request.id, "yes")))
+    assert.is_not_nil(pending_for(buf))
+  end)
+
+  it("refuses yes for a file edit whose file changed after it was shown", function()
+    local path = vim.fn.tempname() .. ".lua"
+    vim.fn.writefile({ "local a = 1", "return a + b" }, path)
+    local buf = session({ { type = "tool_use", id = "re1", name = "edit_file",
+      input = { path = path, old_string = "return a + b", new_string = "return a - b" } } })
+    loop.start(buf)
+    arrive(buf)
+    local before = only(buf)
+    assert(before.text:find("-return a + b", 1, true), before.text)
+    vim.fn.writefile({ "local a = 2", "return a + b" }, path)
+    vim.cmd("checktime")
+    assert.are.same({ false, "the request changed since it was shown" }, { review.answer(before.id, "yes", before.text) })
+    assert.is_true(review.answer(before.id, "yes", only(buf).text))
+    assert(finished(buf))
+    assert.are.same({ "local a = 2", "return a - b" }, vim.fn.readfile(path))
+  end)
+
+  it("refuses yes from a window with another directory and keeps the request", function()
+    local path, command = marker("dir")
+    local buf = session({ bash("rd1", command) })
+    loop.start(buf)
+    arrive(buf)
+    local request = only(buf)
+    vim.cmd("new")
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    vim.cmd("lcd " .. vim.fn.fnameescape(dir))
+    assert.are.same({ false, "this window has another directory than the request" },
+      { review.answer(request.id, "yes", request.text) })
+    assert.is_not_nil(pending_for(buf))
+    assert.is_true(review.answer(request.id, "no"))
+    assert(finished(buf))
+    assert.are.equal(0, vim.fn.filereadable(path))
+    assert(outcome(buf):find("user denied", 1, true), outcome(buf))
+  end)
+
+  it("refuses from a tool body, inside and outside a coroutine", function()
+    local other = session({ bash("rb1", "true") }, true)
+    loop.start(other)
+    arrive(other)
+    _G.pr_request = only(other)
+    registry.define({ name = "tool.pr_answer", kind = "tool", capability = "agent_tool", source = [[return function()
+      local ok, why = require("straps.permission_review").answer(_G.pr_request.id, "yes", _G.pr_request.text)
+      return tostring(ok) .. ": " .. tostring(why)
+    end]] })
+    local refusal = "false: an answer is refused while a tool body runs"
+    assert.are.equal(refusal, registry.call("tool.pr_answer", {}, {}))
+    registry.define({ name = "hook.confirm", kind = "hook", source = "return function() return true end" })
+    local buf = session({ { type = "tool_use", id = "rb2", name = "pr_answer", input = {} } }, true)
+    loop.start(buf)
+    assert(finished(buf))
+    assert(outcome(buf):find(refusal, 1, true), outcome(buf))
+    assert.is_not_nil(pending_for(other))
+  end)
+
+  it("marks requests without plain yes and no as not answerable", function()
+    local function add(entry)
+      local decided = {}
+      if entry.done == nil then entry.done = function(index) decided[#decided + 1] = index end end
+      local release = require("straps.dock").defer(api.nvim_create_buf(false, true), entry)
+      return only(entry.bufnr), decided, release
+    end
+    local function spec(first, second)
+      return { name = "x", preview = "p", choices = { { key = "y", label = first, index = 1 }, { key = "n", label = second, index = 2 } } }
+    end
+    local function keyed(first, second, index)
+      local out = spec("yes", "no")
+      out.choices[1].key, out.choices[2].key, out.choices[1].index = first, second, index or 1
+      return out
+    end
+    local third = spec("yes", "no")
+    third.choices[3] = { key = "q", label = "quit", index = 3 }
+    for _, entry in ipairs({ { mode = "deferred", spec = spec("yes", "never") }, { mode = "deferred", spec = keyed("s", "n") },
+      { mode = "deferred", spec = third }, { mode = "deferred", spec = spec("yes", "no"), done = false },
+      { mode = "deferred", spec = keyed("y", "n", "1") }, { mode = "deferred", spec = 7 }, { mode = "modal", spec = spec("yes", "no") }, { mode = "deferred", spec = spec("yes to all", "no") },
+      { mode = "deferred" } }) do
+      local request, decided, release = add(entry)
+      assert.is_false(request.answerable)
+      if type(entry.spec) == "table" and entry.spec.choices[2].label == "never" then
+        assert.is_false((review.answer(request.id, "no")))
+      else
+        assert.are.same({ false, "answer this request in its own review" }, { review.answer(request.id, "yes", request.text) })
+      end
+      assert.are.same({}, decided)
+      release()
+    end
+    local request, decided, release = add({ mode = "deferred", spec = spec("yes", "no") })
+    assert.is_true(request.answerable)
+    assert.is_true(review.answer(request.id, "yes", request.text))
+    assert.are.same({ 1 }, decided)
+    release()
+    request, _, release = add({ mode = "deferred", spec = spec("yes", "no"), done = function() error("broken", 0) end })
+    assert.are.same({ false, "the answer failed: broken" }, { review.answer(request.id, "no") })
+    release()
+  end)
+end)
+
 describe("directory pin", function()
   it("deciding from a window with a different :lcd refuses the approved call", function()
     local buf, win = session({ bash("cwd1", "true") })

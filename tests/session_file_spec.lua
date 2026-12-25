@@ -625,6 +625,41 @@ it("list_sessions excludes before summary and prunes vanished cache entries unde
   straps.config.session_dir = savedir
 end)
 
+it("list_sessions limit reads only the most recent transcripts", function()
+  local savedir = straps.config.session_dir
+  local dir = vim.fn.tempname(); vim.fn.mkdir(dir, "p"); dir = assert(vim.uv.fs_realpath(dir))
+  straps.config.session_dir = dir
+  for i, mtime in ipairs({ 300, 700, 100, 600, 200 }) do
+    local path = dir .. "/chat" .. i .. ".straps"
+    vim.fn.writefile({ "%%[straps:user]%%", "prompt " .. i }, path)
+    assert(vim.uv.fs_utime(path, mtime, mtime))
+  end
+  vim.fn.writefile({ "x" }, dir .. "/.hidden.straps")
+  vim.fn.writefile({ "x" }, dir .. "/chat1.straps.meta")
+  state.clear_session_summary_cache()
+  local recent = state.list_sessions({ limit = 2 })
+  local read = state._session_summary_cache_stats().size
+  local excluded = state.list_sessions({ limit = 2, exclude = { [dir .. "/chat2.straps"] = true } })
+  local all = state.list_sessions()
+  local bufnr
+  state.clear_session_summary_cache()
+  with_ui(function(ui) bufnr = ui.resume_session() end)
+  local resumed = vim.api.nvim_buf_get_name(bufnr)
+  local read_by_resume = state._session_summary_cache_stats().size
+  straps.config.session_dir = savedir
+  local function names(list) return vim.tbl_map(function(s) return s.name end, list) end
+  assert(vim.deep_equal(recent, {
+    { path = dir .. "/chat2.straps", name = "chat2.straps", mtime = 700, summary = "prompt 2" },
+    { path = dir .. "/chat4.straps", name = "chat4.straps", mtime = 600, summary = "prompt 4" },
+  }), vim.inspect(recent))
+  assert(read == 2, "limit 2 read " .. read .. " transcripts")
+  assert(vim.deep_equal(names(excluded), { "chat4.straps", "chat1.straps" }), vim.inspect(names(excluded)))
+  assert(vim.deep_equal(names(all), { "chat2.straps", "chat4.straps", "chat1.straps", "chat5.straps", "chat3.straps" }),
+    vim.inspect(names(all)))
+  assert(resumed == dir .. "/chat2.straps", "resumed " .. resumed)
+  assert(read_by_resume <= 1, "resume read " .. read_by_resume .. " transcripts")
+end)
+
 -- ------------------------------------------- relative_time buckets
 it("relative_time buckets ages sensibly", function()
   with_ui(function(ui)

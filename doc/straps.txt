@@ -48,6 +48,7 @@ CONTENTS                              *straps-contents* *straps* *straps.nvim*
 	21. API for extension authors ....................... |straps-api|
 	     CSV and JSON sources ....................... |straps-tabular|
 	     Transcript decorators ................... |straps-decorators|
+	     Tool migrations ......................... |straps-migrations|
 	     Statusline and winbar ................... |straps-statusline|
 
 ==============================================================================
@@ -787,6 +788,8 @@ Session~
 	|:StrapsExport|           Save a session ZIP.
 	|:StrapsImport|           Open a copy of a session ZIP.
 	|:StrapsRename|           Give a session a durable title.
+	|:StrapsRestoreTranscripts|  Undo a tool migration of saved sessions.
+	|:StrapsMigrateTranscripts|  Apply tool migrations to a session.
 	|:StrapsCompact|          Shrink old tool blocks.
 	|:StrapsAgents|           Open the agent dashboard.
 	|:StrapsEgg|              Play an animation.
@@ -1013,6 +1016,57 @@ SESSION COMMANDS~
 			(pre-filled with the current title); an empty title
 			clears it.
 
+						*:StrapsRestoreTranscripts*
+:StrapsRestoreTranscripts [{backup}]
+			Put back the transcripts that a tool migration changed
+			(see |straps-migrations|). No argument opens a picker
+			over the backups. If work was done in a session
+			between two migrations, the folder is listed twice:
+			`NAME` holds the first text and `NAME/2` the text
+			with that work. If sessions changed since the chosen
+			migration, or a write was cut off, Straps asks first
+			and names the backups that hold later work. After
+			"Yes" it copies the present files to a new backup,
+			then replaces them. A session stays as it is and is
+			named if it is open here, has an active run, is
+			read-only or has a hard link. Damaged entries of a
+			backup's list are skipped and named, here and in
+			|:checkhealth|. Close the session in other Neovims
+			first: Straps does not ask them here.
+			Run the command before you go back to an older version
+			of a plugin. A restored session keeps its old tool
+			names from then on, also those that a later migration
+			changed, unless you run |:StrapsMigrateTranscripts|
+			on it, rename its file or delete the record in the
+			backups' parent folder.
+
+						*:StrapsMigrateTranscripts*
+:StrapsMigrateTranscripts[!] [{name}]
+			Give a session the new tool names of the registered
+			migrations (see |straps-migrations|), also if
+			|:StrapsRestoreTranscripts| put its old text back or
+			if it was used within the last day. No argument takes
+			the current session; an argument is a session basename
+			(completed from saved sessions) or a path. With !,
+			change all restored sessions, after a question that
+			gives their number.
+			Straps copies each file first, so that you can restore
+			it again. In a session that is open here it changes
+			the buffer, so |undo| works, and saves it together
+			with your unsaved text. A session stays as it is and
+			is named with the reason if a run or a context
+			operation is active in it, another Neovim has it open,
+			its file changed since it was loaded here, or a
+			migration cannot change it. If another Neovim does not
+			answer within five seconds, no session changes. If the result does not fit on one
+			line, |:messages| holds the full text.
+			After the command, later migrations and the
+			background pass include the session again, also if it
+			had nothing to change or a step waits because its old
+			tool is still defined. The session stays excluded if
+			it could not be changed, and from the steps that no
+			loaded plugin registers.
+
 							*:StrapsCompact*
 :StrapsCompact		Mechanically compact the current transcript — shrink
 			old tool_use/tool_result contents in place — and
@@ -1038,6 +1092,9 @@ SESSION COMMANDS~
 			animation. Both use the upper-right corner and may
 			cover text briefly. Neither resizes the window, takes
 			focus, or runs on session open. Tab completes names.
+			An extension can add names with
+			`require("straps.eggs").add(name, play)`; `play` takes
+			no arguments and may return a warning.
 
 PERMISSION COMMANDS~
 
@@ -1129,9 +1186,10 @@ CONFIGURATION COMMANDS~
 							*:StrapsProvider*
 :StrapsProvider		Pick the backend: anthropic, openai or llamacpp. On a
 			resolved session it sets b:straps_provider for that
-			session only; with no target it sets config `provider`
-			and persists the choice to
+			session only; with no target it saves the choice to
 			$XDG_CONFIG_HOME/straps/provider (|fn.provider_pref|).
+			When `provider` is set in setup{}, the choice lasts
+			for this Neovim only.
 			Run |:StrapsModel| after it to pick that provider's
 			model. A session keeps the
 			provider and model of its first successful request,
@@ -2315,7 +2373,10 @@ messages to `"parent"` run unprompted. Every other call is denied without a
 dialog, and so is a granted edit, delete or move that names a protected
 path (|hook.confirm|). `readonly = true` is the same as `allow = {}`,
 including those watch and messaging exceptions. `readonly` and `allow`
-together error.
+together error. A restricted child's tool list omits each tool these rules
+deny for every input: a read-only child is not offered `bash`, `fetch_url`
+or `eval_lua`. A child whose session redefines |fn.capability| keeps its
+whole list, because the rules then depend on that function.
 See |straps-auto|.
 
 A spawned child's opening task shows the parent's agent number. The
@@ -2450,8 +2511,10 @@ hook.on_run_start
 		When a run starts while other agents are running, appends one
 		user block naming them and pointing at the agents tool. Silent
 		for a solo session, silent when the same peer set was already
-		announced, and silent on a transcript with nothing else to
-		send. Redefine it to reword or disable the notice.
+		announced, silent on a transcript with nothing else to send,
+		and silent in a spawned session that holds no grants
+		(`readonly = true` or `allow = {}`). Redefine it to reword or
+		disable the notice.
 
 skill.multiplayer
 		The protocol the notice points at: re-read and reapply after a
@@ -2614,6 +2677,9 @@ Kept on disk~
   ID) and `<transcript>.tools.json` (tools the agent defined).
 - Context archives and retrieval grants under `.context-archive` in
   `session_dir`. Straps never deletes them automatically.
+- Backups of transcripts that a tool migration changed, and its record, in
+  `stdpath("data")/straps/migrations`. Straps never deletes the backups;
+  |:checkhealth| names their folder and size.
 - Keys and logins under `$XDG_CONFIG_HOME/straps/` (mode 600): the stored API
   keys, `openai_oauth.json` and `openai_codex.json`. Keep this directory out
   of a dotfiles repository; mode 600 does not stop `git add`.
@@ -2710,7 +2776,8 @@ which source the key fn returned a key from, the ChatGPT login's expiry for
 OpenAI, and problems: a stored key file accessible by group or other,
 unreadable or malformed, a dangling symlink, a non-file at the key path or a
 key file with an empty first line, a key that requests refuse, a bad ChatGPT
-login file; a missing llama.cpp key is info), a writable `session_dir`, the
+login file; a missing llama.cpp key is info), a writable `session_dir`, tool
+migrations and their backups (|straps-migrations|), the
 tree-sitter `straps` parser and its queries, the `.straps.lua` trust state,
 the loaded registry (entry counts, redefinitions, missing core entries), the
 active provider's model/effort pairing, and any runs still in flight. Every
@@ -2839,6 +2906,20 @@ StrapsFanout		A |straps-fanout| entry changed status.
 			the result's statuses of |straps-fanout|.
 			`tool.fanout` fires it, so redefining `tool.fanout`
 			silences it.
+						*StrapsCredentialsChanged*
+StrapsCredentialsChanged
+			|:StrapsLogin| stored a credential or
+			|:StrapsLogout| deleted one in this Neovim.
+			`data = { provider, action, kind }`: `action` is
+			"stored" or "deleted"; `kind` is "key", "chatgpt" or
+			"codex" for a stored credential and nil for a deleted
+			one. It fires once per command, after the
+			sign-out of any login the new credential replaces.
+			A token refresh, a direct `fn.api_key_store` call
+			and another Neovim fire nothing here. The
+			ChatGPT and Codex logins fire it from
+			`fn.openai_oauth_login` and `fn.openai_codex_login`,
+			so redefining one silences it for that login.
 
 |StrapsBlocked| and |StrapsUnblocked| come from the waits that the built-in
 permission and question prompts record through `straps.attention`;
@@ -2879,9 +2960,10 @@ Example: notify when an agent finishes, and a bufferline component: >lua
 17. THE REGISTRY					*straps-registry*
 
 The registry is the heart of the plugin. Every tool, hook and core function is
-an entry: a Lua source string, compiled on define, looked up by name at every
-call site. Names are namespaced `tool.<name>`, `hook.<name>`, `fn.<name>`,
-`skill.<name>`.
+an entry: a Lua source string, compiled on define (entries added with
+`registry.define_default` compile on first use, except `hook.guard.*`), looked
+up by name at every call site. Names are namespaced `tool.<name>`,
+`hook.<name>`, `fn.<name>`, `skill.<name>`.
 
 Scoping. `registry.define` targets the active scope, or the global registry
 when no scope is active. The agent's `registry_define` tool defaults to its
@@ -3151,8 +3233,8 @@ Each stage passes the gate as the direct call it stands for: a command as
 `bash` (with any stdin bytes in a `stdin` field), a buffer as `read_file`, a
 destination or tool source as itself, with |hook.confirm|, `hook.before_tool`
 and guards applied. Only tools offered to the session are reachable: a
-subagent's `tools` list, the spawn depth limit and the hidden `ask_user`
-apply. `hook.after_tool` does not run on pipeline stages. After-guards see a
+subagent's `tools` list, the spawn depth limit, the hidden `ask_user` and
+the tools a restricted child's rules deny for every input apply. `hook.after_tool` does not run on pipeline stages. After-guards see a
 command's raw stdout and stderr separately and a buffer's raw content.
 `command` and `buffer` refuse when the session resolves a redefined `bash` or
 `read_file`. When the destination may prompt and the field listing would clip
@@ -3268,11 +3350,19 @@ hook.confirm(name, input, ctx, call_id?) -> allowed, reason, source
 		deletion is not undo-reversible. No grant covers a
 		protected path: a write, delete or move destination
 		under `stdpath("config")`, the credential directory,
-		the trust store, the session tool store,
+		the trust stores of straps, straps-org and Neovim (|:trust|),
+		the session tool store,
 		`stdpath("data")/site`, a `.git` or
 		`.jj` directory, or named `.straps.lua`, `.nvim.lua`,
 		`.nvimrc`, `.exrc` or `.envrc` always prompts Yes / No,
-		and a restricted child is refused it. bulk_replace,
+		and a restricted child is refused it. A protected file
+		that is a symlink is covered when the call reaches it
+		through that link. A call that names the target of a
+		link inside a protected directory is not covered, and
+		neither is a hard link.
+		A path that cannot be resolved, for example one with a
+		link loop, counts as protected.
+		bulk_replace,
 		language-server edits and the source of a move are not
 		checked; SECURITY.md lists the limits. registry_define also
 		offers no "Always this tool" option and ignores tool-name
@@ -3376,8 +3466,9 @@ hook.after_write(path, ctx) -> string|nil
 						*hook.on_run_start*
 hook.on_run_start(ctx)
 		Called when a run starts. Posts the multiplayer notice when
-		other agents are running (see |straps-multiplayer|) and does
-		nothing otherwise. Redefine it for setup or notifications.
+		other agents are running (see |straps-multiplayer|), except in
+		a spawned session that holds no grants, and does nothing
+		otherwise. Redefine it for setup or notifications.
 
 						*hook.on_run_end*
 hook.on_run_end(ctx, reason)
@@ -3456,12 +3547,35 @@ hook.before_batch(calls, ctx)
 						*hook.after_tool*
 hook.before_tool(name, input, ctx)
 hook.after_tool(name, input, result, ok, ctx) -> result?
-		Optional seams around each tool call (not registered by
-		default). before_tool runs after confirm. Both are fanned out
-		(|straps-hooks-fanout|): before_tool broadcasts to every
+		Optional seams around each tool call. Neither base entry is
+		registered by default; |hook.after_tool.skill_pointers| is a
+		builtin subscriber. before_tool runs after confirm. Both are
+		fanned out (|straps-hooks-fanout|): before_tool broadcasts to
+		every
 		`hook.before_tool.<suffix>`; after_tool FOLDS — each
 		`hook.after_tool.<suffix>` receives the current result and any
 		non-nil return replaces it for the next subscriber.
+
+					*hook.after_tool.skill_pointers*
+						*fn.skill_pointers*
+hook.after_tool.skill_pointers(name, input, result, ok, ctx) -> result?
+		Builtin subscriber: on the first tool call in a session that
+		matches a rule, append one line to the result naming a skill
+		and its load trigger. `fn.skill_pointers()` returns the rules:
+		each `{ skill = "skill.<name>", match = function(name, input,
+		result, ok) }`. The defaults name `skill.running_checks` on a
+		first `run_in_terminal` or `run_quickfix`,
+		`skill.choosing_edit_tools` on an `edit_file` or `patch_file`
+		that raised, `skill.inspecting_editor` on the first
+		`eval_lua`, `skill.writing_skills` on a skill definition or a
+		`SKILL.md` write, and `skill.editing_neovim_config` on a
+		`read_file` under `stdpath("config")`. One line per call: a
+		call that matches two rules names the first. Each skill is
+		named once per session and not after the session loaded it;
+		a fork or a resumed session starts again. Nothing is added
+		when the session's tool list omits `skill` or `tool.skill` is
+		not registered. Redefine `fn.skill_pointers` to change the
+		rules.
 
 						*hook.on_file_result*
 hook.on_file_result(name, files, ctx)
@@ -3755,7 +3869,11 @@ fn.list_models(provider?, on_done?) -> entries
 			the Codex catalog, marks entries `reasoning` and
 			copies `supported_reasoning_levels` as effort strings.
 						*fn.build_tools*
-fn.build_tools() -> tools	Map every tool.* entry to an API tool def.
+fn.build_tools() -> tools	Map every tool.* entry the session is offered
+				to an API tool def. A spawned session's
+				`tools` list, the spawn depth limit, its
+				grants and its parent (no `ask_user`) remove
+				entries (|straps-subagents|).
 						*fn.capability*
 fn.capability(name, input) -> category
 				Classify a tool call into a permission
@@ -3984,7 +4102,11 @@ fn.enclosing_symbols(target, lines) -> map | nil, reason
 		buffer is not loaded, the path is unreadable or larger than
 		1 MiB, or the file has no filetype, no tree-sitter parser, or
 		fails to parse. `grep` annotates matches with it, and
-		`read_findings` reads the ranges it returns.
+		`read_findings` reads the ranges it returns. A `grep` result
+		with two or more annotated matches ends with a line that names
+		`read_findings`, when the findings list was set and the
+		session is offered that tool. A result over
+		`max_tool_result_bytes` loses the line when the loop cuts it.
 
 fn.starts_segment(name, input) -> boolean		*fn.starts_segment*
 		True makes this call start a new batch segment, so the calls
@@ -4122,6 +4244,27 @@ These Lua modules serve plugins that build on Straps. Registry entries
 (|straps-registry|), hooks (|straps-hooks|) and events (|straps-events|) are
 the other extension points.
 
+						*straps-provider-selection*
+PROVIDER AND MODEL SELECTION~
+
+`require('straps.ui').set_provider(name, opts)` makes `name` the provider for
+sessions that have none of their own, as a global |:StrapsProvider| pick does.
+An unknown name is reported and changes nothing. With `opts.quiet`, a saved
+choice shows no message; one that lasts for this Neovim only still does.
+
+`require('straps.ui').login(args, { on_stored = fn })` runs
+|:StrapsLogin| with the list `args`. `fn()` runs once if that login stores a
+credential, before |StrapsCredentialsChanged|. A ChatGPT or Codex login runs
+it before it signs out of the login it replaces, and also when a pasted
+redirect URL completes it. `fn` does not run for a login that is cancelled,
+fails or is replaced by another one. An error in `fn` is reported and does
+not undo the login. When `args` is `{ 'openai', url }`, `on_stored` is
+ignored; the callback of the login that `url` completes runs.
+
+`require('straps.ui').pick_model({ provider = name, on_picked = fn })` opens
+the |:StrapsModel| picker for that provider's global model, also from a
+session. `fn(id)` runs after a pick, and not after a cancel.
+
 							*straps-model-request*
 ONE REQUEST WITHOUT TOOLS OR HISTORY~
 
@@ -4257,6 +4400,140 @@ Folds include the available `width` in columns. Call `handle:redraw()`
 outside callbacks to rerun the current decorators on the original chunks for
 one header. It returns `true` on success, or `false` when the handle is
 stale, the call recurses or the update fails.
+
+							*straps-migrations*
+TOOL MIGRATIONS~
+
+A plugin that renames a tool or changes its parameters can move saved
+sessions to the new form. Register a step while the plugin loads: >lua
+    require('straps.migrations').register({
+      id = 'my-plugin/tools-1',
+      tools = {
+        old_read = { to = 'new_read' },
+        old_edit = { to = 'new_edit', input = function(input)
+          if input.text then input.content, input.text = input.text, nil end
+          return input
+        end },
+      },
+      paragraphs = { { old = 'Old prompt text.', new = 'New prompt text.' } },
+    })
+<
+- `id`: a fixed name. Use a new one for each later step. An id that another
+  file registered is an error.
+- `tools`: old tool name to the new name `to` and an optional `input`
+  function. The function gets the decoded input of a saved call and returns
+  the new input, or nil to keep it. To change only parameters, set `to` to
+  the same name. Then the function must return an input that is already in
+  the new form unchanged: Straps runs it again on its own result and refuses
+  the session if it changes that. You cannot register a tool of Straps
+  itself. If the step is registered before `setup()`, `setup()` refuses it
+  with a message.
+- `paragraphs`: whole paragraphs of the system text, with the exact old and
+  new text. Blank lines around a text do not count. List every released
+  version. The text after the line `# Project instructions` can be the
+  user's. There, Straps changes at most one paragraph: the last one that
+  begins with the first line of a listed text, if it is an old text and no
+  such line stands before `# Project instructions`. Begin the section with a
+  heading and keep that heading, so that Straps can tell the section from a
+  quote. Do not list a text that begins with a bare heading that the user's
+  instructions can end with. If the plugin's section is missing, Straps
+  cannot tell them apart and changes an exact quote of an old text. In all
+  other cases the text stays, and the list of names tells the model.
+
+Steps run in the order of registration, so a tool can be renamed twice. A step
+that renames a tool waits while a tool with the old name is defined; other
+steps go on. Stop defining the old tool in the same version that registers
+the step. If a later step, or a step of another plugin that was registered
+first, changes the result again, the session stays and |:checkhealth| names
+the step.
+
+Straps changes the calls of these tools and adds a list of the old and new
+names to the system text. It leaves your messages, the agent's text, tool
+results, your draft and archived context as they are. Tool names inside the
+inputs of other tools, such as `spawn`, stay too. If `input` returns a new
+input, Straps writes the whole input again. A call stays as it is, with its
+old name, if that would lose digits of a number or a repeated key, or if the
+input holds `NaN` or `Infinity`. A message
+gives the number of such calls. A session or call that keeps an old name names
+a tool that is no longer in the tool list, and Straps has not tested whether
+each provider accepts that.
+
+Opening a session does not change it. A session changes when you start a run
+in it. Straps copies the file, changes the session and saves it before the
+first request. Other saved sessions change in the background
+after a start with a UI. That pass leaves out sessions used within the last
+day and sessions that are open in this or another Neovim. If another Neovim
+does not answer within five seconds, the pass waits for the next start. A
+program that listens on a socket with `nvim` in its name in the same folder
+and never answers has the same effect; |:checkhealth| names the address. The
+pass needs the system calls `flock` and `alarm`. Without them it does not
+start, and |:checkhealth| says so. Straps
+cannot see a Neovim that listens on an address of its own; if it has a changed
+session open, it refuses to save it and names the conflict. There, `:e!` loads
+the changed session and `:w!` writes the old text back. If another program
+writes a session at the moment when Straps replaces the file, that text is
+lost.
+
+To change one session at once, or a session that you restored, use
+|:StrapsMigrateTranscripts|.
+
+Straps copies each session before the change (|:StrapsRestoreTranscripts|). A
+session that cannot be changed keeps its text, runs as before, and is named
+once. |:checkhealth| lists the sessions that the background pass could not
+change. Such sessions hold bytes that are not UTF-8, Windows line endings, a
+byte order mark or a session tool with an old name. The background pass also
+leaves files that are read-only, have a hard link or stand in a read-only
+folder, and all files while less than 64 MB of the disk are free.
+`:checkhealth` also names your `.straps.lua`, your global file, skills and
+session tools that use an old name. Straps does not change those.
+
+							*straps-api-permission*
+SHOWING AND ANSWERING PERMISSION REQUESTS~
+
+A plugin can show pending requests in its own buffer and pass on the user's
+answer. Call `answer()` only for a key press or click by the user. Show the
+session and the whole `text` first. For a request too long to show, open the review float
+with `require('straps.permission_review').review_or_notify(bufnr)`. >lua
+    local review = require('straps.permission_review')
+    local request = review.requests(bufnr)[1]
+    local ok, reason = review.answer(request.id, 'yes', request.text)
+<
+`requests(bufnr)` returns that session's pending requests, oldest first, and
+without {bufnr} those of every session. Each has:
+- `id`: names this request only. Straps never reuses it in this Neovim.
+- `bufnr`: the session that waits.
+- `title` and `request`: one line each. `request` includes the target.
+- `text`: the title, which names the tool, then the lines of the review float,
+  with control characters escaped. For a file edit it holds the diff when the
+  current window has the request's directory. The cuts described under
+  |straps-permission-review| apply, and a diff stops after 200 rows.
+- `answerable`: false for a request that `answer()` cannot settle.
+
+For a file edit, each call to `requests()` computes the diff, which takes tens
+of milliseconds or more in a file of 10,000 lines. Call it when a request
+arrives or changes, and keep the result between redraws.
+
+`answer(id, 'yes', text)` allows the call once. `answer(id, 'no')` denies it.
+Neither records a grant; the "always" choices stay in the review float.
+`true` means that Straps took the answer. The gate checks the directory, the
+tool's definition and cancellation again when the run resumes, and can still
+refuse the call. After a 'no' from another directory the agent reads
+"execution directory changed" as the reason. `false, reason` leaves the
+request pending, except after an error in the request itself, when:
+- the request was decided or cancelled;
+- `text` differs from the request as it is now, for example because a line
+  that the diff shows has changed. A change elsewhere in the file is not
+  detected, as in the review float;
+- the current window has another directory than the request, which would make
+  the gate refuse the approved call ('no' works from any directory);
+- the request has no plain yes and no, or waits in modal mode. Provider
+  disclosures of `spawn`, session tool restores, model requests and image
+  shares are of this kind;
+- the call comes from a |lua-loop-callbacks| context;
+- a tool body is running.
+
+These checks catch mistakes. They do not contain Lua code that an agent runs
+in this Neovim, which can reach the review by other means.
 
 							*straps-api-delivery*
 DELIVERING MESSAGES FROM OUTSIDE THE EDITOR~

@@ -123,6 +123,8 @@ local function pretty_json(v, ind)
   return "{\n" .. table.concat(parts, ",\n") .. "\n" .. ind .. "}"
 end
 
+M.pretty_json = pretty_json
+
 local function pack(...)
   return { n = select("#", ...), ... }
 end
@@ -1647,6 +1649,7 @@ function M.start(bufnr, opts)
     vim.notify("straps: nothing to send — " .. unsendable, vim.log.levels.WARN)
     return
   end
+  require("straps.migrations").check(bufnr)
   -- Every session owns its scope (so no peer can create one under itself),
   -- and the guard chain is frozen before anything registry-resolved runs.
   registry.ensure_scope(bufnr)

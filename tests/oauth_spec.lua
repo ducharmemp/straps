@@ -1331,3 +1331,87 @@ it("callback server: a later host without the address skips that host", function
   local r = http.get("127.0.0.1", srv.port, "/auth/callback?code=c&state=S1")
   assert(r.status == 200 and #calls == 1, r.data)
 end)
+
+local credential_events = dofile(root .. "/tests/helpers/credential_events.lua")
+
+it("StrapsCredentialsChanged fires once for a completed ChatGPT login, and not for a failed one or a refresh", function()
+  store(false)
+  local function login(mode)
+    set_mode(mode)
+    local _, q = login_url()
+    return credential_events(function()
+      complete("http://127.0.0.1:1455/auth/callback?code=c&client_id=cid&state=" .. q.state)
+    end)
+  end
+  assert.are.same({}, login("fail"))
+  assert.are.same({ { provider = "openai", action = "stored", kind = "chatgpt" } }, login("ok"))
+  store(cred_fixture({ expires = oauth.now_ms() + 1000 }))
+  local before = post_count()
+  assert.are.same({}, credential_events(function() assert(refresh_sync()) end))
+  assert.are.equal(before + 1, post_count())
+  store(false)
+end)
+
+for _, refuses in ipairs({ false, true }) do
+  it("StrapsCredentialsChanged and on_stored run once when an OpenAI key replaces a ChatGPT login, sign-out refused = " .. tostring(refuses), function()
+    store(cred_fixture())
+    local real = registry.get("fn.openai_oauth_logout")
+    if refuses then
+      registry.define({ name = real.name, kind = "fn", doc = "test", source = "return function(cb) cb('refused') end" })
+    end
+    local calls = 0
+    local input, notify = vim.fn.inputsecret, vim.notify
+    vim.fn.inputsecret = function() return "sk-event" end
+    local seen
+    local ok, err = pcall(function()
+      seen = credential_events(function()
+        local said = false
+        vim.notify = function() said = true end
+        require("straps.ui").login({ "openai", "key" }, { on_stored = function() calls = calls + 1 end })
+        assert(vim.wait(5000, function() return said end, 10))
+      end)
+    end)
+    vim.fn.inputsecret, vim.notify = input, notify
+    registry.define({ name = real.name, kind = real.kind, doc = real.doc, source = real.source })
+    assert(ok, tostring(err))
+    assert.are.same({ { provider = "openai", action = "stored", kind = "key" } }, seen)
+    assert.are.equal(1, calls)
+    registry.call("fn.api_key_store", "openai", false)
+    store(false)
+  end)
+end
+
+it("StrapsCredentialsChanged fires once when :StrapsLogout deletes only a ChatGPT login", function()
+  store(cred_fixture())
+  local notify, seen, said = vim.notify, nil, false
+  vim.notify = function() said = true end
+  local ok, err = pcall(function()
+    seen = credential_events(function()
+      require("straps.ui").logout({ "openai" })
+      assert(vim.wait(5000, function() return said end, 10))
+    end)
+  end)
+  vim.notify = notify
+  assert(ok, tostring(err))
+  assert.are.same({ { provider = "openai", action = "deleted" } }, seen)
+end)
+
+it("a ChatGPT login runs on_stored once, before it waits for the Codex sign-out", function()
+  store(false)
+  set_mode("ok")
+  local real = registry.get("fn.openai_codex_logout")
+  registry.define({ name = real.name, kind = "fn", doc = "test", source = "return function(cb) _G.finish_sign_out = cb end" })
+  local calls, done = 0, false
+  local _, q = login_url()
+  oauth.pending_login.on_stored = function() calls = calls + 1 end
+  registry.call("fn.openai_oauth_login", { callback_url = "http://127.0.0.1:1455/auth/callback?code=c&client_id=cid&state=" .. q.state,
+    on_done = function() done = true end })
+  local waiting = vim.wait(20000, function() return _G.finish_sign_out ~= nil end, 10)
+  local before, finished = calls, done
+  if waiting then _G.finish_sign_out(nil) end
+  _G.finish_sign_out = nil
+  registry.define({ name = real.name, kind = real.kind, doc = real.doc, source = real.source })
+  store(false)
+  assert.is_true(waiting)
+  assert.are.same({ 1, false, 1, true }, { before, finished, calls, done })
+end)

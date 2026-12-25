@@ -5,7 +5,8 @@
 -- shadowing (cache order); parent-chain resolution; define_default staying
 -- global; BufWipeout dropping a scope; registry_define defaulting to session
 -- scope (and scope="global" opting out); build_tools honoring the child tool
--- filter and hiding spawn at the depth limit; per-buffer max_turns; a full
+-- filter, hiding spawn at the depth limit and hiding what a gated child's gate
+-- refuses (registry.child_can_call); per-buffer max_turns; a full
 -- spawn round trip through the loop; the readonly child confirm; the spawn
 -- depth guard; fn.spawn_depth_limit's clamp; a three-level spawn tree under
 -- max_spawn_depth = 2; and the grant ceiling a gated child imposes on its own
@@ -1019,6 +1020,114 @@ it("build_tools hides spawn from a gated child that was not granted spawn", func
     registry.set_active_scope(prev)
     assert(ok, err)
   end)
+end)
+
+local function gated_session()
+  local buf = vim.api.nvim_create_buf(true, false)
+  registry.ensure_scope(buf)
+  registry.grant(buf, "spawn:gated")
+  return buf
+end
+
+local function offered(buf)
+  local prev = registry.set_active_scope(buf)
+  local ok, tools = pcall(registry.call, "fn.build_tools")
+  registry.set_active_scope(prev)
+  assert(ok, tools)
+  local names = {}
+  for _, t in ipairs(tools) do names[t.name] = true end
+  return names
+end
+
+it("build_tools hides from a readonly child the tools its gate refuses for every input", function()
+  local buf = gated_session()
+  registry.define({ name = "tool.scope_session_tool", kind = "tool", capability = "lua", doc = "t", input_schema = { type = "object" },
+    source = "return function() return 'x' end" }, { scope = buf })
+  local names = offered(buf)
+  for _, name in ipairs({ "bash", "fetch_url", "eval_lua", "write_file", "edit_file", "run_in_terminal", "scope_session_tool" }) do
+    assert(not names[name], name .. " must not be offered to a readonly child")
+    assert(registry.child_permission(name, {}, { bufnr = buf }) == false, name .. " must also be refused by the gate")
+  end
+  for _, name in ipairs({ "read_file", "grep", "watch_agent", "unwatch_agent", "send_message", "registry_define", "code_action",
+    "fix_diagnostic", "undo_edit", "transcript_excise", "pipe", "capture", "skill" }) do
+    assert(names[name], name .. " must stay offered to a readonly child")
+  end
+end)
+
+it("build_tools offers a gated child the tools its grants cover", function()
+  local buf = gated_session()
+  registry.grant(buf, "cap:exec")
+  local names = offered(buf)
+  assert(names.bash and names.run_in_terminal, "cap:exec must keep the exec tools")
+  assert(not names.fetch_url and not names.write_file, "cap:exec must not keep net or edit tools")
+  registry.grant(buf, registry.tool_grant_key("fetch_url"))
+  assert(offered(buf).fetch_url, "a tool-name grant must keep that tool")
+end)
+
+it("build_tools leaves an ungated session's tool list whole", function()
+  local buf = vim.api.nvim_create_buf(true, false)
+  registry.ensure_scope(buf)
+  registry.grant(buf, "cap:edit")
+  local names = offered(buf)
+  assert(names.bash and names.fetch_url and names.eval_lua and names.write_file, "an ungated session keeps every tool")
+  assert(registry.child_can_call(buf, "bash") == true, "a session grant without the spawn gate hides nothing")
+end)
+
+it("build_tools keeps every tool for a gated child when fn.capability is redefined", function()
+  local buf = gated_session()
+  local stock = registry.get("fn.capability")
+  registry.define({ name = "fn.capability", kind = "fn", doc = stock.doc, source = stock.source }, { scope = buf })
+  local tools = offered(buf)
+  for _, name in ipairs({ "bash", "write_file", "eval_lua", "fetch_url" }) do
+    assert(tools[name], "a redefined fn.capability can classify by input, so " .. name .. " must stay offered")
+  end
+end)
+
+it("child_can_call resolves a session-scoped shadow and its grant key without an active scope", function()
+  local buf = gated_session()
+  registry.define({ name = "tool.scope_shadowed", kind = "tool", capability = "lua", doc = "t", input_schema = { type = "object" },
+    source = "return function() return 'x' end" }, { scope = buf })
+  assert(registry.active_scope() == nil, "fixture must run without an active scope")
+  assert(registry.child_can_call(buf, "scope_shadowed") == false, "an ungranted session tool is refused")
+  local prev = registry.set_active_scope(buf)
+  local key = registry.tool_grant_key("scope_shadowed")
+  registry.set_active_scope(prev)
+  assert(key:find("@" .. buf, 1, true), "fixture: the grant key must name the session scope, got " .. key)
+  registry.grant(buf, key)
+  assert(registry.child_can_call(buf, "scope_shadowed") == true, "the tool-name grant covers the shadow")
+  assert(registry.active_scope() == nil, "child_can_call must restore the active scope")
+  assert(registry.child_can_call(nil, "bash") == true, "a nil session is not gated")
+  assert(registry.child_can_call(buf, "no_such_tool") == true, "an unregistered name is left to the gate")
+end)
+
+it("child_can_call judges a session's shadow of a global tool, not the global entry", function()
+  local buf, other = gated_session(), gated_session()
+  assert(registry.get("tool.undo_edit").capability_resolver, "fixture: the global undo_edit must have a resolver")
+  registry.define({ name = "tool.undo_edit", kind = "tool", capability = "lua", doc = "t", input_schema = { type = "object" },
+    source = "return function() return 'x' end" }, { scope = buf })
+  assert(registry.child_can_call(buf, "undo_edit") == false, "the shadow's category is not granted")
+  assert(registry.child_permission("undo_edit", { history = true }, { bufnr = buf }) == false, "the gate refuses the shadow")
+  assert(registry.child_can_call(other, "undo_edit") == true, "another session still resolves the global undo_edit")
+end)
+
+it("child_can_call agrees with child_permission for every registered tool in a readonly child", function()
+  local buf = gated_session()
+  local inputs = { {}, { to = "parent" }, { index = 1 }, { kind = "skill", name = "skill.x", source = "x", doc = "d" } }
+  local hidden = {}
+  for _, full in ipairs(registry.names("tool")) do
+    local name = full:gsub("^tool%.", "")
+    local allowed_once = false
+    for _, input in ipairs(inputs) do
+      if registry.child_permission(name, input, { bufnr = buf }) ~= false then allowed_once = true end
+    end
+    if registry.child_can_call(buf, name) == false then
+      hidden[name] = true
+      assert(not allowed_once, name .. " is hidden but the gate allows it for one of the inputs")
+    elseif not registry.get(full).capability_resolver then
+      assert(allowed_once, name .. " is offered but the gate refuses every input tried")
+    end
+  end
+  assert(hidden.bash and hidden.write_file, "the readonly child must have hidden tools: " .. vim.inspect(vim.tbl_keys(hidden)))
 end)
 
 it("two concurrent runs keep their session scopes isolated", function()

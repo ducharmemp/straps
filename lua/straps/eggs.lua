@@ -1,6 +1,6 @@
 local M = {}
 local api = vim.api
-local active = {}
+local active, added = {}, {}
 local ns = api.nvim_create_namespace("straps_eggs")
 local poses = {
   { "▟██▙        ╭────╮        ▟██▙", "            │ ◌  │", "     ╶━━━━━━┥    ┝━━━━━━╴", "            ╰────╯" },
@@ -96,11 +96,23 @@ local function draw(win, play, frame, row, col)
   return true
 end
 
+function M.add(name, play)
+  added[name] = play
+end
+
+function M.names()
+  local names = { "firefly", "exoskeleton" }
+  vim.list_extend(names, vim.tbl_keys(added))
+  table.sort(names)
+  return names
+end
+
 function M.play(kind)
   local firefly = kind == "firefly"
-  if not firefly and kind ~= "exoskeleton" then return "usage: :StrapsEgg firefly|exoskeleton" end
+  if not vim.tbl_contains(M.names(), kind) then return "usage: :StrapsEgg " .. table.concat(M.names(), "|") end
   local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
   if vim.b[buf].straps_session ~= true then return ":StrapsEgg requires a session window" end
+  if added[kind] then return added[kind]() end
   if active[win] then clear(win, active[win]) end
   local needed = width
   if not firefly then

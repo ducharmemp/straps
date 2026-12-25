@@ -603,6 +603,7 @@ function M.setup(opts)
   require("straps.ui").setup()
   require("straps.ratchet").setup()
   require("straps.since_you_left").setup(M.config.render)
+  require("straps.migrations").schedule()
   return M
 end
 

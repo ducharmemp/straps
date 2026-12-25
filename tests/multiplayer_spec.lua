@@ -7,7 +7,8 @@
 -- auto-allow through fn.readonly_policy and hook.confirm, and its membership
 -- in the loop's parallel-readonly set; the default hook.on_run_start notice
 -- (fires with a running peer, silent when alone, silent on an unsendable
--- transcript, announced once per peer set); and skill.multiplayer being
+-- transcript, silent in a spawned session without grants, announced once per
+-- peer set); and skill.multiplayer being
 -- registered, listed in the prompt's skills layer, and loadable.
 
 local here = debug.getinfo(1, "S").source:sub(2)
@@ -270,6 +271,39 @@ it("on_run_start is silent when no other agent is running", function()
   end)
   assert(transcript(me) == before, "a solo session's transcript must be untouched")
   assert(idle, "idle peer kept alive for the assertion above")
+end)
+
+it("on_run_start is silent in a spawned session that holds no grants", function()
+  local me = session_with_prompt()
+  registry.grant(me, "spawn:gated")
+  local peer = state.new_session()
+  local before = transcript(me)
+  with_running({ peer }, function()
+    registry.call("hook.on_run_start", { bufnr = me })
+  end)
+  assert(transcript(me) == before, "a session that cannot write must get no multiplayer notice")
+end)
+
+it("on_run_start announces a peer to a spawned session that holds the edit grant", function()
+  local me = session_with_prompt()
+  registry.grant(me, "spawn:gated")
+  registry.grant(me, "cap:edit")
+  local peer = state.new_session()
+  with_running({ peer }, function()
+    registry.call("hook.on_run_start", { bufnr = me })
+  end)
+  assert(transcript(me):find("Multiplayer: 1 other agent", 1, true), "a spawned session that can edit must get the notice")
+end)
+
+it("on_run_start announces a peer to a spawned session that holds only the exec grant", function()
+  local me = session_with_prompt()
+  registry.grant(me, "spawn:gated")
+  registry.grant(me, "cap:exec")
+  local peer = state.new_session()
+  with_running({ peer }, function()
+    registry.call("hook.on_run_start", { bufnr = me })
+  end)
+  assert(transcript(me):find("Multiplayer: 1 other agent", 1, true), "a spawned session with any grant must get the notice")
 end)
 
 it("on_run_start never makes an unsendable transcript sendable", function()

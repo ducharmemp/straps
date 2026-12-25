@@ -827,3 +827,45 @@ it("the Codex callback server listens on ::1 when the host has it and answers a 
   if not has6 then pending("::1 cannot be bound on this host; only 127.0.0.1 was exercised") end
 end)
 
+local credential_events = dofile(root .. "/tests/helpers/credential_events.lua")
+
+it("StrapsCredentialsChanged fires once for a Codex login, also when the ChatGPT sign-out after it fails", function()
+  local want = { { provider = "openai", action = "stored", kind = "codex" } }
+  for _, fails in ipairs({ false, true }) do
+    clear_all()
+    local real = registry.get("fn.openai_oauth_logout")
+    if fails then
+      registry.define({ name = real.name, kind = "fn", doc = "test", source = "return function(cb) cb('refused') end" })
+    end
+    local _, q = codex_login_url()
+    local failure
+    local seen = credential_events(function() failure = codex_complete(callback_for(q)) end)
+    registry.define({ name = real.name, kind = real.kind, doc = real.doc, source = real.source })
+    assert.are.equal(fails, failure ~= nil)
+    assert.are.same(want, seen)
+  end
+  clear_all()
+end)
+
+it("ui.login's on_stored runs for the Codex login it started, and not for one that replaced it", function()
+  clear_all()
+  local ui, calls = require("straps.ui"), 0
+  local open, notify, serve = vim.ui.open, vim.notify, oauth.callback_server
+  vim.ui.open, vim.notify = function() return {} end, function() end
+  oauth.callback_server = function() return { close = function() end } end
+  local function start(opts)
+    ui.login({ "openai", "codex" }, opts)
+    return { state = oauth.pending_codex_login.state }
+  end
+  local ok, err = pcall(function()
+    local on_stored = { on_stored = function() calls = calls + 1 end }
+    assert(codex_complete(callback_for(start(on_stored))) == nil)
+    assert.are.equal(1, calls)
+    start(on_stored)
+    assert(codex_complete(callback_for(start())) == nil)
+    assert.are.equal(1, calls)
+  end)
+  vim.ui.open, vim.notify, oauth.callback_server = open, notify, serve
+  clear_all()
+  assert(ok, tostring(err))
+end)

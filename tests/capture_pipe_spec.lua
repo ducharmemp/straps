@@ -340,6 +340,16 @@ describe("stage authority", function()
 end)
 
 describe("inputs", function()
+  it("refuses a stage tool that a readonly child's gate never allows", function()
+    local buf, ctx = session()
+    local ok, out = call("pipe", { command = "printf x", to = "bash", field = "command" }, ctx)
+    assert.falsy(tostring(out):find("no tool named bash is offered to this session", 1, true))
+    registry.grant(buf, "spawn:gated")
+    ok, out = call("pipe", { command = "printf x", to = "bash", field = "command" }, ctx)
+    assert.is_false(ok)
+    assert.truthy(out:find("no tool named bash is offered to this session", 1, true), out)
+  end)
+
   it("refuses tools the session is not offered", function()
     local buf, ctx = session()
     vim.b[buf].straps_tool_filter = { "capture", "pipe", "cp_collect" }

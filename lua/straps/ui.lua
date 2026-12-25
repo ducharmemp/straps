@@ -1164,7 +1164,7 @@ end
 function M.resume_session(path, split_cmd, opts)
   local state = require("straps.state")
   if not path then
-    local sessions = state.list_sessions()
+    local sessions = state.list_sessions({ limit = 1 })
     if not sessions[1] then
       vim.notify("straps: no saved sessions; opened a new session", vim.log.levels.WARN)
       return M.open_session(split_cmd)
@@ -2212,13 +2212,15 @@ end
 local unpersisted_picks = {}
 local open_model_picker
 
-function M.pick_model()
+function M.pick_model(opts)
+  opts = opts or {}
   local ok, straps = pcall(require, "straps")
   if not ok or type(straps) ~= "table" then
     return notify_err("straps: config not available (call require('straps').setup() first)")
   end
-  local target = session_target_buf()
-  local provider = effective_provider(straps, target)
+  local target = nil
+  if not opts.provider then target = session_target_buf() end
+  local provider = opts.provider or effective_provider(straps, target)
   if not require("straps.provider").is_provider(provider) then
     return notify_err("straps: unknown provider " .. tostring(provider)
       .. "; run :StrapsProvider to pick one of: "
@@ -2231,7 +2233,7 @@ function M.pick_model()
       return
     end
     settled = true
-    open_model_picker(straps, target, provider, slot, live, err)
+    open_model_picker(straps, target, provider, slot, live, err, opts.on_picked)
   end
   local res = vim.F.pack_len(pcall(require("straps.registry").try_call, "fn.list_models", provider, open))
   if not res[1] then
@@ -2245,7 +2247,7 @@ function M.pick_model()
   end
 end
 
-open_model_picker = function(straps, target, provider, slot, live, err)
+open_model_picker = function(straps, target, provider, slot, live, err, on_picked)
   local models_key = slot.models_key
   local static_list = type(straps.config[models_key]) == "table" and straps.config[models_key] or {}
   if type(live) ~= "table" then
@@ -2266,7 +2268,7 @@ open_model_picker = function(straps, target, provider, slot, live, err)
   -- offline.
   straps.config[models_key] = models
 
-  local current_model = effective_model(straps, target)
+  local current_model = effective_model(straps, target, provider)
   M.pick(models, {
     prompt = "straps: select " .. provider .. " model" .. (target and " (this session)" or " (global)"),
     format_item = function(m)
@@ -2312,6 +2314,7 @@ open_model_picker = function(straps, target, provider, slot, live, err)
       end
     end
     M.redraw_status(true)
+    if on_picked then on_picked(id) end
   end)
 end
 
@@ -2355,6 +2358,41 @@ function M.pick_effort()
   end)
 end
 
+function M.set_provider(name, opts)
+  local straps = require("straps")
+  local providers = require("straps.provider")
+  if not providers.is_provider(name) then return notify_err("straps: " .. providers.unknown_provider_error(name)) end
+  -- Same rule as a global model pick: a config.provider that is set
+  -- (setup{} or runtime) wins, so the pick goes into config for this
+  -- Neovim only; otherwise only the pref file is written, which every
+  -- Neovim reads, and config is set only when that write fails.
+  local configured = straps.config.provider
+  if type(configured) == "string" and configured ~= "" and not unpersisted_picks.provider then
+    straps.config.provider = name
+    vim.notify("straps: provider = " .. name
+      .. " (this Neovim only: config.provider is set by setup{} or at runtime)", vim.log.levels.INFO)
+    return M.redraw_status(true)
+  end
+  local _, err = require("straps.registry").try_call("fn.provider_pref", name)
+  if err then
+    straps.config.provider = name
+    unpersisted_picks.provider = true
+    vim.notify("straps: provider = " .. name
+      .. " (this Neovim only — could not persist: " .. tostring(err) .. ")",
+      vim.log.levels.WARN)
+  else
+    if unpersisted_picks.provider then
+      straps.config.provider = nil
+      unpersisted_picks.provider = nil
+    end
+    if not (opts and opts.quiet) then
+      vim.notify("straps: provider = " .. name .. " (persisted; sessions that have made a request keep their own);"
+        .. " run :StrapsModel to pick the global " .. name .. " model", vim.log.levels.INFO)
+    end
+  end
+  M.redraw_status(true)
+end
+
 function M.pick_provider()
   local ok, straps = pcall(require, "straps")
   if not ok or type(straps) ~= "table" then
@@ -2378,36 +2416,10 @@ function M.pick_provider()
       require("straps.state").set_session_pin(target, choice, model, providers.model_entry(choice, model, straps.config))
       vim.notify("straps: provider = " .. choice .. " (this session); run :StrapsModel to pick this session's "
         .. choice .. " model", vim.log.levels.INFO)
+      M.redraw_status(true)
     else
-      -- Same rule as a global model pick: a config.provider that is set
-      -- (setup{} or runtime) wins, so the pick goes into config for this
-      -- Neovim only; otherwise only the pref file is written, which every
-      -- Neovim reads, and config is set only when that write fails.
-      local configured = straps.config.provider
-      if type(configured) == "string" and configured ~= "" and not unpersisted_picks.provider then
-        straps.config.provider = choice
-        vim.notify("straps: provider = " .. choice
-          .. " (this Neovim only: config.provider is set by setup{} or at runtime)", vim.log.levels.INFO)
-        M.redraw_status(true)
-        return
-      end
-      local _, err = require("straps.registry").try_call("fn.provider_pref", choice)
-      if err then
-        straps.config.provider = choice
-        unpersisted_picks.provider = true
-        vim.notify("straps: provider = " .. choice
-          .. " (this Neovim only — could not persist: " .. tostring(err) .. ")",
-          vim.log.levels.WARN)
-      else
-        if unpersisted_picks.provider then
-          straps.config.provider = nil
-          unpersisted_picks.provider = nil
-        end
-        vim.notify("straps: provider = " .. choice .. " (persisted; sessions that have made a request keep their own);"
-          .. " run :StrapsModel to pick the global " .. choice .. " model", vim.log.levels.INFO)
-      end
+      M.set_provider(choice)
     end
-    M.redraw_status(true)
   end)
 end
 
@@ -2474,12 +2486,12 @@ local function openai_logins_logout(done)
   oauth.close_listener("pending_codex_login")
   local steps = { { "fn.openai_oauth_logout", "ChatGPT" } }
   if registry.get("fn.openai_codex_logout") then steps[#steps + 1] = { "fn.openai_codex_logout", "Codex" } end
-  local errs, said = {}, {}
+  local errs, said, deleted = {}, {}, false
   local i = 0
   local function step()
     i = i + 1
     local s = steps[i]
-    if not s then return done(errs, said) end
+    if not s then return done(errs, said, deleted) end
     local called = false
     local ok, err = pcall(registry.call, s[1], function(lerr, what)
       if called then return end
@@ -2487,6 +2499,7 @@ local function openai_logins_logout(done)
       if lerr then
         errs[#errs + 1] = "signing out of the " .. s[2] .. " login failed (" .. (tostring(lerr):gsub("^straps: ", "")) .. ")"
       elseif what == "deleted" then
+        deleted = true
         said[#said + 1] = s[2] == "ChatGPT" and "signed out of ChatGPT" or "signed out of the Codex login"
       elseif what == "cancelled" then
         said[#said + 1] = "pending " .. s[2] .. " login cancelled"
@@ -2511,7 +2524,8 @@ end
 --- origin; with `key` it stores an API key. A key is read with inputsecret and
 --- never taken as an argument. OpenAI keeps one stored credential: each of the
 --- API key, the ChatGPT login and the Codex login replaces the other two.
-function M.login(fargs)
+function M.login(fargs, opts)
+  local on_stored = opts and opts.on_stored
   local providers = require("straps.provider")
   local key_form = #fargs == 2 and fargs[2] == "key" and providers.is_provider(fargs[1])
   local codex_form = #fargs == 2 and fargs[1] == "openai" and fargs[2] == "codex"
@@ -2534,6 +2548,8 @@ function M.login(fargs)
     if not ok then
       return notify_err(strip_prefix(res))
     end
+    local pending = not url and oauth[codex and "pending_codex_login" or "pending_login"]
+    if pending then pending.on_stored = on_stored end
     if not url and not listen_err and not oauth.listening(codex and "pending_codex_login" or "pending_login") then
       listen_err = login_fn .. " started no listener"
     end
@@ -2582,17 +2598,26 @@ function M.login(fargs)
   if #set > 0 then
     done = done .. "; the default " .. providers.provider_slot(name).key_fn .. " reads it before " .. table.concat(set, " and ")
   end
-  if name ~= "openai" then return vim.notify(done, vim.log.levels.INFO) end
+  local function stored()
+    providers.run_on_stored(on_stored)
+    providers.credentials_changed(name, "stored", "key")
+  end
+  if name ~= "openai" then
+    vim.notify(done, vim.log.levels.INFO)
+    return stored()
+  end
   -- A stored ChatGPT or Codex login wins over the key, so sign out of both
   -- (under each login's lock, cancelling a pending login whose completion
   -- would delete the key).
   openai_logins_logout(function(errs, said)
     if #errs > 0 then
+      stored()
       return notify_err(done .. (#said > 0 and ("; " .. table.concat(said, "; ")) or "")
         .. ", but signing out failed (" .. table.concat(errs, "; ")
         .. "); that login still takes precedence. Run :StrapsLogout openai, then :StrapsLogin openai key.")
     end
     vim.notify(done .. (#said > 0 and ("; " .. table.concat(said, "; ")) or ""), vim.log.levels.INFO)
+    stored()
   end)
 end
 
@@ -2613,12 +2638,13 @@ function M.logout(fargs)
   end
   local registry = require("straps.registry")
   local slot = providers.provider_slot(name)
-  local said, failed = {}, false
+  local said, failed, deleted = {}, false, false
   local ok_key, removed, path = pcall(registry.call, "fn.api_key_store", name, false)
   if not ok_key then
     failed = true
     notify_err(strip_prefix(removed))
   elseif removed == true then
+    deleted = true
     said[#said + 1] = "deleted " .. (path or ("the stored " .. name .. " API key"))
   end
   local function finish()
@@ -2634,6 +2660,7 @@ function M.logout(fargs)
         .. " reads the first one set, in that order)"
     end
     if #said > 0 then vim.notify("straps: " .. table.concat(said, "; "), vim.log.levels.INFO) end
+    if deleted then providers.credentials_changed(name, "deleted") end
   end
   if name ~= "openai" then return finish() end
   if not registry.get("fn.openai_oauth_logout") then
@@ -2649,7 +2676,8 @@ function M.logout(fargs)
     end
     return finish()
   end
-  openai_logins_logout(function(errs, done_said)
+  openai_logins_logout(function(errs, done_said, login_deleted)
+    deleted = deleted or login_deleted
     for _, e in ipairs(errs) do
       failed = true
       notify_err("straps: " .. e)
@@ -2778,6 +2806,7 @@ function M.auto(arg)
 end
 
 function M.foldexpr(lnum)
+  if vim.fn.win_gettype() == "autocmd" then return 0 end
   local bufnr = vim.api.nvim_get_current_buf()
   local tail = require("straps.state").transcript_end(bufnr)
   if lnum > tail then return 0 end
@@ -2922,7 +2951,8 @@ M.COMMAND_GROUP = {
   Straps = "Session", StrapsAsk = "Session", StrapsAttachImage = "Session", StrapsSend = "Session", StrapsSendNow = "Session",
   StrapsSteer = "Session", StrapsStop = "Session", StrapsContinue = "Session", StrapsResume = "Session",
   StrapsExport = "Session", StrapsImport = "Session",
-  StrapsRename = "Session", StrapsCompact = "Session", StrapsAgents = "Session", StrapsEgg = "Session",
+  StrapsRename = "Session", StrapsRestoreTranscripts = "Session", StrapsMigrateTranscripts = "Session", StrapsCompact = "Session",
+  StrapsAgents = "Session", StrapsEgg = "Session",
   StrapsPermission = "Permissions", StrapsInspect = "Permissions", StrapsAuto = "Permissions",
   StrapsJumpUnread = "Navigation", StrapsOutline = "Navigation", StrapsSearch = "Navigation",
   StrapsContextPreview = "Context", StrapsContextApply = "Context", StrapsContextPin = "Context",
@@ -3383,7 +3413,7 @@ function M.apply_file_ref_match(bufnr)
   end
 end
 
--- Source for the fn.tool_display registry entry (compiled on define). A pure
+-- Source for the fn.tool_display registry entry (compiled on first use). A pure
 -- function(name, input) -> string; wholly self-contained so it round-trips
 -- through registry.render. The whole body is pcall-guarded: any branch throwing
 -- degrades to the bare tool name, and every branch guards nil/mis-typed input.

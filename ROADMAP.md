@@ -532,6 +532,51 @@ its own natural runtime, and the failure is annoyance, not corruption.
 If the dead-timeout case bites in practice, build option 1, prototyping
 the wrapper's completion semantics first.
 
+## (shelved) offer_command: agent-written Ex commands with live preview
+
+Prototyped and reviewed four times, then shelved on 2026-12-25 because the
+change it handles is rare. It extends "the macro as the artifact" with
+arguments the user controls. When one change repeats at several places and
+holds a choice for the user, the agent writes a Lua transform with named
+parameters and offers it as an Ex command:
+
+    :WrapRetry attempts=5 backoff=fixed
+
+Every visible site changes as the user types (`preview` in
+`nvim_create_user_command`). Enter saves each file as one undo block and
+returns the chosen values to the agent. Esc keeps the offer open and `!`
+declines it.
+
+**Why shelved.** A count over 3,564 saved sessions (2026-07-18 to 2026-12-25,
+8,425 `edit_file` calls) found 77 cases where one request led to edits at 3 or
+more places that added the same words. 44 of them kept the line count, which
+the design requires. Those hold 202 edits, 2.4% of the total. The count does
+not show how many held a choice for the user. It leaves out `patch_file` and
+sites whose added words differ. Whether a model writes correct transforms was
+never measured.
+
+**What the prototype showed:**
+- The wait, preview, apply, decline and stop cycle works in the real loop with
+  a scripted provider. The preview callback took 16 to 22 ms for 12,200 lines
+  in 3 files.
+- `preview` restores only buffers shown in the current tab. Editing any other
+  buffer inside it leaves the change behind after Esc.
+- `'inccommand'` set in `CmdlineEnter` is restored by Neovim. Setting it while
+  a preview is active raises E474.
+- Files that change while the offer waits caused defects in every review
+  round. End the offer when any listed file differs from what the agent read.
+- Text the agent filled into the command line must never be recorded as the
+  user's words.
+
+**Open defect.** If another agent writes a file inside the offer's own save and
+a formatter then runs, that agent can overwrite the applied change without a
+refusal. Stamping session 0 as the last writer fixed it in a probe.
+
+**Revisit if** edits with a real choice at 3 or more places become common.
+Count them again first, then measure transform accuracy on past edits. The
+module was about 600 lines, plus edits in core, straps-classifier,
+straps-eyecandy and straps-divergent.
+
 ## (rejected) Quit guard for running agents
 
 Considered and dropped. A QuitPre/ExitPre hook can only veto a *polite* `:qa`

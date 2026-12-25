@@ -975,8 +975,10 @@ function M.register_hooks()
       .. " active runs, append one user block telling the agent it is not alone"
       .. " (it can then call the agents tool and load skill.multiplayer)."
       .. " Silent when no peer is running, when the same peer set was already"
-      .. " announced to this session, and when the transcript has nothing else"
-      .. " to send — so a solo session gets no multiplayer notice at all."
+      .. " announced to this session, when the transcript has nothing else"
+      .. " to send — so a solo session gets no multiplayer notice at all — and"
+      .. " in a spawned session that holds no grants (readonly=true or allow={}),"
+      .. " which cannot write the buffers it shares."
       .. " Redefine for setup, notifications, or per-run state.",
     source = [==[
 return function(ctx)
@@ -984,6 +986,9 @@ return function(ctx)
   if type(bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(bufnr) then return end
   local registry = require("straps.registry")
   local state = require("straps.state")
+
+  local grants = registry.granted(bufnr)
+  if grants["spawn:gated"] and next(grants, next(grants)) == nil then return end
 
   local peers = registry.try_call("fn.peer_agents", bufnr) or {}
   local live = {}

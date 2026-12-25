@@ -40,9 +40,12 @@ Hook catalog
   discards its return values. No default.
 - hook.after_tool(name, input, result, ok, ctx) -> result|nil. Fan-out fold: each subscriber receives the current
   result, and a non-nil return replaces it for the next subscriber. Does not run for pipeline stages. No default.
+  The builtin subscriber hook.after_tool.skill_pointers names a skill on the first tool call that matches a
+  fn.skill_pointers rule.
 - hook.on_turn_start(ctx, turn). Fan-out. Runs at the top of every turn, before the transcript is parsed, so a block
   it appends belongs to that turn. The default does nothing.
-- hook.on_run_start(ctx). Fan-out. The default posts the multiplayer notice when other agents are running.
+- hook.on_run_start(ctx). Fan-out. The default posts the multiplayer notice when other agents are running, except
+  in a spawned session that holds no grants.
 - hook.on_run_end(ctx, reason). Fan-out; reason is "ok", "cancelled", "max_turns", "stalled", "blank", "truncated",
   "refused", "unverified" or "error". The default does nothing. The builtin subscriber hook.on_run_end.notify_parent
   tells a parent its subagent finished.
@@ -70,6 +73,8 @@ Straps fires these User autocmds; each callback receives the listed fields in ar
 - StrapsBlocked {bufnr, kind}. The session started waiting on the user; kind is permission or question.
 - StrapsUnblocked {bufnr}. The session stopped waiting on the user.
 - StrapsSessionClosed {bufnr}. The session buffer was unloaded or wiped and stayed so.
+- StrapsCredentialsChanged {provider, action, kind}. :StrapsLogin stored a credential (action "stored", kind "key",
+  "chatgpt" or "codex") or :StrapsLogout deleted one ("deleted"). Token refreshes fire nothing.
 - StrapsFanout {bufnr, index, status, child}. A fanout entry changed status. An entry whose worker spawns fires started
   and later its final status; other entries fire only the final status. Final statuses: finished, timed out (stopped),
   error, cancelled, ended: <run reason>, not started, skipped: <reason>, or findings list replaced. bufnr is the calling session, index the findings entry, child the worker buffer once it exists.

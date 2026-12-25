@@ -138,10 +138,12 @@ end
       .. " in that allow-set (written by :StrapsAuto or spawn's allow arg) silently"
       .. " permits every call fn.capability puts in that category."
       .. " A protected path is the exception to every grant above. straps.protected_paths.match names a path as protected"
-      .. " when, after state.path_key resolves it, it is under stdpath(\"config\") (the global corpus file included), under the"
-      .. " straps credential directory (oauth.config_dir()), the trust store stdpath(\"data\")/straps/trusted.json, or under"
-      .. " stdpath(\"state\")/straps/session-tools, or stdpath(\"data\")/site, or when the path as given or as resolved has a .git or .jj component or the"
-      .. " basename .straps.lua, .nvim.lua, .nvimrc, .exrc or .envrc. The checked arguments are path of write_file, edit_file,"
+      .. " when, after state.path_key resolves it, or at the location of a symlink on the way (state.path_links), it is under stdpath(\"config\") (the global corpus file included), under the"
+      .. " straps credential directory (oauth.config_dir()), the trust store stdpath(\"data\")/straps/trusted.json, the"
+      .. " straps-org trust store stdpath(\"state\")/straps-org/trusted.json, the Neovim trust store stdpath(\"state\")/trust, or under"
+      .. " stdpath(\"state\")/straps/session-tools, or stdpath(\"data\")/site, or when the path as given or one of these places has a .git or .jj component or the"
+      .. " basename .straps.lua, .nvim.lua, .nvimrc, .exrc or .envrc, and when the path cannot be resolved"
+      .. " (more than 40 links, a link loop). The checked arguments are path of write_file, edit_file,"
       .. " patch_file, format, rename_symbol, undo_edit outside history mode, code_action and fix_diagnostic with an index, and"
       .. " delete_file; each entry of delete_files paths; to of move_file; and each to of move_files moves. A call that names a"
       .. " protected path ignores cap:<category>, editfiles:*, editdir: and tool-name grants, prompts every time with Yes / No"
@@ -173,16 +175,16 @@ return function(name, input, ctx, call_id)
   local protected_reason, protected_path = require("straps.protected_paths").match_tool_call(name, input)
   local is_protected = protected_reason ~= nil
 
-  local function parent_dir(path)
-    local p = vim.fn.fnamemodify(path, ":p:h")
+  local function parent_dir(full)
+    local p = vim.fs.dirname(full)
     return vim.uv.fs_realpath(p) or p
   end
 
   -- Walk up from the file's directory for a project marker so the user can
   -- authorize edits across the WHOLE repo in one grant, not one directory at
   -- a time. Returns nil when no marker is found (so the choice is hidden).
-  local function project_root(path)
-    local start = vim.fn.fnamemodify(path, ":p:h")
+  local function project_root(full)
+    local start = vim.fs.dirname(full)
     local markers = { ".jj", ".git", ".straps.lua", ".hg", ".svn" }
     local found = vim.fs.find(markers, { upward = true, path = start })[1]
     if not found then return nil end
@@ -434,14 +436,18 @@ return function(name, input, ctx, call_id)
   end
   preview, modal_preview = warning .. preview, warning .. modal_preview
 
+  local resolves, full_path = pcall(require("straps.state").file_path, is_edit and input.path or "")
+  local edited_file = is_edit and resolves and full_path or nil
   local dir, root
   local root_choice_idx, all_choice_idx
   local options
   if is_protected then
     options = { { "&Yes", "yes", "y" }, { "&No", "no", "n" } }
+  elseif is_edit and not edited_file then
+    options = { { "&Yes", "yes", "y" }, { "&No", "no", "n" } }
   elseif is_edit then
-    dir = parent_dir(input.path)
-    root = project_root(input.path)
+    dir = parent_dir(edited_file)
+    root = project_root(edited_file)
     if root == dir then root = nil end
     local function esc(s) return (s:gsub("&", "&&")) end
     options = { { "&Yes", "yes", "y" }, { "&No", "no", "n" }, { "Always in &dir " .. esc(shown(dir, 4096)), "dir", "d" } }
@@ -474,7 +480,7 @@ return function(name, input, ctx, call_id)
   end
   local body = preview
   local grants
-  if is_edit and not is_protected then
+  if dir then
     grants = { "d: always in " .. shown(dir, 4096) }
     if root then grants[#grants + 1] = "p: always in this project " .. shown(root, 4096) end
     body = table.concat(grants, "\n") .. "\n\n" .. preview
@@ -527,7 +533,7 @@ return function(name, input, ctx, call_id)
     end
   end
 
-  if is_edit and choice == 3 then
+  if dir and choice == 3 then
     grant("editdir:" .. dir)
     return true
   end
@@ -535,7 +541,7 @@ return function(name, input, ctx, call_id)
     grant("editdir:" .. root)
     return true
   end
-  if (is_edit or is_edit_cap) and choice == all_choice_idx then
+  if all_choice_idx and choice == all_choice_idx then
     grant("editfiles:*")
     return true
   end

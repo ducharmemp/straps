@@ -1962,7 +1962,7 @@ return function(input, ctx)
   if type(from) ~= "string" or from == "" then error("move_file: from is required", 0) end
   if type(to) ~= "string" or to == "" then error("move_file: to is required", 0) end
 
-  local from_full = vim.fn.fnamemodify(from, ":p")
+  local from_full = require("straps.state").file_path(from, "move_file")
   if vim.fn.filereadable(from_full) ~= 1 then
     error("move_file: no such file: " .. relname(from_full), 0)
   end
@@ -2098,7 +2098,7 @@ return function(input, ctx)
       or type(m.to) ~= "string" or m.to == "" then
       problems[#problems + 1] = ("#%d: needs from and to"):format(i)
     else
-      local from_full = vim.fn.fnamemodify(m.from, ":p")
+      local from_full = require("straps.state").file_path(m.from, "move_files")
       local to_full = require("straps.state").file_path(m.to, "move_files")
       if from_full == to_full then
         problems[#problems + 1] = ("#%d: from and to are the same path (%s)"):format(i, relname(from_full))

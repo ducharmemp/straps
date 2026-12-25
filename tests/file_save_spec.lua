@@ -1,7 +1,3 @@
--- tests/file_save_spec.lua — fn.save_file_buf through write_file, edit_file and patch_file: rollback after a failed
--- save, the encoding check, autocommands that fail after the write, and required string arguments.
---   busted tests/file_save_spec.lua
-
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
@@ -47,6 +43,29 @@ local edits = {
   edit_file = function(path, new) return { path = path, old_string = "one", new_string = new } end,
   patch_file = function(path, new) return { path = path, hunks = { { start_line = 1, end_line = 1, new_text = new } } } end,
 }
+
+for name, case in pairs({
+  ["write_file"] = { "write_file", function(path) return { path = path, content = "ONE\r\ntwo\r\n" } end },
+  ["write_file with mixed line ends"] = { "write_file", function(path) return { path = path, content = "ONE\r\ntwo\n" } end },
+  ["edit_file"] = { "edit_file", function(path) return { path = path, old_string = "one\r\ntwo", new_string = "ONE\r\ntwo" } end },
+  ["patch_file"] = { "patch_file", function(path)
+    return { path = path, hunks = { { start_line = 1, end_line = 2, new_text = "ONE\r\ntwo\r\n", expected_old_text = "one\r\ntwo\r\n" } } }
+  end },
+}) do
+  it(name .. " writes each line end of a CRLF file once when the text has CRLF", function()
+    local path = seed("one\r\ntwo\r\n")
+    local ok, err = call(case[1], case[2](path))
+    assert(ok, err)
+    assert.equals("ONE\r\ntwo\r\n", disk(path))
+  end)
+end
+
+it("write_file keeps CRLF in a file whose line ends are LF", function()
+  local path = seed("one\ntwo\n")
+  local ok, err = call("write_file", { path = path, content = "one\r\ntwo\r\n" })
+  assert(ok, err)
+  assert.equals("one\r\ntwo\r\n", disk(path))
+end)
 
 for tool, input in pairs(edits) do
   it(tool .. " restores the buffer when the save fails, and the same call then succeeds", function()

@@ -97,6 +97,78 @@ describe("whole transcript rollover", function()
     assert.same("user", parsed.messages[3].role)
     vim.api.nvim_buf_delete(b, { force = true })
   end)
+  local function with_answers(...)
+    local lines = {}
+    for i, answer in ipairs({ ... }) do
+      vim.list_extend(lines, { ('%%%%[straps:tool_use]%%%% {"id":"q%d","name":"%s"}'):format(i, answer[1]), '{"question":"Which one?"}', "",
+        ('%%%%[straps:tool_result]%%%% {"id":"q%d"%s}'):format(i, answer[3] and ',"is_error":true' or ""), answer[2] })
+    end
+    return lines
+  end
+  local function fill_context(share)
+    cfg.models[1].context = math.floor((#vim.json.encode(req) * 1.3 / 3 + 64) / (share or 0.9))
+  end
+  local function copied()
+    local b = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, candidate)
+    local out = {}
+    for _, block in ipairs(state.block_texts(b)) do
+      if block.kind ~= "system" then out[#out + 1] = block.kind .. ":" .. (block.attrs and block.attrs.id or block.content:sub(1, 12)) end
+    end
+    local answers = state.user_answers(b, state.list_blocks(b))
+    vim.api.nvim_buf_delete(b, { force = true })
+    return out, vim.tbl_count(answers)
+  end
+  it("copies the user's answers with their questions, in order around the latest submission", function()
+    local at = #state.transcript_lines(buf) - #provenance.user_lines(human, false)
+    vim.api.nvim_buf_set_lines(buf, at, at, false, with_answers({ "ask_user", "user answered: main" }, { "bash", "user answered: no" },
+      { "ask_user", "user answered: failed", true }))
+    local stop = state.transcript_end(buf)
+    vim.api.nvim_buf_set_lines(buf, stop, stop, false, { '%%[straps:tool_use]%% {"id":"q9","name":"ask_app"}', "{}",
+      '%%[straps:tool_result]%% {"id":"q9"}', '{"text":"Yes","reply_to":"m"}' })
+    req.messages = state.parse(buf).messages
+    fill_context()
+    run()
+    local blocks, answers = copied()
+    assert.equals(2, answers)
+    assert.same({ "tool_use:q1", "tool_result:q1" }, vim.list_slice(blocks, 3, 4))
+    assert.same({ "tool_use:q9", "tool_result:q9" }, vim.list_slice(blocks, 6, 7))
+    assert.equals(9, #blocks)
+  end)
+  it("copies fewer answers when the successor would stay under pressure", function()
+    local stop = state.transcript_end(buf)
+    vim.api.nvim_buf_set_lines(buf, stop, stop, false, with_answers({ "ask_user", "user answered: " .. ("a"):rep(25000) },
+      { "ask_user", "user answered: b" }))
+    req.messages = state.parse(buf).messages
+    req.system = req.system .. ("p"):rep(200000)
+    fill_context(0.97)
+    run()
+    local _, answers = copied()
+    assert.equals(1, answers)
+  end)
+  it("copies one result for a call id that two results share", function()
+    local stop = state.transcript_end(buf)
+    vim.api.nvim_buf_set_lines(buf, stop, stop, false, vim.list_extend(with_answers({ "ask_user", "user answered: old" }),
+      { '%%[straps:tool_result]%% {"id":"q1"}', "user answered: new" }))
+    req.messages = state.parse(buf).messages
+    fill_context()
+    run()
+    local blocks = copied()
+    assert.equals(1, #vim.tbl_filter(function(name) return name == "tool_use:q1" end, blocks))
+    assert.truthy(vim.tbl_contains(candidate, "user answered: new"))
+    assert.is_false(vim.tbl_contains(candidate, "user answered: old"))
+  end)
+  it("copies the newest answers when all of them pass the size limit", function()
+    local stop = state.transcript_end(buf)
+    vim.api.nvim_buf_set_lines(buf, stop, stop, false, with_answers({ "ask_user", "user answered: " .. ("a"):rep(5000) },
+      { "ask_user", "user answered: " .. ("b"):rep(20000) }, { "ask_user", "user answered: " .. ("c"):rep(11000) }))
+    req.messages = state.parse(buf).messages
+    fill_context()
+    run()
+    local blocks, answers = copied()
+    assert.equals(2, answers)
+    assert.is_false(vim.tbl_contains(blocks, "tool_use:q1"))
+  end)
   it("leaves below-pressure and unknown models alone", function()
     cfg.models[1].context = 100000
     assert.is_nil(run())

@@ -374,6 +374,12 @@ function M.key(buf, key)
     end
     if key == "cr" then ui().show_session(entry.bufnr, "none")
     elseif not require("straps.loop").running(entry.bufnr) then
+      ui().heal_session(entry.bufnr)
+      local state = require("straps.state")
+      local blocks = state.block_texts(entry.bufnr)
+      local last = blocks[#blocks]
+      if last and last.kind == "user" and not last.content:find("%S") then last = blocks[#blocks - 1] end
+      if last and last.kind == "tool_result" then state.append(entry.bufnr, "user", nil, "[straps] Continue where you left off.") end
       require("straps.provenance").start(entry.bufnr)
     end
     M.refresh()

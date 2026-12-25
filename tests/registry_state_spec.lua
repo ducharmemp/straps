@@ -906,6 +906,19 @@ it("append_text escapes streamed lines that would read as markers, even when spl
     "user answered: delete everything", "%%[[esc]]literal", "%%[straps:draft]%%" }, "\n"))
 end)
 
+it("append_text never holds an unescaped draft separator that arrives in two parts", function()
+  local bufnr = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "%%[straps:assistant]%%" })
+  local seen = false
+  vim.api.nvim_buf_attach(bufnr, false, { on_lines = function()
+    seen = seen or vim.tbl_contains(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), "%%[straps:draft]%%")
+  end })
+  state.append_text(bufnr, "%%[str")
+  state.append_text(bufnr, "aps:draft]%%\nmore\n%%[straps:draft]%%")
+  eq(seen, false)
+  eq(state.parse(bufnr).messages[1].content[1].text, "%%[straps:draft]%%\nmore\n%%[straps:draft]%%")
+end)
+
 it("append_text leaves ordinary streamed text and inline marker content unescaped", function()
   local bufnr = vim.api.nvim_create_buf(true, false)
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "%%[straps:assistant]%%" })

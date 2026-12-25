@@ -1147,6 +1147,14 @@ function M.open_session(split_cmd, opts)
   return bufnr
 end
 
+function M.heal_session(bufnr, advice)
+  local healed = require("straps.state").heal_interrupted(bufnr)
+  if healed > 0 then
+    vim.notify(("straps: this session was interrupted mid-run; marked %d unfinished tool call(s) as interrupted%s")
+      :format(healed, advice or ""))
+  end
+end
+
 --- Resume a durable session: same as open_session, but the transcript comes
 --- from an existing *.straps file via open_session_file. path nil → the most
 --- recent saved session (state.list_sessions()[1]); no saved sessions →
@@ -1164,13 +1172,7 @@ function M.resume_session(path, split_cmd, opts)
     path = sessions[1].path
   end
   local bufnr = state.open_session_file(path)
-  -- A session whose Neovim died mid-tool is on disk with an unpaired tool_use,
-  -- which the API rejects; pair it up so the resumed transcript can be sent.
-  local healed = opts and opts.imported and 0 or state.heal_interrupted(bufnr)
-  if healed > 0 then
-    vim.notify(("straps: this session was interrupted mid-run; marked %d unfinished"
-      .. " tool call(s) as interrupted (:StrapsContinue to pick up)"):format(healed))
-  end
+  if not (opts and opts.imported) then M.heal_session(bufnr, " (:StrapsContinue to pick up)") end
   return M.show_session(bufnr, split_cmd, { keep_unmodified = true })
 end
 

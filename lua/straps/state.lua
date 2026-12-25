@@ -107,6 +107,91 @@ local function apply_change(bufnr, draft, first, old_last, new_last)
   }, not accepted and inserted or nil
 end
 
+local function is_damaged_marker(text)
+  for kept = 0, #text do
+    if text:sub(1, kept) == DRAFT_MARKER:sub(1, kept) and text:sub(kept + 1) == DRAFT_MARKER:sub(#DRAFT_MARKER - #text + kept + 1) then
+      return true
+    end
+  end
+  return false
+end
+
+local function replace_line(bufnr, row, lines, cursor_after)
+  local cursors = {}
+  for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
+    local cursor = vim.api.nvim_win_get_cursor(win)
+    if cursor[1] == row + 1 then cursors[win] = cursor_after(cursor[2]) end
+  end
+  vim.api.nvim_buf_set_lines(bufnr, row, row + 1, false, lines)
+  local count = vim.api.nvim_buf_line_count(bufnr)
+  for win, cursor in pairs(cursors) do vim.api.nvim_win_set_cursor(win, { math.min(row + cursor[1], count), cursor[2] }) end
+end
+
+local function insert_marker(bufnr, start)
+  if start > 0 then
+    local prev = vim.api.nvim_buf_get_lines(bufnr, start - 1, start, false)[1]
+    vim.api.nvim_buf_set_text(bufnr, start - 1, #prev, start - 1, #prev, { "", DRAFT_MARKER })
+  else
+    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { DRAFT_MARKER })
+  end
+end
+
+local function joined_marker(bufnr, row)
+  local text = row >= 0 and vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1]
+  if not text or text == DRAFT_MARKER then return text end
+  return text, text:find(DRAFT_MARKER, 1, true)
+end
+
+local function restore_on_line(bufnr, start, replaced)
+  local text, from, to = joined_marker(bufnr, start)
+  if from or (replaced and text and is_damaged_marker(text)) then
+    local kept = from and text:sub(1, from - 1) .. text:sub(to + 1) or ""
+    replace_line(bufnr, start, kept == "" and { DRAFT_MARKER } or { DRAFT_MARKER, kept }, function(column)
+      return { 2, math.max(0, math.min(from and column >= to and column - #DRAFT_MARKER or column, #kept)) }
+    end)
+    return
+  end
+  text, from, to = joined_marker(bufnr, start - 1)
+  if not from then return insert_marker(bufnr, start) end
+  local above, below = text:sub(1, from - 1), text:sub(to + 1)
+  replace_line(bufnr, start - 1, below == "" and { above, DRAFT_MARKER } or { above, DRAFT_MARKER, below }, function(column)
+    if column >= to then return { 3, column - to } end
+    return { 1, math.min(column, #above) }
+  end)
+end
+
+local draft_start
+
+local function open_empty_draft(bufnr)
+  local row = vim.api.nvim_buf_line_count(bufnr)
+  local _, marker = draft_start(bufnr)
+  if marker ~= row - 1 then return end
+  vim.api.nvim_buf_set_lines(bufnr, row, row, false, { "" })
+  for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
+    if vim.api.nvim_win_get_cursor(win)[1] >= row - 1 then vim.api.nvim_win_set_cursor(win, { row + 1, 0 }) end
+  end
+end
+
+local function restore_marker(bufnr)
+  local draft = drafts[bufnr]
+  if not draft or not draft.removal or not vim.api.nvim_buf_is_loaded(bufnr) then return end
+  local mode = vim.api.nvim_get_mode().mode
+  if vim.api.nvim_get_current_buf() == bufnr and (mode:find("^[iR]") or mode:find("^ni")) then
+    vim.api.nvim_create_autocmd("InsertLeave", { buffer = bufnr, once = true,
+      callback = function() vim.schedule(function() restore_marker(bufnr) end) end })
+    return
+  end
+  local replaced = draft.removal.replaced
+  draft.removal = nil
+  local start, row = draft_start(bufnr)
+  if not start or row or not vim.bo[bufnr].modifiable then return end
+  vim.api.nvim_buf_call(bufnr, function()
+    vim.cmd("undojoin")
+    restore_on_line(bufnr, start, replaced)
+    open_empty_draft(bufnr)
+  end)
+end
+
 local function follow_change(bufnr, tick, first, old_last, new_last)
   local before = drafts[bufnr]
   if not before then return end
@@ -132,10 +217,18 @@ local function follow_change(bufnr, tick, first, old_last, new_last)
     local seq = before.start and first >= before.start and vim.fn.undotree(bufnr).seq_last
     draft.insertion = { seq = seq, tick = tick, first = first, count = new_last - first, marker = marker, before = before }
   end
+  local removal = not draft.separators[1] and not undoing(bufnr) and before.removal or nil
+  if before.separators[1] and not draft.separators[1] and draft.start and not undoing(bufnr) then
+    local replaced = first == before.separators[#before.separators] and new_last > first
+    if replaced then draft.start = first end
+    removal = { replaced = replaced }
+    vim.schedule(function() restore_marker(bufnr) end)
+  end
+  draft.removal = removal
   drafts[bufnr] = draft
 end
 
-local function draft_start(bufnr)
+function draft_start(bufnr)
   if not watched[bufnr] then
     watched[bufnr] = vim.api.nvim_buf_attach(bufnr, false, {
       on_lines = function(_, buf, tick, first, old_last, new_last) follow_change(buf, tick, first, old_last, new_last) end,
@@ -513,12 +606,7 @@ function M.repair_draft(bufnr)
   local start, row = draft_start(bufnr)
   if not start or row then return row end
   undo_break(bufnr)
-  if start > 0 then
-    local prev = vim.api.nvim_buf_get_lines(bufnr, start - 1, start, false)[1]
-    vim.api.nvim_buf_set_text(bufnr, start - 1, #prev, start - 1, #prev, { "", DRAFT_MARKER })
-  else
-    vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, { DRAFT_MARKER })
-  end
+  insert_marker(bufnr, start)
   undo_break(bufnr)
   return start
 end
@@ -1003,9 +1091,7 @@ M.block_texts = parse_blocks
 --- Parse the transcript into { system = string|nil, messages = message[] }
 --- shaped for the Anthropic Messages API. Runs of assistant + tool_use blocks
 --- and runs of tool_result blocks each collapse into one message; adjacent
---- same-role messages are merged (the API requires alternation). When a
---- tool_use block's content is not a JSON object, its input is empty and
---- invalid_tool_use holds the first such block's list_blocks index.
+--- same-role messages are merged (the API requires alternation).
 function M.parse(bufnr, first_block)
   local blocks = parse_blocks(bufnr)
   local system = nil
@@ -1309,10 +1395,7 @@ end
 --- Best-effort write of a file-backed session buffer to its file. No-op unless
 --- the buffer is normal (buftype == ""), has a name, and is valid — so the
 --- scratch buffers tests build directly are never touched. noautocmd keeps the
---- write from firing user autocmds / LSP / our own hooks. Never throws and
---- never prompts. When the file changed in another process, or the write
---- fails, it leaves the file alone, sets b:straps_save_error to the reason and
---- notifies once until a write or a reload succeeds.
+--- write from firing user autocmds / LSP / our own hooks. Never throws.
 function M.persist(bufnr)
   if not (bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr)) then
     return
@@ -1743,8 +1826,7 @@ end
 --- nothing and warns; the next successful request replaces it. A transcript
 --- with assistant turns and no saved provider warns once that it will use the
 --- global provider (a transcript copied without its .meta, or one older than
---- the pin). Changes content only to read bytes that are not UTF-8 as Latin-1. Returns
---- the bufnr.
+--- the pin). Returns the bufnr.
 function M.open_session_file(path)
   local abspath = vim.fn.fnamemodify(path, ":p")
   local bufnr = vim.fn.bufnr(abspath)
@@ -1872,13 +1954,14 @@ local function write_text(bufnr, locate, text, output)
     local row = locate()
     if not row then return end
     local pieces = vim.split(M.utf8_scrub(text), "\n", { plain = true })
-    local start, before, head
+    for index = 2, #pieces do pieces[index] = escape_line(pieces[index]) end
     if row < 0 then
+      pieces[1] = escape_line(pieces[1])
       vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, pieces)
-      first_row, start, before = 0, 0, 0
+      first_row = 0
     else
       local width = line_length(bufnr, row)
-      head = vim.api.nvim_buf_get_text(bufnr, row, 0, row, math.min(width, #MARKER_PREFIX), {})[1]
+      local head = vim.api.nvim_buf_get_text(bufnr, row, 0, row, math.min(width, #MARKER_PREFIX), {})[1]
       local mk, minline
       if head == MARKER_PREFIX then
         local kind, _, inline = match_marker(vim.api.nvim_buf_get_lines(bufnr, row, row + 1, false)[1])
@@ -1887,19 +1970,14 @@ local function write_text(bufnr, locate, text, output)
       first_row = mk and not minline and row + 1 or row
       if pieces[1] == "" and #pieces > 1 and first_row == row and width > 0 then first_row = row + 1 end
       if mk and not minline then
+        pieces[1] = escape_line(pieces[1])
         vim.api.nvim_buf_set_lines(bufnr, row + 1, row + 1, false, pieces)
-        start, before = row + 1, 0
       else
-        vim.api.nvim_buf_set_text(bufnr, row, width, row, width, pieces)
-        start, before = row, width
-      end
-    end
-    for index = 1, #pieces do
-      local target = start + index - 1
-      local had = index == 1 and before or 0
-      local line = index == 1 and ((before > 0 and head or "") .. pieces[1]) or pieces[index]
-      if (had < #MARKER_PREFIX and vim.startswith(line, MARKER_PREFIX)) or (had < #ESC_PREFIX and vim.startswith(line, ESC_PREFIX)) then
-        vim.api.nvim_buf_set_lines(bufnr, target, target + 1, false, { ESC_PREFIX .. line })
+        local column, line = width, head .. pieces[1]
+        if (width < #MARKER_PREFIX and vim.startswith(line, MARKER_PREFIX)) or (width < #ESC_PREFIX and vim.startswith(line, ESC_PREFIX)) then
+          column, pieces[1] = 0, ESC_PREFIX .. line
+        end
+        vim.api.nvim_buf_set_text(bufnr, row, column, row, width, pieces)
       end
     end
   end)
@@ -2097,9 +2175,7 @@ end
 
 --- Create a durable, file-backed session buffer: buffer name = an absolute
 --- <date>-<n>.straps path under session_dir(), buftype="" so :w works; then
---- system block + trailing empty user marker, persisted to disk. The file is
---- created exclusively, so another Neovim's session of the same second and
---- number keeps its file and this one takes the next free number. If the dir
+--- system block + trailing empty user marker, persisted to disk. If the dir
 --- can't be created/written, degrade to an ephemeral nofile buffer
 --- (straps://session/n, notify once) so the harness still runs.
 --- @param opts table? forwarded to fn.system_prompt (e.g. { subagent = true,

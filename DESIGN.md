@@ -1071,6 +1071,14 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   - Neovim updates folds after a change and before `on_lines`. When the line
     count differs from the recorded one, `draft_start` therefore looks for the
     separator at the old row and at the row shifted by the difference.
+  - When an edit removes the separator, `restore_marker` puts it back on the next
+    event-loop turn with `:undojoin`, or after `InsertLeave` when the user is
+    in insert mode, because a change there can detach typed text from its undo
+    entry. One undo then reverts both. A line joined with the marker is split
+    again. When the edit starts on the marker's row, everything it puts there
+    belongs to the draft. The rules below for a missing separator cover edits
+    and undos that run before the restore; their undo states can lack a
+    separator.
   - A reload finds the first marker again; `:noautocmd edit!` detaches the
     callback, and the next read of the boundary attaches it again.
   "Without a draft" means that all text is conversation, so that no conversation
@@ -2143,7 +2151,7 @@ Rollover appends a user message requesting a historical handoff to a copy of the
 
 The same input estimate applies to the summary, including the extra instruction. If the request exceeds its allowance, Straps stops before sending it. The successor gets a separate full estimate.
 
-An unsubmitted draft defers rollover. A refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It copies the original and latest marked human submissions when present. It never promotes unmarked text to a human submission. It does not copy `ask_user` answers or phone messages in `ask_app` results; the summary request contains them, and the successor holds only what the summary says about them. Active goals retain their reviewer and remaining continuations. Straps repeats the goal text and latest untrusted review feedback after the summary. New ordinary submissions use the `editable` marker suffix. Rollover reads their current text and removes one separator before the next block. For older submissions and instructions with piped data, rollover checks the predecessor’s line count and digest. It copies the instruction into an editable block without the piped data or digest. If either required submission fails validation, rollover reports its marker line. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
+An unsubmitted draft defers rollover. A refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It copies the original and latest marked human submissions when present. It never promotes unmarked text to a human submission. It copies the user's answers in `ask_user` and `ask_app` results (`state.user_answers`) as whole `tool_use` and `tool_result` blocks, in transcript order with the submissions, so that the classifier still reads them as the user's words. It takes the newest answers first and stops at 32,000 bytes. If the successor stays above the threshold, it tries 8,000 bytes and then no answers. Each call id is copied once. Active goals retain their reviewer and remaining continuations. Straps repeats the goal text and latest untrusted review feedback after the summary. New ordinary submissions use the `editable` marker suffix. Rollover reads their current text and removes one separator before the next block. For older submissions and instructions with piped data, rollover checks the predecessor’s line count and digest. It copies the instruction into an editable block without the piped data or digest. If either required submission fails validation, rollover reports its marker line. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
 
 When steering arrives during a successful summary request, Straps checks the saved session and requires an empty draft. Submitting a draft can change the buffer tick, modified flag and file change time. The retry check ignores those fields and compares the file identity and contents. Commit still compares the full snapshot. Straps discards the summary, drains the queue and prepares the same turn again without repeating turn hooks or tool restoration. After three retries, another interruption stops the run, and the user's queued messages go back to the draft.
 

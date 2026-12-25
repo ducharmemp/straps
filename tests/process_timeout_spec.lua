@@ -1,7 +1,3 @@
--- tests/process_timeout_spec.lua — timeouts and cancellation of bash, run_quickfix and run_in_terminal: processes that
--- ignore SIGTERM, detached processes that hold the output, and which process group a late signal can reach.
---   busted tests/process_timeout_spec.lua
-
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path

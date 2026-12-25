@@ -385,6 +385,33 @@ it("saved rows: CR opens only; gCR on another saved starts a run", function()
   loop.stop(tgt)
 end)
 
+for _, opened in ipairs({ false, true }) do it("g<CR> continues an interrupted tool call" .. (opened and " that <CR> marked" or ""), function()
+  _G.dashboard_request = nil
+  define("fn.provider", "fn", "test: records the request", "return function(req) _G.dashboard_request = vim.deepcopy(req.messages)"
+    .. " return { stop_reason = 'end_turn', content = { { type = 'text', text = 'done' } } } end")
+  local path = straps.config.session_dir .. "/20250101-000000-interrupted" .. tostring(opened) .. ".straps"
+  vim.fn.writefile({ "%%[straps:system]%%", "s", "", "%%[straps:user]%%", "go", "", '%%[straps:tool_use]%% {"id":"t1","name":"bash"}', "{}" }, path)
+  local buf = ui.open_agents("")
+  registry.try_call("fn.agents_render", buf)
+  local row = assert(find_row(buf, function(e) return e and e.kind == "saved" and e.path == path end))
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
+  if opened then
+    ui._agents_key(buf, "cr")
+    ui.open_agents("")
+    registry.try_call("fn.agents_render", buf)
+    row = assert(find_row(buf, function(e) return e and e.bufnr and vim.api.nvim_buf_get_name(e.bufnr) == path end))
+    vim.api.nvim_win_set_cursor(0, { row, 0 })
+  end
+  ui._agents_key(buf, "gcr")
+  assert(vim.wait(3000, function() return _G.dashboard_request ~= nil end, 10))
+  local last = _G.dashboard_request[#_G.dashboard_request]
+  assert.equals("user", last.role)
+  assert.equals("tool_result", last.content[1].type)
+  assert.equals("t1", last.content[1].tool_use_id)
+  assert.matches("run interrupted before this tool finished", last.content[1].content, 1, true)
+  assert.equals("[straps] Continue where you left off.", last.content[2].text)
+end) end
+
 it("R clears the session summary cache and renders once", function()
   local ui = require("straps.ui")
   local state = require("straps.state")

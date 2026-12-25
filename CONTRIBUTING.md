@@ -78,7 +78,7 @@ Live evaluation requires `STRAPS_CONTEXT_QUALITY_LIVE=1`, `--live --runfile EXPL
 
 ## Benchmarks
 
-The benchmark in `tests/bench/` fails when a tool call freezes the editor. CI runs it after the checks with `nix build .#bench`. `nix flake check` does not run it.
+The benchmark in `tests/bench/` reports tool calls that freeze the editor. It fails when a call breaks; a slow call fails it only in `enforce` mode (see below), because the speed of the CI machines varies. CI runs it after the checks with `nix build .#bench`. `nix flake check` does not run it.
 
 It measures how long the editor takes to handle a keystroke. A driver Neovim starts the editor under test with `--embed`, attaches a UI, and sends `<F12>` every 2 ms while one tool call runs through a full turn (`loop.start` with a scripted `fn.provider`). A mapping records when each key was handled. A key's delay is the time from sending it to handling it; `gap` is the longest delay after the turn starts, which is the longest freeze. The driver keeps sending keys for 300 ms after the turn ends, so a render queued by the turn is measured. Every measurement runs in a fresh Neovim with its own `HOME` and XDG directories.
 

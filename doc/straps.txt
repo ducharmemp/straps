@@ -482,13 +482,12 @@ window to clear it in all views. Editing in the composer leaves it in place.
 							*straps-steering*
 Edit below the `you · draft` header at the end of the transcript. The muted
 `draft` label is display-only. Streaming writes above the composer. The draft
-stays out of requests until sent. If you delete the separator line, Straps
-keeps the remaining text in the draft. Reopening the composer, writing to the
-transcript from Straps, or saving the whole buffer with `:write` restores the
-separator. If you delete the separator, reload the file and undo the reload,
-Straps cannot tell the draft from the conversation, and all the text counts as
-conversation. Undo once more to restore the separator, or type the line
-`%%[straps:draft]%%` above your draft.
+stays out of requests until sent. If you delete or change the separator line,
+Straps restores it in the same undo step, at once or when you leave insert
+mode. Text that you type on that line moves to the start of the draft. If an undo in an unusual order
+leaves the buffer without a separator, Straps cannot tell the draft from the
+conversation, and all the text counts as conversation. Undo once more, or type
+the line `%%[straps:draft]%%` above your draft.
 Press normal-mode <CR> to queue it for the next turn boundary during a run
 or start a turn when idle. Normal-mode <S-CR> (|:StrapsSendNow|) submits the
 text captured at the keypress after the active run ends. Edits made while
@@ -743,7 +742,10 @@ Dashboard keys:
   <CR>       Open the selected transcript in the dashboard window.
   g<CR>      Start or continue the selected idle session. For a saved
              transcript, Straps first loads the global registry file and the
-             project's `.straps.lua`, as |:StrapsResume| does.
+             project's `.straps.lua`, as |:StrapsResume| does. If Neovim
+             closed during a tool call, Straps first marks that call as
+             interrupted. If the last block is a tool result, Straps
+             asks the model to continue.
   i          Message the selected session; an idle recipient does not start.
   x          Stop a running session; confirm descendant cancellation. Like
              |:StrapsStop|, this pauses |watch_agent| wakes for the session.
@@ -1709,8 +1711,10 @@ summary fails, Straps stops without switching transcripts. On success, the
 same buffer and run continue in a new .straps file. Straps copies the system
 text, links to the predecessor and preserves the original and latest marked
 human submissions when present. It never guesses who wrote unmarked text. It
-does not copy your `ask_user` answers or the phone messages in `ask_app`
-results; the successor holds only what the summary says about them.
+also copies your answers to `ask_user` and `ask_app` with the calls that asked,
+newest first, until the copies reach 32000 bytes, or fewer when the successor
+would be too large. The successor holds only what the summary says about the
+other answers.
 The successor includes a historical summary and a cue to continue the work.
 For an active goal, Straps repeats the goal and latest review feedback. The
 run keeps its reviewer and remaining continuations.

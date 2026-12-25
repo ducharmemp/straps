@@ -179,6 +179,7 @@ return function(input, ctx)
   -- file's final EOL (the buffer's implicit trailing newline), NOT an extra
   -- blank line; content with no trailing newline is written without one.
   local content = input.content
+  if vim.bo[buf].fileformat == "dos" then content = content:gsub("\r\n", "\n") end
   local lines = vim.split(content, "\n", { plain = true })
   local eol = true
   if content ~= "" and lines[#lines] == "" then
@@ -291,6 +292,7 @@ return function(input, ctx)
     error("edit_file: " .. tostring(path) .. " " .. tostring(werr), 0)
   end
 
+  if vim.bo[buf].fileformat == "dos" then old, new = (old:gsub("\r\n", "\n")), (new:gsub("\r\n", "\n")) end
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local text = table.concat(lines, "\n")
 
@@ -447,10 +449,13 @@ return function(input, ctx)
   end
 
   local line_count = vim.api.nvim_buf_line_count(buf)
+  local function without_cr(text)
+    return vim.bo[buf].fileformat == "dos" and type(text) == "string" and text:gsub("\r\n", "\n") or text
+  end
   local hunks, problems = {}, {}
   for i, h in ipairs(input.hunks) do
     local s, e = tonumber(h.start_line), tonumber(h.end_line)
-    local text = h.new_text
+    local text = without_cr(h.new_text)
     if not s or not e or s % 1 ~= 0 or e % 1 ~= 0 or type(text) ~= "string" then
       problems[#problems + 1] = ("#%d: needs integer start_line/end_line and string new_text"):format(i)
     elseif s < 1 or e < s - 1 then
@@ -463,7 +468,7 @@ return function(input, ctx)
         s = math.floor(s),
         e = math.floor(e),
         text = text,
-        expected = type(h.expected_old_text) == "string" and h.expected_old_text or nil,
+        expected = type(h.expected_old_text) == "string" and without_cr(h.expected_old_text) or nil,
       }
     end
   end

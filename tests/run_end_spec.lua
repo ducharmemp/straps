@@ -1,7 +1,3 @@
--- tests/run_end_spec.lua — what a run leaves behind when it fails, is cut off or is refused, and the checks before a request.
---   busted tests/run_end_spec.lua
--- No network: fn.provider is a stub.
-
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path

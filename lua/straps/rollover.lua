@@ -128,8 +128,38 @@ local function handoff(response)
   return text
 end
 
-local function successor(bufnr, snap, humans, text, goal)
+local ANSWER_BYTES = { 32000, 8000, 0 }
+
+local function copied_answers(snap, blocks, budget)
+  local answers = state.user_answers(snap.bufnr, blocks)
+  local calls, copies, newest = {}, {}, {}
+  for i, block in ipairs(blocks) do
+    if block.kind == "tool_use" and block.attrs and block.attrs.id then calls[block.attrs.id] = block end
+    if answers[i] then
+      local lines = {}
+      for _, part in ipairs({ calls[block.attrs.id], block }) do
+        vim.list_extend(lines, vim.list_slice(snap.lines, part.marker_lnum, part.last_lnum))
+        if lines[#lines] ~= "" then lines[#lines + 1] = "" end
+      end
+      newest[block.attrs.id] = i
+      copies[#copies + 1] = { at = i, id = block.attrs.id, lines = lines }
+    end
+  end
+  copies = vim.tbl_filter(function(copy) return newest[copy.id] == copy.at end, copies)
+  for i = #copies, 1, -1 do
+    budget = budget - #table.concat(copies[i].lines, "\n")
+    if budget < 0 then return vim.list_slice(copies, i + 1) end
+  end
+  return copies
+end
+
+local function successor(bufnr, snap, humans, text, goal, answer_bytes)
   local blocks = state.list_blocks(bufnr)
+  local answers = copied_answers({ bufnr = bufnr, lines = snap.lines }, blocks, answer_bytes)
+  local latest = 0
+  for i, block in ipairs(blocks) do
+    if block.kind == "user" and block.attrs and block.attrs.submitted_human then latest = i end
+  end
   local lines = {}
   if blocks[1] and blocks[1].kind == "system" then lines = vim.list_slice(snap.lines, blocks[1].marker_lnum, blocks[1].last_lnum) end
   local function append(role, value)
@@ -141,10 +171,17 @@ local function successor(bufnr, snap, humans, text, goal)
     vim.list_extend(lines, provenance.user_lines(humans.original, true))
     lines[#lines + 1] = ""
   end
+  local function append_answers(after, before)
+    for _, answer in ipairs(answers) do
+      if answer.at > after and answer.at < before then vim.list_extend(lines, answer.lines) end
+    end
+  end
+  append_answers(0, latest)
   if humans.latest and (not humans.original or humans.distinct) then
     vim.list_extend(lines, provenance.user_lines(humans.latest, false))
     lines[#lines + 1] = ""
   end
+  append_answers(latest, math.huge)
   append("assistant", "Historical handoff:\n" .. text)
   if goal then
     append("user", "[straps] Continue the active goal using the historical handoff above.\n" .. goal.text)
@@ -225,11 +262,14 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
     assert(vim.deep_equal(current, snap), "rollover: source changed during summary")
     return nil, nil, true
   end
-  local lines = successor(bufnr, snap, humans, text, goal)
-  local parsed = parse_candidate(lines, humans)
-  assert(parsed.system == state.parse(bufnr).system, "rollover: successor system changed")
-  local candidate = vim.tbl_extend("force", {}, req, { messages = parsed.messages })
-  local next_size, next_limit, body = checked(candidate)
+  local lines, next_size, next_limit, body
+  for _, answer_bytes in ipairs(ANSWER_BYTES) do
+    lines = successor(bufnr, snap, humans, text, goal, answer_bytes)
+    local parsed = parse_candidate(lines, humans)
+    assert(parsed.system == state.parse(bufnr).system, "rollover: successor system changed")
+    next_size, next_limit, body = checked(vim.tbl_extend("force", {}, req, { messages = parsed.messages }))
+    if next_size < next_limit * M.THRESHOLD then break end
+  end
   assert(next_size < next_limit * M.THRESHOLD, "rollover: successor remains under context pressure")
   assert(store.commit(bufnr, snap, lines, validate))
   if expected.route == "codex" then body.prompt_cache_key = vim.b[bufnr].straps_codex_session_id end

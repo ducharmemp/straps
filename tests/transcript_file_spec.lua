@@ -1,8 +1,3 @@
--- tests/transcript_file_spec.lua — how a session's buffer and file stay the same text.
---   busted tests/transcript_file_spec.lua
--- No network: fn.provider is a stub. Covers a buffer unloaded during its run, session file names, encoding, and
--- writes that fail or meet a file another process changed.
-
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
@@ -654,10 +649,9 @@ for name, case in pairs({
   [":g that deletes the marker"] = { "g/draft/d", HISTORY_4, { "x", "y", "z" }, true },
   [":g that moves lines"] = { "g/^turn/move 5", changed_history(5, 10, "turn 4", "turn 3", "turn 2", "turn 1"), { "x", "y", "z" } },
   ["J on the line above the marker"] = { "9normal! J", changed_history(8, 10, "turn 4 " .. DRAFT), { "x", "y", "z" }, true },
-  ["J on the marker"] = { "10normal! J", changed_history(9, 10, DRAFT .. " x"), { "y", "z" }, true,
-    { HISTORY_4, { DRAFT .. " x", "y", "z" } } },
-  ["typing after the marker"] = { "10normal! A!", changed_history(9, 10, DRAFT .. "!"), { "x", "y", "z" }, true },
-  ["typing in the marker"] = { "10normal! 5l5s#", changed_history(9, 10, "%%[st#draft]%%"), { "x", "y", "z" }, true },
+  ["J on the marker"] = { "10normal! J", HISTORY_4, { DRAFT .. " x", "y", "z" }, true },
+  ["typing after the marker"] = { "10normal! A!", HISTORY_4, { DRAFT .. "!", "x", "y", "z" }, true, changed_history(9, 10, DRAFT .. "!") },
+  ["typing in the marker"] = { "10normal! 5l5s#", HISTORY_4, { "%%[st#draft]%%", "x", "y", "z" }, true, changed_history(9, 10, "%%[st#draft]%%") },
   ["a new line above the marker"] = { "10normal! Onew", changed_history(9, 10, "new"), { "x", "y", "z" } },
   ["a new line below the marker"] = { "10normal! onew", HISTORY_4, { "new", "x", "y", "z" } },
   ["a deletion from the conversation to the draft"] = { "8,11delete", vim.list_slice(HISTORY_4, 1, 7), { "y", "z" }, true },
@@ -686,7 +680,7 @@ for name, case in pairs({
         assert.same(lines, buffer_lines(buf))
         assert.is_nil((state.draft_text(buf)))
       elseif case[5] then
-        assert_boundary(buf, case[5][1], case[5][2], "after redo " .. round)
+        assert_boundary(buf, case[5], draft, "after redo " .. round)
       else
         verify("after redo " .. round)
       end
@@ -767,6 +761,68 @@ it("takes no conversation line as draft when an undo restores a deleted end of t
   assert_boundary(buf, conversation(4), { "x", "y" })
   for _ = 1, 2 do vim.cmd("silent redo") end
   assert.is_nil((state.draft_text(buf)))
+end)
+
+local function idle(buf)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  vim.wait(200, function() return vim.api.nvim_buf_get_changedtick(buf) ~= tick end, 1)
+end
+
+for name, case in pairs({
+  ["dd on the marker"] = { "10normal! dd", {}, { "x", "y" } },
+  ["a deletion on both sides"] = { "9,11delete", { [9] = false }, { "y" } },
+  ["J on the marker"] = { "10normal! J", {}, { " x", "y" } },
+  ["J on the last conversation line"] = { "9normal! J", { [9] = "turn 4 " }, { "x", "y" } },
+  ["x on the marker"] = { "10normal! x", {}, { "x", "y" } },
+  ["cc on the marker"] = { "10normal! cc", {}, { "x", "y" } },
+  ["typing on the marker"] = { "10normal! Aword", {}, { "word", "x", "y" } },
+  ["replacing the marker's text"] = { "10normal! ccword", {}, { "word", "x", "y" } },
+  ["deleting everything"] = { "%delete", "none", { "" } },
+}) do
+  it("restores the marker after " .. name .. ", and one undo reverts both", function()
+    local buf = transcript(conversation(4), { "x", "y" })
+    local history = case[2] == "none" and {} or conversation(4)
+    if case[2] ~= "none" then
+      if case[2][9] == false then table.remove(history, 9) elseif case[2][9] then history[9] = case[2][9] end
+    end
+    vim.cmd("silent " .. case[1])
+    undo_break()
+    idle(buf)
+    assert_boundary(buf, history, case[3])
+    vim.cmd("silent undo")
+    assert_boundary(buf, conversation(4), { "x", "y" })
+    vim.cmd("silent redo")
+    assert_boundary(buf, history, case[3])
+  end)
+end
+
+it("puts the cursor in the draft after an insert-mode <BS> joins the draft with the marker", function()
+  local buf = transcript(conversation(4), { "x", "y" })
+  vim.api.nvim_buf_set_text(buf, 9, #DRAFT, 10, 0, { "" })
+  vim.api.nvim_win_set_cursor(0, { 10, #DRAFT })
+  idle(buf)
+  assert_boundary(buf, conversation(4), { "x", "y" })
+  assert.same({ 11, 0 }, vim.api.nvim_win_get_cursor(0))
+end)
+
+it("does not restore the marker after an undo or in a buffer that is not modifiable", function()
+  local buf = transcript(conversation(4), { "x", "y" })
+  vim.v.errmsg = ""
+  vim.cmd("silent 10delete")
+  vim.bo[buf].modifiable = false
+  vim.wait(20)
+  assert.equals("", vim.v.errmsg)
+  vim.bo[buf].modifiable = true
+  assert.is_nil(state.draft_row(buf))
+  assert.equals("x\ny", (state.draft_text(buf)))
+  vim.cmd("silent undo")
+  vim.cmd("silent 10delete")
+  undo_break()
+  vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "z" })
+  vim.cmd("silent undo")
+  vim.wait(20)
+  assert.equals("", vim.v.errmsg)
+  assert.is_nil(state.draft_row(buf))
 end)
 
 it("keeps a line pasted below the marker in the draft when the marker is deleted next", function()
@@ -1067,7 +1123,7 @@ for name, reloads in pairs({ ["reloads, deleted markers, edits"] = true, ["delet
       math.randomseed(seed)
       local buf, path = session()
       vim.api.nvim_set_current_buf(buf)
-      local current, states, trace = nil, {}, {}
+      local current, states, trace, removed = nil, {}, {}, false
       local function text(prefix, most)
         local lines = {}
         for i = 1, math.random(most) do lines[i] = math.random(5) == 1 and DRAFT or prefix .. math.random(1000) end
@@ -1080,9 +1136,11 @@ for name, reloads in pairs({ ["reloads, deleted markers, edits"] = true, ["delet
       end
       local function travel(...)
         for _, command in ipairs({ ... }) do
+          local at = seq()
           if command == "redo" or seq() > states.first then vim.cmd("silent " .. command) end
+          current = assert(states[seq()], "no state " .. seq())
+          removed = removed and seq() == at
         end
-        current = assert(states[seq()], "no state " .. seq())
       end
       local function tracked() return state.draft_text(buf) == table.concat(current.draft, "\n") end
       local function repaired() return { history = current.history, draft = current.draft, marker = true } end
@@ -1113,6 +1171,7 @@ for name, reloads in pairs({ ["reloads, deleted markers, edits"] = true, ["delet
           if not current.marker then return end
           set(#current.history, #current.history + 1, {})
           current = { history = current.history, draft = current.draft }
+          removed = true
         end,
         undo = function() travel("undo") end,
         redo = function() travel("redo") end,
@@ -1152,7 +1211,16 @@ for name, reloads in pairs({ ["reloads, deleted markers, edits"] = true, ["delet
         end
         states[seq()] = current
         verify(label)
-        if math.random(2) == 1 then vim.wait(0) end
+        if math.random(2) == 1 then
+          if removed and not current.marker and tracked() then
+            current = repaired()
+            if #current.draft == 0 then current.draft = { "" } end
+            states[seq()] = current
+          end
+          removed = false
+          vim.wait(10, function() return state.draft_row(buf) ~= nil end, 1)
+          verify(label .. " and an idle editor")
+        end
       end
       vim.cmd("enew!")
       vim.api.nvim_buf_delete(buf, { force = true })
@@ -1242,6 +1310,53 @@ it("saves a transcript whose ftplugin is the first to load straps", function()
   assert.matches("café", read(path), 1, true)
   assert.matches("arrow →", read(path), 1, true)
 end)
+
+for name, case in pairs({
+  ["dd"] = { "4Gdd", { "c1", "c2" }, { "x", "y" } },
+  ["J"] = { "3GJ", { "c1", "c2 " }, { "x", "y" } },
+  ["an insert-mode <BS> at the start of the draft"] = { "5G0i<BS>new<Esc>", { "c1", "c2" }, { "newx", "y" } },
+  ["typing on the marker line"] = { "4GAword<Esc>", { "c1", "c2" }, { "word", "x", "y" } },
+  ["cc and typing"] = { "4Gccword<Esc>", { "c1", "c2" }, { "word", "x", "y" } },
+  ["a visual deletion across the marker"] = { "3GVjjd", { "c1" }, { "y" } },
+  ["A, <BS> and typing with pauses"] = { "4GA<BS>|<BS>|hello|<Esc>", { "c1", "c2" }, { "%%[straps:draft]hello", "x", "y" } },
+  ["A, <C-u> and typing with a pause"] = { "4GA<C-u>|hello<Esc>", { "c1", "c2" }, { "hello", "x", "y" } },
+  ["cc and typing with a pause"] = { "4Gcc|word|<Esc>", { "c1", "c2" }, { "word", "x", "y" } },
+  ["cc and two typed lines"] = { "4Gccword<CR>two<Esc>", { "c1", "c2" }, { "word", "two", "x", "y" } },
+  ["two lines typed after the marker"] = { "4GAone<CR>two<Esc>", { "c1", "c2" }, { "one", "two", "x", "y" } },
+  ["cc and a later edit without a pause"] = { "4Gccword<Esc>jx", { "c1", "c2" }, { "word", "", "y" }, 2 },
+  ["x on the marker"] = { "4Gx", { "c1", "c2" }, { "x", "y" } },
+  ["a typed word whose letters occur in the marker"] = { "4Gccstart<Esc>", { "c1", "c2" }, { "start", "x", "y" } },
+  ["dG on the marker and new text"] = { "4GdG|inew<Esc>", { "c1", "c2" }, { "new" }, 2 },
+}) do
+  it("restores the marker for typed keys after " .. name .. ", and u brings back the old text", function()
+    local args, env, home = editor({ "--headless", "--embed" })
+    local channel = vim.fn.jobstart(args, { rpc = true, env = env, clear_env = true })
+    local function lua(code, ...) return vim.rpcrequest(channel, "nvim_exec_lua", code, { ... }) end
+    lua([[require("straps").setup({ session_dir = ... .. "/s", render = false, terminal_status = false })
+      vim.o.backspace = "indent,eol,start"
+      _G.state = require("straps.state")
+      _G.buf = _G.state.new_session()
+      vim.api.nvim_set_current_buf(_G.buf)]], home)
+    lua([[vim.api.nvim_buf_set_lines(_G.buf, 0, -1, false, { "%%[straps:user]%%", "c1", "c2", "%%[straps:draft]%%", "x", "y" })
+      _G.state.reset_draft(_G.buf)
+      vim.cmd("let &l:undolevels = &l:undolevels")]])
+    local function press(keys)
+      for part in keys:gmatch("[^|]+") do
+        vim.rpcrequest(channel, "nvim_input", part)
+        vim.wait(40)
+      end
+    end
+    local function shown()
+      return { lua("return vim.api.nvim_buf_get_lines(_G.buf, 1, -1, false)"), lua("return _G.state.draft_row(_G.buf) or -1") }
+    end
+    press(case[1])
+    assert.same({ joined(case[2], case[3]), #case[2] + 1 }, shown())
+    press(("u"):rep(case[4] or 1))
+    assert.same({ joined({ "c1", "c2" }, { "x", "y" }), 3 }, shown())
+    vim.fn.jobstop(channel)
+  end)
+end
+
 
 local function terminal(columns)
   local args, env, home = editor({ "--cmd", ("set columns=%d lines=20"):format(columns), "--listen", vim.fn.tempname() })

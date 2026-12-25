@@ -53,9 +53,10 @@ local function first_marker(bufnr, first, last)
   end
 end
 
-local function find_draft(bufnr)
-  local row = first_marker(bufnr, 0, vim.api.nvim_buf_line_count(bufnr))
-  drafts[bufnr] = { separators = { row }, start = row and row + 1, lines = vim.api.nvim_buf_line_count(bufnr) }
+local function find_draft(bufnr, crossed)
+  local lines = vim.api.nvim_buf_line_count(bufnr)
+  local row = first_marker(bufnr, 0, lines)
+  drafts[bufnr] = { separators = { row }, start = row and row + 1, lines = lines, found = true, crossed = crossed }
 end
 
 local function moved_row(row, first, old_last, new_last)
@@ -68,7 +69,8 @@ local function undoing(bufnr) return vim.fn.undotree(bufnr).synced == 1 end
 local function apply_change(bufnr, draft, first, old_last, new_last)
   local inserted, lines = first_marker(bufnr, first, new_last), vim.api.nvim_buf_line_count(bufnr)
   if first == 0 and new_last == lines and (inserted or undoing(bufnr)) then
-    return { separators = { inserted }, start = inserted and inserted + 1, lines = lines }
+    local crossed = draft.crossed or not inserted
+    return { separators = { inserted }, start = inserted and inserted + 1, lines = lines, found = true, crossed = crossed }
   end
   local separators, count = {}, #draft.separators
   for _, row in ipairs(draft.separators) do
@@ -83,13 +85,19 @@ local function apply_change(bufnr, draft, first, old_last, new_last)
     or (not separator and first <= start and undoing(bufnr)))
   if accepted then separators[#separators + 1] = inserted end
   separator = separators[#separators]
+  if removed and not separator and draft.found and undoing(bufnr) and first_marker(bufnr, new_last, lines) then start = nil end
   local crossed = draft.crossed
   if crossed and not separator and start and first <= start and start <= new_last and undoing(bufnr) then start = nil end
   if start and not separator and count == 0 and first < draft.start and draft.start < old_last and old_last ~= new_last then
     crossed = true
   end
-  return { separators = separators, start = separator and separator + 1 or start, lines = lines, crossed = crossed },
-    not accepted and inserted or nil
+  return {
+    separators = separators,
+    start = separator and separator + 1 or start,
+    lines = lines,
+    found = draft.found and not accepted,
+    crossed = crossed,
+  }, not accepted and inserted or nil
 end
 
 local function follow_change(bufnr, tick, first, old_last, new_last)
@@ -123,7 +131,7 @@ local function draft_start(bufnr)
   if not watched[bufnr] then
     watched[bufnr] = vim.api.nvim_buf_attach(bufnr, false, {
       on_lines = function(_, buf, tick, first, old_last, new_last) follow_change(buf, tick, first, old_last, new_last) end,
-      on_reload = function(_, buf) find_draft(buf) end,
+      on_reload = function(_, buf) find_draft(buf, drafts[buf] and drafts[buf].crossed) end,
       on_detach = function(_, buf) watched[buf], drafts[buf] = nil, nil end,
     })
   end

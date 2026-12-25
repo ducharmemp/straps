@@ -1,5 +1,6 @@
 local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.runtimepath:prepend(root)
+vim.env.ANTHROPIC_API_KEY = "synthetic-key"
 require("straps").setup({
   session_dir = vim.fn.tempname(), render = false, blank_nudge_limit = 0, provider = "anthropic", model = "conversation-fixture",
   models = { { id = "conversation-fixture", context = 128000, max_output = 4096 } }, max_tokens = 4096,

@@ -103,9 +103,8 @@ function M.account(prepared, ctx)
     input_limit = math.min(input_limit or math.huge, combined - reserve)
   end
   assert(input_limit and input_limit > 0, "context management: unknown input allowance; configure input_limit or context_limit")
-  if not (ctx and ctx.bufnr and held(ctx.bufnr)) then
-    input_limit = input_limit - (positive(cfg.reserve_tokens) or 4096)
-  end
+  local kept = ctx and ctx.bufnr and held(ctx.bufnr) and 0 or positive(cfg.reserve_tokens) or 4096
+  input_limit = input_limit - kept
   assert(input_limit > 0, "context management: retrieval reserve exhausts input allowance")
   local body = state.utf8_scrub(vim.json.encode(prepared.body))
   local margin = positive(cfg.safety_margin) or 1.3
@@ -113,7 +112,7 @@ function M.account(prepared, ctx)
   local count = math.ceil(#body / (positive(cfg.bytes_per_token) or 3) * margin) + 64
   local budget = { tokens = count, limit = input_limit, source = "wire-byte estimate", exact = false,
     safety_margin = margin, provider = prepared.provider, model = prepared.model, route = prepared.route,
-    output_reserve = reserve, fingerprint = vim.fn.sha256(body),
+    output_reserve = reserve, window_left = combined and combined - reserve - kept - count, fingerprint = vim.fn.sha256(body),
     cache = { configured_retention = require("straps").config.cache_ttl, observed = "unknown", expiry = "unknown" } }
   if ctx and ctx.bufnr and cfg.enabled == true and not ctx.context_isolated and not ctx.context_summary then
     local observed = require("straps.context_calibration").estimate(ctx.bufnr, prepared,
@@ -1076,19 +1075,23 @@ function M.boundary(bufnr, ctx, run, tools, note, allowance)
   end
   return final
 end
+local LIMIT_DIGITS_TOKENS = 8
+
+local function fit_thinking_tokens(input, wanted, ctx)
+  if wanted == 0 then return end
+  local left = count(input, ctx).window_left
+  input.context_thinking_tokens = left and math.max(0, math.min(wanted, math.floor(left) - LIMIT_DIGITS_TOKENS)) or wanted
+end
+
 function M.summarize(req, ctx)
   assert(type(req) == "table" and type(req.sources) == "table", "context summary: missing sources")
   local input = { system = req.system,
     messages = { { role = "user", content = { { type = "text", text = vim.json.encode(req.sources) } } } },
-    tools = {}, context_max_output = req.max_output_tokens, context_thinking_tokens = req.thinking_tokens }
+    tools = {}, context_max_output = req.max_output_tokens }
   assert(positive(input.context_max_output), "context summary: missing output limit")
   local isolated = setmetatable({ context_isolated = true, emit = function() end }, { __index = ctx })
+  fit_thinking_tokens(input, req.thinking_tokens or 0, isolated)
   local budget = count(input, isolated)
-  local excess = budget.tokens - budget.limit
-  if excess > 0 and (req.thinking_tokens or 0) > 0 then
-    input.context_thinking_tokens = math.max(0, req.thinking_tokens - excess)
-    budget = count(input, isolated)
-  end
   assert(budget.tokens <= budget.limit, "context summary: provider input allowance exceeded")
   local prepared = prepare(input, isolated)
   assert(prepared.route ~= "codex", "context summary: Codex output-cap support has not been established for summary generation")

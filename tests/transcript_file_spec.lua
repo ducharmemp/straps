@@ -646,14 +646,16 @@ for name, case in pairs({
   [":%! that drops lines"] = { "%!grep -v '^turn 2\\|^y'", changed_history(6, 8), { "x", "z" } },
   [":%! that adds lines"] = { "%!sed 's/^turn 2/new\\n&/'", changed_history(6, 7, "new"), { "x", "y", "z" } },
   [":%! that drops the marker"] = { "%!grep -v draft", HISTORY_4, { "x", "y", "z" }, true },
-  ["a filter over the end of the conversation"] = { "7,9!sort -r", changed_history(6, 10, "turn 4", "turn 3", "turn 2"), { "x", "y", "z" } },
+  ["a filter over the end of the conversation"] = { "7,9!sort -r", changed_history(6, 10, "turn 4", "turn 3", "turn 2"),
+    { "x", "y", "z" } },
   ["a filter over the marker's neighbours"] = { "9,11!cat", HISTORY_4, { "x", "y", "z" } },
   ["a filter that drops the marker and its neighbours"] = { "9,11!grep -v draft", HISTORY_4, { "x", "y", "z" }, true },
   [":g that deletes conversation lines"] = { "g/^turn/d", HISTORY, { "x", "y", "z" } },
   [":g that deletes the marker"] = { "g/draft/d", HISTORY_4, { "x", "y", "z" }, true },
   [":g that moves lines"] = { "g/^turn/move 5", changed_history(5, 10, "turn 4", "turn 3", "turn 2", "turn 1"), { "x", "y", "z" } },
   ["J on the line above the marker"] = { "9normal! J", changed_history(8, 10, "turn 4 " .. DRAFT), { "x", "y", "z" }, true },
-  ["J on the marker"] = { "10normal! J", changed_history(9, 10, DRAFT .. " x"), { "y", "z" }, true, { HISTORY_4, { DRAFT .. " x", "y", "z" } } },
+  ["J on the marker"] = { "10normal! J", changed_history(9, 10, DRAFT .. " x"), { "y", "z" }, true,
+    { HISTORY_4, { DRAFT .. " x", "y", "z" } } },
   ["typing after the marker"] = { "10normal! A!", changed_history(9, 10, DRAFT .. "!"), { "x", "y", "z" }, true },
   ["typing in the marker"] = { "10normal! 5l5s#", changed_history(9, 10, "%%[st#draft]%%"), { "x", "y", "z" }, true },
   ["a new line above the marker"] = { "10normal! Onew", changed_history(9, 10, "new"), { "x", "y", "z" } },
@@ -733,10 +735,41 @@ it("takes a marker in the replaced lines of the old separator as the separator",
 end)
 
 it("takes the first marker of a new text for the whole buffer as the separator", function()
-  local buf = transcript(conversation(1), { "x", "y" })
+  local buf = transcript(conversation(1), { "x", "y", "z", "v", "w" })
   vim.cmd("silent 7delete")
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, joined(conversation(9), { "a", DRAFT, "b" }))
-  assert_boundary(buf, conversation(9), { "a", DRAFT, "b" })
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, joined(conversation(9), { "a" }))
+  assert_boundary(buf, conversation(9), { "a" })
+end)
+
+it("takes no conversation line as draft when an undo removes a pasted marker after an undo of :edit!", function()
+  local buf, path = transcript(conversation(4), { "x", "y" })
+  vim.api.nvim_buf_set_lines(buf, 7, 7, false, { DRAFT })
+  state.persist(buf)
+  write(path, table.concat(joined(conversation(2), { "other" }), "\n") .. "\n")
+  vim.cmd("silent edit!")
+  vim.cmd("silent undo")
+  assert.equals(7, state.draft_row(buf))
+  vim.cmd("silent undo")
+  assert.same(joined(conversation(4), { "x", "y" }), buffer_lines(buf))
+  assert.is_nil((state.draft_text(buf)))
+end)
+
+it("takes no appended line as draft when a redo returns to a text that had no draft", function()
+  local buf, path = transcript(conversation(4), { "x", "y" })
+  vim.cmd("silent 10delete")
+  write(path, table.concat(joined(conversation(2), { "other" }), "\n") .. "\n")
+  vim.cmd("silent edit!")
+  vim.cmd("silent undo")
+  assert.is_nil((state.draft_text(buf)))
+  state.append(buf, "assistant", nil, "answer")
+  vim.cmd("silent undo")
+  vim.cmd("silent undo")
+  assert_boundary(buf, conversation(4), { "x", "y" })
+  for _ = 1, 2 do
+    vim.cmd("silent redo")
+    assert.is_nil((state.draft_text(buf)))
+  end
+  assert.equals("answer", vim.api.nvim_buf_get_lines(buf, -2, -1, false)[1])
 end)
 
 it("keeps a boundary without a marker through an edit of the lines around it and an undo", function()
@@ -758,6 +791,7 @@ end)
 it("reads no draft after the undo of a filter over a whole buffer that has no marker", function()
   local buf = transcript(conversation(4), { "x", "y" })
   vim.cmd("silent 10delete")
+  undo_break()
   vim.cmd("silent %!sed 's/^turn 1/new\\n&/'")
   assert.equals("x\ny", state.draft_text(buf))
   vim.cmd("silent undo")
@@ -767,7 +801,7 @@ end)
 it("finds the draft after :noautocmd checktime, and in a BufReadPost callback of :checktime", function()
   for _, command in ipairs({ "noautocmd checktime", "checktime" }) do
     local buf, path = transcript(conversation(6), { "typed" })
-    write(path, table.concat(joined(conversation(1), { "other" }), "\n") .. "\n")
+    write(path, table.concat(joined(conversation(1), { "other", "lines" }), "\n") .. "\n")
     vim.uv.fs_utime(path, 1000, 1000)
     vim.o.autoread = true
     local row
@@ -775,7 +809,7 @@ it("finds the draft after :noautocmd checktime, and in a BufReadPost callback of
     vim.cmd("silent " .. command)
     vim.api.nvim_del_autocmd(id)
     assert.equals(command == "checktime" and 6 or nil, row)
-    assert_boundary(buf, conversation(1), { "other" }, command)
+    assert_boundary(buf, conversation(1), { "other", "lines" }, command)
   end
 end)
 

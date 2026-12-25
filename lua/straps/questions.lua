@@ -250,7 +250,7 @@ function M.ask(input, ctx)
     end
     for _, w in ipairs(wins) do
       local b = vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w)
-      if (w == win and b == bufnr) or vim.tbl_contains(bufs, b) then pcall(vim.api.nvim_win_close, w, true) end
+      if ((w == win or w == pwin) and b == bufnr) or vim.tbl_contains(bufs, b) then pcall(vim.api.nvim_win_close, w, true) end
     end
     for _, b in ipairs(bufs) do pcall(vim.api.nvim_buf_delete, b, { force = true }) end
     if return_focus and vim.api.nvim_win_is_valid(user_win) then pcall(vim.api.nvim_set_current_win, user_win) end

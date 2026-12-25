@@ -1077,9 +1077,11 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   line goes out as the user's text. It occurs when an undo or redo of a reload,
   or of a single change of every line, restores text whose separator the user
   had deleted. It also occurs when the user deletes lines on both sides of a
-  boundary that has no separator and undoes that deletion. The former draft text
-  is then conversation until an undo restores the separator or the user types a
-  marker line. If that restored text holds a marker line that the user typed in
+  boundary that has no separator and undoes that deletion, and when an undo
+  removes a separator that a load or reload found while a later marker line
+  exists. After such a state, a redo that removes the separator again also
+  leaves no draft. The former draft text is conversation until an undo restores
+  the separator or the user types a marker line. If that restored text holds a marker line that the user typed in
   the draft, that line is the separator, and the draft lines above it are
   conversation. The renderer conceals the marker, overlays the
   `you` role header with a muted `draft` label on the same line, and hides the

@@ -1586,7 +1586,7 @@ return function(req, ctx, image)
       local short = require("straps.short_request")
       local effort = short.effort("openai", model_entry)
       body.max_output_tokens = short.output_tokens(model_entry, req.context_max_output, req.context_thinking_tokens or 0)
-      if effort then body.reasoning = { effort = effort } end
+      body.reasoning = effort and { effort = effort } or nil
     end
   end
   local prepared = { body = body, provider = "openai", model = model_id, model_entry = model_entry,

@@ -296,9 +296,13 @@ it("gives isolated summaries low effort and separate room for thinking", functio
   prepared = registry.call("fn.provider", req, c)
   assert.are.equal(8704, prepared.body.max_output_tokens)
   assert.same({ effort = "low" }, prepared.body.reasoning)
+  straps.config.effort, straps.config.efforts = "test", { { name = "test", level = "high" } }
+  straps.config.openai_models[1].supported_reasoning_levels = { "medium", "high" }
+  assert.is_nil(registry.call("fn.provider", req, c).body.reasoning)
   c.context_isolated = false
   prepared = registry.call("fn.provider", req, c)
   assert.are.equal(512, prepared.body.max_output_tokens)
+  assert.same({ effort = "high" }, prepared.body.reasoning)
 end)
 
 it("rechecks pins added while a summary is generated", function()
@@ -347,10 +351,14 @@ end)
 
 it("sends the thinking room of the request and shrinks it to fit a small combined context", function()
   registry.define(saved_provider)
-  straps.config.provider, straps.config.llamacpp_model = "llamacpp", "local"
+  define("fn.anthropic_api_key", "return function() return 'synthetic-key' end")
+  straps.config.provider, straps.config.llamacpp_model, straps.config.model = "llamacpp", "local", "remote"
+  straps.config.models = { { id = "remote", context = 1000000 } }
+  local thinking = 3000
   straps.config.context_management.input_limit, straps.config.context_management.reserve_tokens = nil, 4096
-  local function limit(context, bytes)
-    straps.config.llamacpp_models = { { id = "local", context = context } }
+  local function limit(context, bytes, entry, context_limit)
+    straps.config.llamacpp_models = { vim.tbl_extend("force", { id = "local", context = context }, entry or {}) }
+    straps.config.context_management.context_limit = context_limit
     local c, sent = ctx(fixture()), nil
     local call = registry.call
     registry.call = function(name, req, at)
@@ -361,7 +369,7 @@ it("sends the thinking room of the request and shrinks it to fit a small combine
       return call(name, req, at)
     end
     local ok, err = pcall(management.summarize, { system = "s", sources = { { text = ("a"):rep(bytes) } },
-      max_output_tokens = 4096, thinking_tokens = 3000 }, c)
+      max_output_tokens = 4096, thinking_tokens = thinking }, c)
     registry.call = call
     return ok, ok and sent or err
   end
@@ -369,9 +377,33 @@ it("sends the thinking room of the request and shrinks it to fit a small combine
   local ok, sent = limit(12288, 6000)
   assert.is_true(ok, tostring(sent))
   assert.is_true(sent >= 4096 and sent < 7096, tostring(sent))
+  ok, sent = limit(12288, 5000, { max_output = 6000 })
+  assert.is_true(ok, tostring(sent))
+  assert.is_true(sent > 4096 and sent < 6000, tostring(sent))
+  thinking = 8192
+  for _, window in ipairs({ 12288, 16384 }) do
+    ok, sent = limit(nil, 6000, nil, window)
+    assert.is_true(ok, tostring(sent))
+    assert.is_true(sent > 4096 and sent < 12288, tostring(sent))
+  end
+  for bytes = 6000, 6011 do
+    ok, sent = limit(18000, bytes)
+    assert.is_true(ok, bytes .. ": " .. tostring(sent))
+    assert.is_true(sent > 9999 and sent < 12288, tostring(sent))
+  end
+  straps.config.context_management.input_limit = 8000
+  ok, sent = limit(nil, 6000, nil, 18000)
+  assert.is_true(ok, tostring(sent))
+  assert.is_true(sent > 9999 and sent < 12288, tostring(sent))
+  straps.config.context_management.input_limit = nil
+  ok, sent = limit(nil, 6000, nil, 18000.7)
+  assert.is_true(ok, tostring(sent))
+  assert.are.equal(math.floor(sent), sent)
   ok, sent = limit(12288, 20000)
   assert.is_false(ok)
   assert.is_truthy(tostring(sent):find("provider input allowance exceeded", 1, true))
+  straps.config.provider, straps.config.context_management.input_limit = "anthropic", 8000
+  assert.same({ true, 12288 }, { limit(nil, 6000) })
 end)
 
 it("suppresses rejected paid candidates until the effective model changes", function()

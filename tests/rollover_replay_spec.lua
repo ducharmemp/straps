@@ -67,6 +67,52 @@ it('uses the tool continuation before appending the summary instruction', functi
   check('unrelated', next(reasoning.snapshot(0, s, route, messages).native), nil)
 end)
 
+local function reduced_summary(change_key)
+  local buf, requests = state.new_session(), {}
+  local store = require('straps.rollover_store')
+  local capture, call = store.capture, registry.call
+  finally(function() store.capture, registry.call = capture, call end)
+  store.capture = function(b) return { path = vim.api.nvim_buf_get_name(b), lines = state.transcript_lines(b) } end
+  local req = { messages = { { role = 'user', content = { { type = 'text', text = 'start' } } } } }
+  for i, result in ipairs({ ('a'):rep(100000), 'recent' }) do
+    local id = tostring(i)
+    table.insert(req.messages, { role = 'assistant', content = { { type = 'tool_use', name = 'read_file', id = id, input = {} } } })
+    table.insert(req.messages, { role = 'user', content = { { type = 'tool_result', tool_use_id = id, content = result } } })
+  end
+  local key = 'key'
+  registry.call = function(name, input, ctx, ...)
+    if name == 'fn.openai_api_key' then return key, 'codex', 'A' end
+    if name == 'fn.provider' and ctx.context_summary and not ctx.context_prepare and change_key then key = 'new' end
+    return call(name, input, ctx, ...)
+  end
+  vim.system = function(cmd, opts, done)
+    if cmd[1] ~= vim.fn.exepath('curl') then return system(cmd, opts, done) end
+    table.insert(requests, vim.json.decode(opts.stdin))
+    error('captured summary')
+  end
+  local ctx = { bufnr = buf, cancelled = function() return false end, await = function(start) start(function() end) end }
+  local function snapshot(route)
+    local item = { type = 'reasoning', encrypted_content = 'private' }
+    return { route = route, native = { [4] = { item } }, retained = { [2] = { { before = 1, item = item } } } }
+  end
+  local _, err = pcall(require('straps.rollover').prepare, buf, ctx, req, function() return true end, nil, nil, snapshot)
+  return requests, tostring(err)
+end
+
+it('omits native and retained reasoning when Codex summarizes reduced tool output', function()
+  local requests, err = reduced_summary(false)
+  check('dispatch', requests[1] and #requests or err, 1)
+  local input = requests[1].input
+  check('omission', input[3].output, '[straps] Tool output omitted for rollover.')
+  check('no-replay', vim.json.encode(input):find('private', 1, true), nil)
+end)
+
+it('rejects a new Codex credential for the same account after preparing a reduced summary', function()
+  local requests, err = reduced_summary(true)
+  check('no-curl', #requests, 0)
+  check('credential', err:find('rollover: reasoning route changed', 1, true) ~= nil, true)
+end)
+
 it('rejects a credential change before a progress summary', function()
   local buf, requests = state.new_session(), 0
   require('straps.ui').show_session(buf, 'none')

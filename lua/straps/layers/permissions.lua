@@ -24,7 +24,7 @@ function M.register()
       .. " (not undo-reversible, its own category), exec (shell), lua (eval_lua and session executable extensions),"
       .. " net (fetch_url), define (global, protected or unclassified definitions; never grantable),"
       .. " spawn (subagents, fanout, send_message, watch_agent and unwatch_agent), and agent_tool"
-      .. " (message_app, ask_app, transcript excision changes and global tools an agent defines). Session skills use read."
+      .. " (transcript excision changes and global tools an agent defines). Session skills use read."
       .. " With no arguments it returns the categories spawn accepts in allow: { edit, delete, exec, lua, net, spawn }."
       .. " :Straps and :StrapsAuto add agent_tool to that list for session grants, including all."
       .. " registry.add_category(name) adds a category for tools that declare it and keeps read batches parallel."

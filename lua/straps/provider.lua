@@ -3667,7 +3667,7 @@ Permissions for registry_define:
   prompts again. No grant covers the define category. Global tools you
   define use agent_tool, including replacements. A lua grant does not
   cover their calls. A session agent_tool grant (included in all) covers
-  those calls, message_app, ask_app and changes by transcript_excise.
+  those calls and changes by transcript_excise.
   Replacing tool.registry_define in either scope makes its calls use define.
 - A child spawned with allow={"lua"} may make session extensions; a
   readonly child may define session skills; allow={"registry_define"} is
@@ -4557,7 +4557,7 @@ function M.register()
   define({
     name = "fn.compact",
     kind = "fn",
-    doc = "Mechanically compact old tool_use/tool_result block contents, except the user's answers to ask_user and ask_app and"
+    doc = "Compact old tool_use/tool_result blocks, except ask_user answers, phone messages in legacy ask_app results and"
       .. " their questions; a question's content field over 200 bytes becomes a stub. (bufnr, opts?) -> summary.",
     source = COMPACT_SRC,
   })

@@ -47,6 +47,7 @@ describe("whole transcript rollover", function()
       if name ~= "fn.provider" then return call(name, request, context, ...) end
       local p = { provider = "anthropic", model = "example", route = "anthropic", model_entry = cfg.models[1],
         output_reserve = 100, route_identity = route, body = vim.deepcopy(request) }
+      p.replay_route = { model = 'example' }
       if context.context_prepare then prepared = p; prepare_count = prepare_count + 1; return p end
       calls = calls + 1
       ask = request
@@ -214,7 +215,58 @@ describe("whole transcript rollover", function()
     assert.is_nil(run())
     assert.same(0, prepare_count)
   end)
+  local function check(label, actual, expected)
+    if vim.env.STRAPS_OMIT_BREAK == label then expected = 'counterfactual' end
+    assert(vim.deep_equal(actual, expected), 'failed: ' .. label)
+  end
+  it("omits the newest eligible tool output and keeps earlier messages and later answers", function()
+    req.messages = { req.messages[1] }
+    for i, name in ipairs({ 'grep', 'read_file', 'ask_user', 'ask_app' }) do
+      local id = tostring(i)
+      req.messages[#req.messages + 1] = { role = 'assistant', content = { { type = 'tool_use', id = id, name = name, input = {} } } }
+      req.messages[#req.messages + 1] = { role = 'user', content = {
+        { type = 'tool_result', tool_use_id = id, content = name:rep(({ 1500, 600, 100, 100 })[i]) } } }
+    end
+    local original = vim.deepcopy(req.messages)
+    run()
+    check('sent', calls, 1)
+    check('source', req.messages, original)
+    check('omitted', ask.messages[5].content[1].content, '[straps] Tool output omitted for rollover.')
+    original[5].content[1].content = ask.messages[5].content[1].content
+    check('preserved', vim.list_slice(ask.messages, 1, #original), original)
+  end)
+  it('checks the original reasoning snapshot even after reducing the summary', function()
+    cfg.models[1].context = 6000
+    req.messages[3].content[1].content = ('x'):rep(12000)
+    local version = 0
+    local _, err = pcall(rollover.prepare, buf, ctx, req, function() return true end, nil, nil, function(r)
+      version = version + 1
+      return { route = r, native = { version }, retained = {} }
+    end)
+    check('snapshot', tostring(err):match('rollover: reasoning changed'), 'rollover: reasoning changed')
+  end)
+  it('keeps the oldest result when two more bytes of savings meet the limit', function()
+    local notice = '[straps] Tool output omitted for rollover.'
+    local results = req.messages[3].content
+    results[1].content = notice .. 'xx'
+    for _, id in ipairs({ '2', '3' }) do
+      table.insert(req.messages[2].content, { type = 'tool_use', id = id, name = 'grep', input = {} })
+      table.insert(results, tonumber(id), { type = 'tool_result', tool_use_id = id, content = id == '3' and ('x'):rep(12000) or notice .. 'xx' })
+    end
+    cfg.models[1].context = 6000
+    run()
+    local bytes = #vim.json.encode(ask) - 2
+    while math.ceil(bytes * 1.3 / 3) == math.ceil((bytes + 2) * 1.3 / 3) do
+      req.system = req.system .. 'x'
+      bytes = bytes + 1
+    end
+    cfg.models[1].context = math.ceil(bytes * 1.3 / 3) + 64
+    run()
+    check('boundary', ask.messages[3].content[2].content, notice)
+    check('oldest', ask.messages[3].content[1].content, notice .. 'xx')
+  end)
   it("refuses an oversized summary request before generation", function()
+    req.messages[3].content[1].content = ('x'):rep(12000)
     cfg.models[1].context = 1400
     refuse("summary input allowance", 0)
   end)

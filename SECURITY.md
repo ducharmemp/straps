@@ -25,7 +25,7 @@ The `lua` category permits valid session-local `registry_define` requests for to
 
 These rules classify dispatched direct requests. Arbitrary Lua still runs with process privileges and can call registry APIs; the protected-name checks do not sandbox approved Lua. Guard freezing and guard vetoes remain independent of confirmation. A restricted child with `lua` may define and invoke ordinary session extensions; a readonly child may define session skills. A bare `allow={"registry_define"}` is denied.
 
-`:Straps agent_tool` and `:StrapsAuto agent_tool` let the session call `message_app`, `ask_app` and global tools an agent defines, and excise transcript blocks without confirmation. Both commands include `agent_tool` in `all`. Listing transcript blocks uses `read`. The grant does not cover global definitions or add `agent_tool` to the categories `spawn` accepts in `allow`. Combined manual approval for defining and using an extension is deferred.
+`:Straps agent_tool` and `:StrapsAuto agent_tool` let the session call global tools an agent defines and excise transcript blocks without confirmation. Both commands include `agent_tool` in `all`. Listing transcript blocks uses `read`. The grant does not cover global definitions or add `agent_tool` to the categories `spawn` accepts in `allow`. Combined manual approval for defining and using an extension is deferred.
 
 ### Edit-category substitution
 

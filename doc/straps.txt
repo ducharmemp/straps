@@ -1684,8 +1684,9 @@ setting for the threshold. Overrides of the provider dispatcher, active
 backend or request builder disable rollover.
 
 Straps appends a handoff instruction to the ordinary conversation. It
-keeps the system prompt, tool definitions, model, effort and eligible
-reasoning replay so the provider can reuse a cached prefix. Cache hits
+keeps the system prompt, tool definitions, model and effort. When the
+summary fits without omissions, Straps includes eligible reasoning replay
+so the provider can reuse a cached prefix. Cache hits
 depend on the provider and cache lifetime. If the model requests a tool,
 Straps rejects the summary without running the tool.
 
@@ -1696,8 +1697,14 @@ in reasoning replay. Without a match or valid usage, or after a credential
 retry, Straps estimates the whole request.
 
 The summary estimate uses the same rules and includes the extra instruction.
-If the request exceeds the summary input allowance, Straps stops on the
-current transcript before sending it. Straps estimates the successor in full.
+If the request exceeds the summary input allowance, Straps replaces tool
+output with omission notices in the summary copy, newest first. This order
+preserves more of the prefix for possible cache reuse. Straps keeps
+`ask_user` and legacy `ask_app` results. It skips output no larger than the notice
+after JSON encoding. The predecessor retains the full output. Straps
+estimates the modified request in full without reasoning replay. If the
+request still exceeds the allowance, Straps stops before sending it.
+Straps estimates the successor in full.
 
 If steering arrives during summarization, Straps discards the stale summary
 and retries with the new messages up to three times per turn. A fourth
@@ -1711,7 +1718,7 @@ summary fails, Straps stops without switching transcripts. On success, the
 same buffer and run continue in a new .straps file. Straps copies the system
 text, links to the predecessor and preserves the original and latest marked
 human submissions when present. It never guesses who wrote unmarked text. It
-also copies your answers to `ask_user` and `ask_app` with the calls that asked,
+also copies your `ask_user` and legacy `ask_app` answers with their questions,
 newest first, until the copies reach 32000 bytes, or fewer when the successor
 would be too large. The successor holds only what the summary says about the
 other answers.
@@ -1750,8 +1757,8 @@ Manual archive preview settings inside `context_management`:
   retry             true explicitly retries a failed summary source/config.
   summary           Bounded generation settings; see below.
 
-Neither mode archives your `ask_user` answers, the phone messages in `ask_app`
-results or their questions. Summary mode leaves the whole interval that
+Neither mode archives your `ask_user` answers, phone messages in legacy
+`ask_app` results or their questions. Summary mode leaves the whole interval that
 contains one of them.
 
 Mechanical mode archives old eligible tool results and replaces them with
@@ -2033,10 +2040,9 @@ category. Straps allows `read` without a grant. No grant covers `define`.
 straps-classifier has a separate auto mode, set with `best_effort.auto`
 (|straps-classifier-auto|); a grant does not turn it on.
 
-|:StrapsAuto| agent_tool lets the session call `message_app`, `ask_app` and
-global tools an agent defines without a prompt. The grant also lets the
-session excise transcript blocks. Listing blocks with `transcript_excise`
-uses `read`. Defining global tools requires confirmation.
+|:StrapsAuto| agent_tool lets the session call global tools an agent defines
+and excise transcript blocks without a prompt. Listing blocks with
+`transcript_excise` uses `read`. Defining global tools requires confirmation.
 
 The `lua` category also covers structurally valid session-local
 `registry_define` requests for tools, hooks and functions. Straps assigns
@@ -3080,8 +3086,8 @@ those blocks' contents with a one-line `[excised: ...]` receipt, so a finished
 side quest stops being replayed in later requests. It cannot delete a block,
 cannot write text other than the receipt, and never touches the system block,
 a block you wrote or the turn in flight. Your answer to `ask_user` counts as a
-block you wrote, and so does a phone message in an `ask_app` result, whether it
-quotes the question or not. The question that such a result belongs to is
+block you wrote. The same rule covers a phone message in a legacy `ask_app`
+result, whether it quotes the question or not. The question itself is
 locked too. Naming one of these blocks in `blocks` is an error and excises nothing; a
 `range` skips it. Notices from the harness
 or an agent can be excised. `session` targets a subagent's transcript instead.
@@ -3891,9 +3897,10 @@ fn.tool_display(name, input)	Format the expanded tool header. Overrides
 						*fn.compact*
 fn.compact(bufnr, opts?)	Mechanically shrink old tool block contents;
 				returns a summary. |:StrapsCompact|. Keeps each
-				`ask_user` answer and each phone message in an
-				`ask_app` result, with its question. A question's
-				`content` over 200 bytes becomes a one-line stub.
+				`ask_user` answer and each phone message in a
+				legacy `ask_app` result with its question. If
+				the question's `content` exceeds 200 bytes,
+				Straps replaces it with a one-line stub.
 						*fn.log*
 fn.log(ev)			Append a JSONL event to |straps-config|
 				`log_file` (no-op when unset).

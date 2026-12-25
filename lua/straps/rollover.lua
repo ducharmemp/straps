@@ -206,6 +206,22 @@ local function parse_candidate(lines, humans)
   return parsed
 end
 
+local omitted = '[straps] Tool output omitted for rollover.'
+
+local function reducible_results(messages)
+  local answers, results = {}, {}
+  for _, message in ipairs(messages) do
+    for _, part in ipairs(type(message.content) == 'table' and message.content or {}) do
+      if part.type == 'tool_use' and (part.name == 'ask_user' or part.name == 'ask_app') then
+        answers[part.id] = true
+      elseif part.type == 'tool_result' and not answers[part.tool_use_id] and type(part.content) == 'string' then
+        local savings = #vim.json.encode(part.content) - #vim.json.encode(omitted)
+        if savings > 0 then results[#results + 1] = { part = part, savings = savings } end
+      end
+    end
+  end
+  return results
+end
 function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
   if not M.eligible(bufnr) then return end
   local cfg = require("straps").config
@@ -240,15 +256,33 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
   local summary = vim.deepcopy(req)
   summary.messages[#summary.messages + 1] = { role = 'user', content = { { type = 'text', text = instruction } } }
   local size, allowance, summary_body = checked(summary, replay, observations[bufnr])
-  assert(size <= allowance, 'rollover: request exceeds summary input allowance')
-  if snapshot and ordinary.replay_route then isolated.rollover_replay = snapshot(ordinary.replay_route) end
+  local reduced = size > allowance
+  if reduced then
+    local results = reducible_results(summary.messages)
+    local remaining = 0
+    for i = #results, 1, -1 do
+      local result = results[i]
+      result.part.content = omitted
+      remaining = remaining - result.savings
+      if remaining <= 0 or i == 1 then
+        size, allowance, summary_body = checked(summary, 0)
+        if size <= allowance then break end
+        remaining = math.floor((size - allowance - 1) * 3 / 1.3) + 1
+      end
+    end
+    assert(size <= allowance, 'rollover: request exceeds summary input allowance')
+  end
+  local original_replay = snapshot and ordinary.replay_route and snapshot(ordinary.replay_route)
+  if original_replay then
+    isolated.rollover_replay = reduced and { route = original_replay.route, native = {}, retained = {} } or original_replay
+  end
   isolated.rollover_guard = function(p)
     validate()
     assert(vim.deep_equal(route(p), expected), "rollover: provider route changed before summary dispatch")
     local _, max = account(p, cfg)
     assert(size <= max and vim.deep_equal(summary_body, p.body), 'rollover: unsafe summary dispatch')
-    if isolated.rollover_replay then
-      assert(vim.deep_equal(isolated.rollover_replay, snapshot(ordinary.replay_route)), 'rollover: reasoning changed')
+    if original_replay then
+      assert(vim.deep_equal(original_replay, snapshot(ordinary.replay_route)), 'rollover: reasoning changed')
     end
   end
   local response = registry.call("fn.provider", summary, isolated)

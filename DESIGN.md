@@ -2100,8 +2100,8 @@ breakpoints so the replayed prefix becomes a server-side cache hit:
   - Keep intact: the system block, every user block, every assistant text
     block, and everything belonging to the last `opts.keep_turns` (default 2,
     or `config.compact_keep_turns`) assistant turns.
-  - Keep intact too: each `ask_user` answer and each phone message in an
-    `ask_app` result, with its question (`state.user_answers`, the rule that
+  - Keep intact too: each `ask_user` answer and each phone message in a
+    legacy `ask_app` result, with its question (`state.user_answers`, the rule that
     `transcript_excise` uses). A stub cuts the text to 80 bytes, and the
     classifier does not read a stub as the user's words. One field of such a
     question does change: a `content` string longer than 200 bytes becomes the
@@ -2147,11 +2147,11 @@ breakpoints so the replayed prefix becomes a server-side cache hit:
 
 For ordinary requests, Straps keeps the last complete native request’s input count and request fingerprints in memory per buffer. The count includes cache reads and writes. The provider, model, route and account must match. The previous history must remain a prefix, ignoring Anthropic cache marker placement. Straps adds a byte estimate for appended items, changed request fields and growth in reasoning replay. It takes no credit for removed fields or reduced replay. A mismatch, missing or invalid usage, a credential retry or an ineligible dispatch leaves the next check with the full request estimate.
 
-Rollover appends a user message requesting a historical handoff to a copy of the ordinary request. The system prompt, tools, structured history, model, effort and cache identity stay in place so the provider can reuse the prefix. The summary uses a copy of eligible reasoning replay from the ordinary conversation. It cannot commit new reasoning. Straps checks the route, request body and replay before dispatch. It rejects tool calls without executing them.
+Rollover appends a user message requesting a historical handoff to a copy of the ordinary request. The system prompt, tools, structured history, model, effort and cache identity stay in place so the provider can reuse the prefix. When the summary fits without omissions, it uses a copy of eligible reasoning replay from the ordinary conversation. It cannot commit new reasoning. Straps checks the route, request body and replay before dispatch. It rejects tool calls without executing them.
 
-The same input estimate applies to the summary, including the extra instruction. If the request exceeds its allowance, Straps stops before sending it. The successor gets a separate full estimate.
+The same input estimate applies to the summary, including the extra instruction. If the request exceeds its allowance, Straps replaces tool output in the summary copy with omission notices, newest first, to preserve more of the conversation prefix for cache reuse. It keeps call and result pairs, skips results no larger than the notice after JSON encoding and preserves `ask_user` and legacy `ask_app` results. Straps estimates the modified request in full without reasoning replay and checks the original replay snapshot and route before dispatch. If the request still exceeds its allowance, Straps stops before sending it. The successor gets a separate full estimate.
 
-An unsubmitted draft defers rollover. A refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It copies the original and latest marked human submissions when present. It never promotes unmarked text to a human submission. It copies the user's answers in `ask_user` and `ask_app` results (`state.user_answers`) as whole `tool_use` and `tool_result` blocks, in transcript order with the submissions, so that the classifier still reads them as the user's words. It takes the newest answers first and stops at 32,000 bytes. If the successor stays above the threshold, it tries 8,000 bytes and then no answers. Each call id is copied once. Active goals retain their reviewer and remaining continuations. Straps repeats the goal text and latest untrusted review feedback after the summary. New ordinary submissions use the `editable` marker suffix. Rollover reads their current text and removes one separator before the next block. For older submissions and instructions with piped data, rollover checks the predecessor’s line count and digest. It copies the instruction into an editable block without the piped data or digest. If either required submission fails validation, rollover reports its marker line. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
+An unsubmitted draft defers rollover. A refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It copies the original and latest marked human submissions when present. It never promotes unmarked text to a human submission. It copies the user's answers in `ask_user` and legacy `ask_app` results (`state.user_answers`) as whole `tool_use` and `tool_result` blocks, in transcript order with the submissions, so that the classifier still reads them as the user's words. It takes the newest answers first and stops at 32,000 bytes. If the successor stays above the threshold, it tries 8,000 bytes and then no answers. Each call id is copied once. Active goals retain their reviewer and remaining continuations. Straps repeats the goal text and latest untrusted review feedback after the summary. New ordinary submissions use the `editable` marker suffix. Rollover reads their current text and removes one separator before the next block. For older submissions and instructions with piped data, rollover checks the predecessor’s line count and digest. It copies the instruction into an editable block without the piped data or digest. If either required submission fails validation, rollover reports its marker line. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
 
 When steering arrives during a successful summary request, Straps checks the saved session and requires an empty draft. Submitting a draft can change the buffer tick, modified flag and file change time. The retry check ignores those fields and compares the file identity and contents. Commit still compares the full snapshot. Straps discards the summary, drains the queue and prepares the same turn again without repeating turn hooks or tool restoration. After three retries, another interruption stops the run, and the user's queued messages go back to the draft.
 
@@ -2768,7 +2768,7 @@ table written to `vim.b` reads back as a list.
     `[straps]` notice (`state.notice_of`); a block with marker attributes
     (a submission or a spawn's task) always does. A `tool_result` counts as the
     user's when its call is `ask_user` and it holds an answer, or when its call
-    is `ask_app` and it carries the messenger's `reply_to` field (an answer that
+    is a legacy `ask_app` call and it carries the messenger's `reply_to` field (an answer that
     quotes the question) or its `note` field (a phone message that does not).
     This lock does not make an `ask_app` answer count as the user's words for
     the classifier. The `tool_use` of such a result is locked
@@ -2811,7 +2811,7 @@ Default hooks registered here:
   session tools an agent defines or restores); `net` (fetch_url);
   `define` (direct global definitions, malformed/unclassified definition
   requests, and protected definitions); `spawn` (spawn, spawn_wait,
-  send_message, watch_agent, unwatch_agent, fanout); `agent_tool` (`message_app`, `ask_app`, changes by
+  send_message, watch_agent, unwatch_agent, fanout); `agent_tool` (changes by
   `transcript_excise` and global tools an agent defines). Session skill definitions
   use `read`, although they mutate the session registry. Protected names are
   `hook.confirm`, `fn.capability`, `fn.readonly_policy`, `tool.registry_define`,

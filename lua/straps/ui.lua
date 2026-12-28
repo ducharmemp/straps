@@ -2982,7 +2982,7 @@ function M.key_reference(bufnr)
   for name, cmd in pairs(vim.api.nvim_get_commands({})) do
     if vim.startswith(name, "Straps") and not hidden[name] then
       local group = COMMAND_GROUP[name] or "Extensions"
-      local desc = cmd.definition or ""
+      local desc = cmd.desc and cmd.desc ~= "" and cmd.desc or cmd.definition or ""
       if vim.startswith(desc, "straps:") then desc = vim.trim(desc:sub(#"straps:" + 1)) end
       groups[group] = groups[group] or {}
       table.insert(groups[group], { ":" .. name, desc })

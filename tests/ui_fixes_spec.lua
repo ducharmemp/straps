@@ -433,7 +433,8 @@ it("10: :StrapsAuto completes from grantable categories and accepts all", functi
 end)
 
 it("17: StrapsAuto desc has the straps: prefix", function()
-  assert(vim.api.nvim_get_commands({}).StrapsAuto.definition:find("^straps:"))
+  local command = vim.api.nvim_get_commands({}).StrapsAuto
+  assert((command.desc or command.definition):find("^straps:"))
 end)
 
 it("18: every session-only command warns with one shared message off a session", function()

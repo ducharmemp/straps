@@ -1,7 +1,7 @@
 local M = {}
 
 local tools = { spawn = true, spawn_wait = true, send_message = true }
-local child_routes, approvals, pending = {}, {}, {}
+local child_routes, child_tokens, approvals, pending = {}, {}, {}, {}
 local spawn_process = vim.system
 local provider_transport = require("straps.provider_transport")
 local transport_system = provider_transport.system
@@ -96,7 +96,7 @@ local function route(buf, provider_override)
       else
         local claims = oauth.jwt_payload(credential.access)
         local principal = claims and claims.sub
-        account = vim.fn.sha256(type(principal) == "string" and principal ~= "" and principal or credential.access)
+        account = type(principal) == "string" and principal ~= "" and vim.fn.sha256(principal) or oauth.login_identity(credential)
         refresh_endpoint = oauth.TOKEN_URL
       end
     else
@@ -200,11 +200,11 @@ function M.approve(ctx, facts, validate)
 end
 
 function M.clear(buf)
-  child_routes[buf], approvals[buf], pending[buf] = nil, nil, nil
+  child_routes[buf], child_tokens[buf], approvals[buf], pending[buf] = nil, nil, nil, nil
 end
 
 function M.bind(child, facts)
-  child_routes[child] = vim.deepcopy(facts.child)
+  child_routes[child], child_tokens[child] = vim.deepcopy(facts.child), {}
 end
 
 function M.check_provider(ctx, argv)
@@ -212,6 +212,8 @@ function M.check_provider(ctx, argv)
   if not expected then return true end
   local current, _, credential_hash = resolved(ctx.bufnr)
   if not current or not vim.deep_equal(current, expected) or (ctx.cancelled and ctx.cancelled()) then return false end
+  local approved_tokens = child_tokens[ctx.bufnr]
+  if credential_hash then approved_tokens[credential_hash] = true end
   if not argv then return true end
   local endpoint
   for i, flag in ipairs(argv) do
@@ -228,7 +230,7 @@ function M.check_provider(ctx, argv)
   if expected.auth == "codex" or expected.auth == "oauth" then
     local identity_ok = expected.auth == "codex" and account and vim.fn.sha256(account) == expected.account
       or expected.auth == "oauth" and account == nil
-    return identity_ok == true and key ~= nil and vim.fn.sha256(key) == credential_hash
+    return identity_ok == true and key ~= nil and approved_tokens[vim.fn.sha256(key)] == true
   end
   return (key and vim.fn.sha256(key) or nil) == expected.account
 end

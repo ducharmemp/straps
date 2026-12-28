@@ -63,6 +63,22 @@ local function draft()
   api.nvim_buf_set_lines(buf, state.draft_row(buf) + 1, -1, false, { "unsent" })
 end
 
+local function save()
+  local tick = api.nvim_buf_get_changedtick(buf)
+  vim.bo[buf].modified = true
+  api.nvim_buf_call(buf, function() vim.cmd("silent write") end)
+  assert.is_true(api.nvim_buf_get_changedtick(buf) > tick)
+end
+
+local function edit_text()
+  api.nvim_buf_set_lines(buf, 1, 2, false, { "EDITED TRANSCRIPT" })
+  save()
+end
+
+local function reload()
+  api.nvim_buf_call(buf, function() vim.cmd("silent edit!") end)
+end
+
 describe("goal runs", function()
   before_each(function()
     buf = state.new_session()
@@ -122,6 +138,40 @@ describe("goal runs", function()
     images.cancel(buf)
     check(not images.pending(buf) and steering.goal_ready(buf) == true)
   end)
+
+  for _, change in ipairs({ { "saved", function() save() end, "ok" }, { "saved after straps.state was reloaded", function()
+    local loaded = package.loaded["straps.state"]
+    package.loaded["straps.state"] = nil
+    require("straps.state")
+    package.loaded["straps.state"] = loaded
+    save()
+  end, "ok" }, { "edited", function() edit_text() end, "unverified" },
+    { "edited after a reload", function() reload(); edit_text() end, "unverified" } }) do
+    for _, point in ipairs({ "before the answer", "between two parts of the answer", "after the answer", "during the review" }) do
+      it(("reports %s when the session is %s %s"):format(change[3], change[1], point), function()
+        provider = function(ctx)
+          local function pause() ctx.await(function(resolve) vim.schedule(resolve) end) end
+          if point == "before the answer" then change[2]() end
+          ctx.emit({ type = "text_delta", text = "claim " })
+          pause()
+          if point == "between two parts of the answer" then change[2]() end
+          ctx.emit({ type = "text_delta", text = "one" })
+          pause()
+          if point == "after the answer" then change[2]() end
+          return answer("claim one")
+        end
+        decide = function()
+          if point == "during the review" then change[2]() end
+          return supported
+        end
+        assert(start())
+        assert.is_true(idle())
+        assert.are.equal(change[3], reason())
+        assert.are.equal(change[3] == "ok", has("goal supported: tests passed"))
+      end)
+    end
+  end
+
   it("refuses a pending stop after the run ends", function()
     local stop_then, pending = loop.stop_then
     finally(function() loop.stop_then = stop_then end)

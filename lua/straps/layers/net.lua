@@ -1,6 +1,6 @@
 -- straps/layers/net.lua — the NET layer: bounded, credential-free web fetch
 -- (fetch_url) with its SSRF guard.
--- Future prompt-fragment slot: fn.system_prompt_layer.net.
+-- tools.lua registers the layer's prompt-fragment slot, fn.system_prompt_layer.net, which returns ''.
 
 local M = {}
 

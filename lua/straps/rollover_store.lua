@@ -44,13 +44,13 @@ end
 local function capture(buf)
   assert(api.nvim_buf_is_loaded(buf) and vim.b[buf].straps_session and vim.bo[buf].buftype == "", "requires a saved session")
   local bo = vim.bo[buf]
-  assert(bo.fileformat == "unix" and not bo.bomb and bo.endofline and (bo.fileencoding == "" or bo.fileencoding == "utf-8"), "unsupported transcript encoding")
+  assert(not bo.bomb and not state.saved_byte_order_mark(buf) and bo.endofline and (bo.fileencoding == "" or bo.fileencoding == "utf-8"), "unsupported transcript encoding")
   local path = api.nvim_buf_get_name(buf)
   assert(path:match("%.straps$") and uv.fs_realpath(path) == path, "requires a canonical .straps file")
   local full = api.nvim_buf_get_lines(buf, 0, -1, true)
   local lines = state.transcript_lines(buf)
   local disk = read(path)
-  assert(disk and state.transcript_bytes(disk) == bytes(lines), "predecessor differs from saved transcript")
+  assert(disk and state.transcript_bytes(state.saved_transcript_text(buf, disk)) == bytes(lines), "predecessor differs from saved transcript")
   local manifest = read(path .. ".tools.json")
   local revision = manifest and vim.fn.sha256(manifest)
   tools.rollover(buf, path, revision)
@@ -58,13 +58,19 @@ local function capture(buf)
   assert(not raw or raw:match("^%s*{"), "invalid session metadata")
   local st = assert(stat(path))
   return {buf = buf, path = path, tick = api.nvim_buf_get_changedtick(buf), lines = lines, full = full,
-    dev = st.dev, ino = st.ino, ctime = st.ctime, modified = bo.modified, route = route(buf, raw and vim.json.decode(raw) or {}),
+    dev = st.dev, ino = st.ino, ctime = st.ctime, modified = bo.modified, fileformat = state.saved_fileformat(buf), route = route(buf, raw and vim.json.decode(raw) or {}),
     disk = disk, meta = raw, manifest = manifest, revision = revision,
     pin = vim.b[buf].straps_pin_saved, codex = vim.b[buf].straps_codex_session_id}
 end
 
 function M.capture(buf)
   return result(pcall(capture, buf))
+end
+
+function M.with_resaved_file(snap, current)
+  if current.disk ~= snap.disk and state.unix_text(current.disk, current.fileformat) ~= bytes(current.full) then return snap end
+  return vim.tbl_extend("force", snap, {disk = current.disk, fileformat = current.fileformat, dev = current.dev, ino = current.ino,
+    ctime = current.ctime, tick = current.tick, modified = snap.modified and current.modified})
 end
 
 local function publish(path, data, artifacts)
@@ -93,29 +99,35 @@ local function owned(a)
   return st and st.dev == a.dev and st.ino == a.ino and read(a.path) == a.data
 end
 
-local function switch_file(buf, path)
-  local ui = require("straps.ui")
-  local folds_ok, folds = pcall(ui.system_fold_states, buf)
+local function switch_file(buf, path, view, fileformat)
   api.nvim_buf_call(buf, function()
     vim.cmd("silent noautocmd keepalt file " .. vim.fn.fnameescape(path))
-    state.with_transcript_options(function() vim.cmd("silent noautocmd keepalt edit!") end)
+    local undoreload = vim.go.undoreload
+    vim.go.undoreload = 0
+    local ok, err = pcall(state.with_transcript_options, function() vim.cmd("silent noautocmd keepalt edit! ++ff=" .. fileformat) end)
+    vim.go.undoreload = undoreload
+    assert(ok, err)
   end)
   state.note_loaded(buf)
   state.reset_draft(buf)
-  if folds_ok then pcall(ui.restore_system_folds, buf, folds) end
+  pcall(require("straps.ui").reattach, buf, view)
 end
 
 function M.commit(buf, snap, lines, validate)
-  local artifacts, next_path, switched = {}, nil, false
+  local artifacts, next_path, switched, view = {}, nil, false, nil
   local ok, value = pcall(function()
     local function check()
       assert(validate(), "rollover cancelled")
-      assert(vim.deep_equal(snap, capture(buf)), "rollover source changed")
+      local current = capture(buf)
+      current.modified = snap.modified
+      assert(vim.deep_equal(snap, current), "rollover source changed")
     end
+    assert(vim.fn.getcmdwintype() == "", "close the command-line window before rollover")
+    snap = M.with_resaved_file(snap, capture(buf))
     check()
     assert(vim.islist(lines) and #lines > 0, "empty successor")
     for _, line in ipairs(lines) do
-      assert(type(line) == "string" and not line:find("[\r\n%z]") and line ~= "%%[straps:draft]%%", "invalid successor line")
+      assert(type(line) == "string" and not line:find("[\n%z]") and line ~= "%%[straps:draft]%%", "invalid successor line")
     end
     local full = vim.list_extend(vim.deepcopy(lines), vim.list_slice(snap.full, #snap.lines + 1))
     local dir = vim.fs.dirname(snap.path)
@@ -139,9 +151,11 @@ function M.commit(buf, snap, lines, validate)
     for _, a in ipairs(artifacts) do assert(owned(a), "published rollover file changed: " .. a.path) end
     if not snap.manifest then assert(not stat(next_path .. ".tools.json") and not stat(rec), "unexpected successor tools") end
     assert(not state.find_buf(next_path), "successor buffer already exists")
+    view = require("straps.ui").session_view(buf)
     switched = true
-    switch_file(buf, next_path)
+    switch_file(buf, next_path, view, "unix")
     assert(api.nvim_buf_get_name(buf) == next_path and vim.deep_equal(api.nvim_buf_get_lines(buf, 0, -1, true), full), "successor reload failed")
+    pcall(require("straps.ui").restore_cursors, buf, view, false)
     vim.b[buf].straps_codex_session_id = id
     if successor.provider then
       vim.b[buf].straps_pin_saved = {provider = successor.provider, model = successor.model,
@@ -155,13 +169,18 @@ function M.commit(buf, snap, lines, validate)
     if switched then
       local restored, why = pcall(function()
         assert(read(snap.path) == snap.disk, "predecessor changed during rollback")
-        switch_file(buf, snap.path)
+        switch_file(buf, snap.path, view, snap.fileformat)
         local loaded = api.nvim_buf_get_lines(buf, 0, -1, true)
-        assert(bytes(loaded) == snap.disk and read(snap.path) == snap.disk, "predecessor changed during rollback")
+        assert(bytes(loaded) == state.unix_text(snap.disk, snap.fileformat) and read(snap.path) == snap.disk, "predecessor changed during rollback")
         if not vim.deep_equal(loaded, snap.full) then
-          api.nvim_buf_set_lines(buf, 0, -1, true, snap.full)
+          local undolevels = vim.bo[buf].undolevels
+          if #vim.fn.undotree(buf).entries == 0 then vim.bo[buf].undolevels = -1 end
+          local ok, err = pcall(api.nvim_buf_set_lines, buf, #snap.lines, -1, true, vim.list_slice(snap.full, #snap.lines + 1))
+          vim.bo[buf].undolevels = undolevels
+          assert(ok, err)
           state.reset_draft(buf)
         end
+        pcall(require("straps.ui").restore_cursors, buf, view, true)
         vim.bo[buf].modified = snap.modified
         vim.b[buf].straps_pin_saved, vim.b[buf].straps_codex_session_id = snap.pin, snap.codex
       end)

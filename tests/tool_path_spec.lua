@@ -159,6 +159,8 @@ describe("every registered tool with a path argument", function()
   local inputs = {
     capture = { buffer = function(p) return { { buffer = p } } end },
     pipe = { buffer = function(p) return { { buffer = p, to = "read_file", field = "path" } } end },
+    tee = { buffer = function(p) return { { buffer = p }, { buffer = "real.txt", to = { p } } } end },
+    peek = { buffer = function(p) return { { buffer = p } } end },
     code_action = { path = position },
     declaration = { path = position },
     definition = { path = position },
@@ -167,6 +169,10 @@ describe("every registered tool with a path argument", function()
     diagnostic_at = { path = position },
     diagnostic_next = { path = position },
     diagnostics = { path = at },
+    diff = {
+      a = function(p) return { { a = { buffer = p }, b = { buffer = "real.txt" } } } end,
+      b = function(p) return { { a = { buffer = "real.txt" }, b = { buffer = p } } } end,
+    },
     edit_file = { path = function(p) return { { path = p, old_string = "needle", new_string = "thread" } } end },
     fix_diagnostic = { path = position },
     format = { path = at },
@@ -206,6 +212,8 @@ describe("every registered tool with a path argument", function()
   local exempt = {
     ["pipe.to"] = "names the destination tool",
     ["pipe.from"] = "names a capture handle",
+    ["tee.from"] = "names a capture handle",
+    ["peek.from"] = "names a capture handle",
     ["send_message.to"] = "names a session",
     ["watch_agent.to"] = "names a session",
     ["unwatch_agent.to"] = "names a session",
@@ -218,6 +226,11 @@ describe("every registered tool with a path argument", function()
     end
     for _, name in ipairs({ "paths", "moves", "items", "locations" }) do
       if type(properties[name]) == "table" and properties[name].type == "array" then names[#names + 1] = name end
+    end
+    for name, property in pairs(properties) do
+      for _, branch in ipairs(type(property) == "table" and property.anyOf or {}) do
+        if type(branch.properties) == "table" and branch.properties.buffer then names[#names + 1] = name end
+      end
     end
     return names
   end

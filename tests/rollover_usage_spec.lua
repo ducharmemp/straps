@@ -2,7 +2,7 @@ local root = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h')
 vim.opt.rtp:prepend(root)
 package.path = root .. '/lua/?.lua;' .. root .. '/lua/?/init.lua;' .. package.path
 vim.env.XDG_CONFIG_HOME = vim.fn.tempname()
-local cfg = require('straps').setup({ model = 'fixture', models = { { id = 'fixture', context = 5000 } }, gzip = false }).config
+local cfg = require('straps').setup({ model = 'fixture', models = { { id = 'fixture', context = 8000 } }, gzip = false }).config
 local rollover, registry = require('straps.rollover'), require('straps.registry')
 local store, provenance = require('straps.rollover_store'), require('straps.provenance')
 local api, call, capture, system = vim.api, registry.call, store.capture, vim.system
@@ -28,7 +28,7 @@ describe('ordinary rollover usage', function()
   before_each(function()
     buf = api.nvim_create_buf(false, false)
     api.nvim_buf_set_name(buf, vim.fn.tempname() .. '.straps')
-    local text = ('a'):rep(14000)
+    local text = ('a'):rep(21000)
     api.nvim_buf_set_lines(buf, 0, -1, false, provenance.user_lines(text, true))
     ctx = { bufnr = buf, cancelled = function() return false end }
     replay, calls = 0, 0
@@ -51,7 +51,7 @@ describe('ordinary rollover usage', function()
   end)
   it('uses cached input and additions to size the summary at pressure', function()
     prepared.body.messages[1].content[1].cache_control = { type = 'ephemeral' }
-    record({ input_tokens = 0, cache_read_input_tokens = 2500, cache_creation_input_tokens = 1700 })
+    record({ input_tokens = 0, cache_read_input_tokens = 5200, cache_creation_input_tokens = 1700 })
     prepared.body.messages[1].content[1].cache_control = nil
     prepared.body.messages[2] = message('small')
     check('cached', decision(), 'ordinary')
@@ -61,34 +61,34 @@ describe('ordinary rollover usage', function()
   end)
   it('uses the prepared history even when raw transcript text differs', function()
     prepared.body.messages[2] = vim.deepcopy(prepared.body.messages[1])
-    record({ input_tokens = 4500 })
+    record({ input_tokens = 7200 })
     api.nvim_buf_set_lines(buf, -1, -1, false, { ('z'):rep(3000) })
     check('unmatched', decision(), 'dispatch')
   end)
   it('uses the Codex input prefix and reserves output space', function()
     prepared.provider, prepared.route = 'openai', 'codex'
     prepared.output_reserve = 100
-    local a, b = ('a'):rep(7000), ('b'):rep(7000)
+    local a, b = ('a'):rep(10500), ('b'):rep(10500)
     api.nvim_buf_set_lines(buf, 0, -1, false, provenance.user_lines(a .. b, true))
     prepared.body = { input = { { role = 'user', content = a }, { type = 'function_call_output', output = b } } }
-    record({ input_tokens = 4409 })
+    record({ input_tokens = 7109 })
     check('codex_below', decision(), 'ordinary')
-    record({ input_tokens = 4410 })
+    record({ input_tokens = 7110 })
     check('codex_summary', decision(), 'dispatch')
     prepared.body.input[1], prepared.body.input[2] = prepared.body.input[2], prepared.body.input[1]
     check('reverse', decision(), 'oversize')
   end)
   it('charges the handoff instruction against the observed ordinary request', function()
     api.nvim_buf_set_lines(buf, 0, -1, false, provenance.user_lines('short', true))
-    prepared.body = { messages = { message('short') }, system = ('s'):rep(14000) }
-    record({ input_tokens = 4999 })
+    prepared.body = { messages = { message('short') }, system = ('s'):rep(21000) }
+    record({ input_tokens = 7999 })
     check('full', decision(), 'oversize')
     check('blocked', calls, 0)
   end)
   for _, field in ipairs({ 'model', 'route', 'account', 'edited' }) do
     it('falls back after changing ' .. field, function()
       record({ input_tokens = 100 })
-      if field == 'edited' then prepared.body.messages[1].content[1].text = ('b'):rep(14000)
+      if field == 'edited' then prepared.body.messages[1].content[1].text = ('b'):rep(21000)
       else prepared[field == 'account' and 'route_identity' or field] = 'B' end
       check(field, decision(), 'oversize')
     end)
@@ -100,7 +100,7 @@ describe('ordinary rollover usage', function()
     end)
   end
   it('counts replay growth once and charges changed fields and new items', function()
-    record({ input_tokens = 4499 }, 5000)
+    record({ input_tokens = 7199 }, 5000)
     replay = 5000
     check('replay', decision(), 'ordinary')
     replay = 5001
@@ -108,13 +108,13 @@ describe('ordinary rollover usage', function()
     replay = 6000
     check('summary_replay', decision(), 'oversize')
     replay = 0
-    record({ input_tokens = 4500 })
+    record({ input_tokens = 7200 })
     check('boundary', decision(), 'dispatch')
     record({ input_tokens = 500 })
-    prepared.body.system = ('s'):rep(10000)
+    prepared.body.system = ('s'):rep(17000)
     check('fields', decision(), 'oversize')
     prepared.body.system = nil
-    prepared.body.messages[2] = message(('m'):rep(10000))
+    prepared.body.messages[2] = message(('m'):rep(17000))
     check('growth', decision(), 'oversize')
   end)
   local function codex(retry, guarded)

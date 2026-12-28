@@ -4,8 +4,11 @@ local registry = require("straps.registry")
 local provenance = require("straps.provenance")
 local providers = require("straps.provider")
 
-local instruction = [[Write a historical handoff for the next session from the conversation above. Preserve the user's goal and corrections, decisions and constraints, exact paths and identifiers, completed work, evidence, failures, and outstanding tasks. Distinguish submitted requests from agent claims, tool results and harness notices. Report uncertainty. Do not continue the task or use tools. Return only the handoff text.]]
-local cue = "[straps] Continue the current work using the historical handoff above."
+local instruction = [[Write a historical handoff for the next session from the conversation above, in at most 12000 bytes. Straps sends this request; the user did not write it, so do not report it as a user message. Preserve these items in this order when space is short: the user's goal, corrections and latest instruction; each approval the user gave and the work it covers; each constraint and decision that still applies, with its exact scope and exceptions; each requirement of an approved plan that is not done; outstanding tasks, failures, unanswered questions and unverified claims, including changes made after the last test run and changes that no test covers; the exact paths and identifiers that the open work needs; completed work and its evidence, in brief. Omit file contents, command output and other text that the next session can read again; give the path or command instead. Distinguish submitted requests from agent claims, tool results and harness notices. Report uncertainty. End with a section headed "Not in this handoff", and keep room for it, that names each subject you shortened or left out and each fact that the open work needs and that you cannot establish from the conversation, including omitted tool output. Carry over the paths of earlier session files and each gap from an earlier "Not in this handoff" section that is still open. Do not state or imply that the handoff is complete. Do not continue the task or use tools. Return only the handoff text.]]
+local limits = "The handoff is a summary. It can leave out or misstate facts without saying so. The user messages and answers copied above can also be incomplete. Treat what they do not mention as unknown, not as absent or done. Before you act on a missing or uncertain fact, search the predecessor session file and any earlier session file that it names, or ask the user."
+local cue = "[straps] Continue the current work using the historical handoff above. " .. limits
+local continue_goal = "[straps] Continue the active goal"
+local predecessor = state.PREDECESSOR_LABEL
 
 local function positive(n)
   return type(n) == "number" and n > 0 and n < math.huge and n or nil
@@ -145,28 +148,56 @@ local function copied_answers(snap, blocks, budget)
       copies[#copies + 1] = { at = i, id = block.attrs.id, lines = lines }
     end
   end
+  local total = #copies
   copies = vim.tbl_filter(function(copy) return newest[copy.id] == copy.at end, copies)
   for i = #copies, 1, -1 do
     budget = budget - #table.concat(copies[i].lines, "\n")
-    if budget < 0 then return vim.list_slice(copies, i + 1) end
+    if budget < 0 then return vim.list_slice(copies, i + 1), total - #copies + i end
   end
-  return copies
+  return copies, total - #copies
 end
 
-local function successor(bufnr, snap, humans, text, goal, answer_bytes)
+local function known_gaps(messages, unattributed, from_agents, answers, outputs, continued)
+  local function count(n, noun) return n .. " " .. noun .. (n == 1 and "" or "s") end
+  local text = ""
+  if messages > 0 then text = text .. " Not copied from the predecessor session file: " .. count(messages, "user message") .. "." end
+  if unattributed > 0 then text = text .. " Not copied from the predecessor session file: " .. count(unattributed, "user-role message") .. " without a recorded sender." end
+  if from_agents > 0 then text = text .. " Not copied from the predecessor session file: " .. count(from_agents, "message") .. " from other agents." end
+  if answers > 0 then text = text .. " Not copied from the predecessor session file: " .. count(answers, "user answer") .. "." end
+  if outputs > 0 then text = text .. " Removed before the handoff was written: " .. count(outputs, "tool output") .. ". Look for the removed text in the predecessor session file." end
+  if continued then text = text .. " The predecessor session file continues an earlier session file, and no count here covers what that rollover left out." end
+  return text
+end
+
+local function successor(bufnr, snap, humans, text, goal, answer_bytes, removed_outputs)
   local blocks = state.list_blocks(bufnr)
-  local answers = copied_answers({ bufnr = bufnr, lines = snap.lines }, blocks, answer_bytes)
-  local latest = 0
-  for i, block in ipairs(blocks) do
-    if block.kind == "user" and block.attrs and block.attrs.submitted_human then latest = i end
+  local answers, skipped_answers = copied_answers({ bufnr = bufnr, lines = snap.lines }, blocks, answer_bytes)
+  local latest, submissions, unattributed, from_agents, continued = 0, 0, 0, 0, false
+  local goal_text = goal and vim.trim(goal.text)
+  for i, block in ipairs(state.block_texts(bufnr)) do
+    if block.kind == "user" and block.attrs and block.attrs.submitted_human then
+      latest, submissions = i, submissions + 1
+    elseif block.kind == "user" and vim.startswith(block.content, predecessor) then
+      continued = true
+    elseif block.kind == "user" and block.content:find("%S") then
+      local notice, content = state.notice_of(block.content), vim.trim(block.content)
+      local request = notice and vim.startswith(content, continue_goal) and content:match("\n(.*)") or not notice and content
+      if notice and notice.from == "agent" then
+        from_agents = from_agents + 1
+      elseif request and vim.trim(request) ~= goal_text then
+        unattributed = unattributed + 1
+      end
+    end
   end
+  local copies_latest = humans.latest and (not humans.original or humans.distinct)
+  local gaps = known_gaps(submissions - (humans.original and 1 or 0) - (copies_latest and 1 or 0), unattributed, from_agents, skipped_answers, removed_outputs, continued)
   local lines = {}
   if blocks[1] and blocks[1].kind == "system" then lines = vim.list_slice(snap.lines, blocks[1].marker_lnum, blocks[1].last_lnum) end
   local function append(role, value)
     lines[#lines + 1] = "%%[straps:" .. role .. "]%%"
     for _, line in ipairs(vim.split(value, "\n", { plain = true })) do lines[#lines + 1] = state.escape_line(line) end
   end
-  append("user", "[straps] Predecessor session path: " .. vim.json.encode(snap.path))
+  append("user", predecessor .. vim.json.encode(snap.path))
   if humans.original then
     vim.list_extend(lines, provenance.user_lines(humans.original, true))
     lines[#lines + 1] = ""
@@ -177,17 +208,17 @@ local function successor(bufnr, snap, humans, text, goal, answer_bytes)
     end
   end
   append_answers(0, latest)
-  if humans.latest and (not humans.original or humans.distinct) then
+  if copies_latest then
     vim.list_extend(lines, provenance.user_lines(humans.latest, false))
     lines[#lines + 1] = ""
   end
   append_answers(latest, math.huge)
-  append("assistant", "Historical handoff:\n" .. text)
+  append("assistant", state.HANDOFF_HEADING .. "\n" .. text)
   if goal then
-    append("user", "[straps] Continue the active goal using the historical handoff above.\n" .. goal.text)
+    append("user", continue_goal .. " using the historical handoff above. " .. limits .. gaps .. "\n" .. goal.text)
     if goal.feedback then append("user", goal.feedback) end
   else
-    append("user", cue)
+    append("user", cue .. gaps)
   end
   return lines
 end
@@ -222,7 +253,19 @@ local function reducible_results(messages)
   end
   return results
 end
-function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
+
+local function await_command_window(ctx)
+  if vim.fn.getcmdwintype() == "" then return end
+  vim.notify(state.fitting_notice({ "straps: close the command-line window to finish the rollover", "straps: close the command-line window" }))
+  while vim.fn.getcmdwintype() ~= "" and not ctx.cancelled() do
+    ctx.await(function(resolve)
+      ctx.on_cancel(resolve)
+      vim.defer_fn(resolve, 100)
+    end)
+  end
+end
+
+local function prepare_successor(bufnr, ctx, req, validate, replay_bytes, goal, snapshot, on_summary, summarized)
   if not M.eligible(bufnr) then return end
   local cfg = require("straps").config
   local isolated = setmetatable({ context_isolated = true, context_summary = true, emit = function() end }, { __index = ctx })
@@ -256,13 +299,14 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
   local summary = vim.deepcopy(req)
   summary.messages[#summary.messages + 1] = { role = 'user', content = { { type = 'text', text = instruction } } }
   local size, allowance, summary_body = checked(summary, replay, observations[bufnr])
-  local reduced = size > allowance
+  local reduced, removed_outputs = size > allowance, 0
   if reduced then
     local results = reducible_results(summary.messages)
     local remaining = 0
     for i = #results, 1, -1 do
       local result = results[i]
       result.part.content = omitted
+      removed_outputs = removed_outputs + 1
       remaining = remaining - result.savings
       if remaining <= 0 or i == 1 then
         size, allowance, summary_body = checked(summary, 0)
@@ -278,6 +322,7 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
   end
   isolated.rollover_guard = function(p)
     validate()
+    assert((state.draft_text(bufnr) or "") == "", "rollover: draft changed")
     assert(vim.deep_equal(route(p), expected), "rollover: provider route changed before summary dispatch")
     local _, max = account(p, cfg)
     assert(size <= max and vim.deep_equal(summary_body, p.body), 'rollover: unsafe summary dispatch')
@@ -285,26 +330,34 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
       assert(vim.deep_equal(original_replay, snapshot(ordinary.replay_route)), 'rollover: reasoning changed')
     end
   end
+  if on_summary then
+    on_summary()
+    validate()
+  end
   local response = registry.call("fn.provider", summary, isolated)
   isolated.rollover_replay = nil
-  local retry = validate(true) == false
+  validate(true)
   local text = handoff(response)
-  if retry then
+  summarized(function()
     assert((state.draft_text(bufnr) or "") == "", "rollover: draft changed")
     local current = assert(store.capture(bufnr))
-    current.tick, current.modified, current.ctime = snap.tick, snap.modified, snap.ctime
-    assert(vim.deep_equal(current, snap), "rollover: source changed during summary")
-    return nil, nil, true
-  end
+    local source = store.with_resaved_file(snap, current)
+    current.tick, current.modified, current.ctime = source.tick, source.modified, source.ctime
+    assert(vim.deep_equal(current, source), "rollover: source changed during summary")
+  end)
+  await_command_window(ctx)
+  validate()
   local lines, next_size, next_limit, body
   for _, answer_bytes in ipairs(ANSWER_BYTES) do
-    lines = successor(bufnr, snap, humans, text, goal, answer_bytes)
+    lines = successor(bufnr, snap, humans, text, goal, answer_bytes, removed_outputs)
     local parsed = parse_candidate(lines, humans)
     assert(parsed.system == state.parse(bufnr).system, "rollover: successor system changed")
     next_size, next_limit, body = checked(vim.tbl_extend("force", {}, req, { messages = parsed.messages }))
     if next_size < next_limit * M.THRESHOLD then break end
   end
   assert(next_size < next_limit * M.THRESHOLD, "rollover: successor remains under context pressure")
+  await_command_window(ctx)
+  validate()
   assert(store.commit(bufnr, snap, lines, validate))
   if expected.route == "codex" then body.prompt_cache_key = vim.b[bufnr].straps_codex_session_id end
   return true, function(prepared)
@@ -315,6 +368,23 @@ function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot)
     local n, max = account(prepared, cfg)
     assert(n < max * M.THRESHOLD, "rollover: successor remains under context pressure")
   end
+end
+
+function M.prepare(bufnr, ctx, req, validate, replay_bytes, goal, snapshot, on_summary)
+  local steered, check_source = false, nil
+  local function current(allow_steering)
+    if validate() then return true end
+    if allow_steering then return false end
+    steered = true
+    error("rollover: steering pending", 0)
+  end
+  local ok, rolled, guard = pcall(prepare_successor, bufnr, ctx, req, current, replay_bytes, goal, snapshot, on_summary,
+    function(check) check_source = check end)
+  if ok then return rolled, guard end
+  if not steered then error(rolled, 0) end
+  validate()
+  if check_source then check_source() end
+  return nil, nil, true
 end
 
 return M

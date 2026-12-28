@@ -29,6 +29,8 @@ function M.match(path)
     { credentials and path_key(credentials), "inside the straps credential directory" },
     { path_key(vim.fn.stdpath("data") .. "/straps/trusted.json"), "the straps trust store" },
     { path_key(vim.fn.stdpath("state") .. "/straps-org/trusted.json"), "the straps-org trust store" },
+    { path_key(vim.fn.stdpath("state") .. "/straps-org/approved.json"), "the straps-org approval store" },
+    { path_key(vim.fn.stdpath("state") .. "/straps-org/schedule"), "inside the straps-org schedule directory" },
     { path_key(vim.fn.stdpath("state") .. "/trust"), "the Neovim trust store" },
     { path_key(vim.fn.stdpath("state") .. "/straps/session-tools"), "inside the straps session tool store" },
     { path_key(vim.fn.stdpath("data") .. "/site"), "inside the Neovim data site directory" },

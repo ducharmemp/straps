@@ -35,6 +35,26 @@ local function session_in_split()
   return b
 end
 
+it("the outline closes in the last window while a float is open", function()
+  only_window()
+  local b = session_in_split()
+  state.append(b, "user", nil, "question")
+  state.append(b, "assistant", nil, "first reply")
+  state.append(b, "user", nil, "second question")
+  state.append(b, "assistant", nil, "reply")
+  require("straps.outline").toggle()
+  vim.cmd("silent tabonly | silent only")
+  local float = vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), false, {
+    relative = "win", win = 0, row = 0, col = 0, width = 5, height = 1,
+  })
+  local before = vim.wo.foldmethod
+  local ok, err = pcall(require("straps.outline").toggle)
+  local after = vim.wo.foldmethod
+  vim.api.nvim_win_close(float, true)
+  assert(ok, err)
+  assert(before == "manual" and after == "expr", "fold method: " .. before .. " then " .. after)
+end)
+
 it("session winbars release the row on buffer leave and restore on return", function()
   only_window()
   local source = vim.api.nvim_get_current_buf()

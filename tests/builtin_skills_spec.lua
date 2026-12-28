@@ -267,12 +267,11 @@ it("skill.managing_context states the rollover threshold and predecessor marker 
   local rollover = require("straps.rollover")
   local pct = ("%d%%"):format(math.floor(rollover.THRESHOLD * 100 + 0.5))
   assert(source:find(pct, 1, true), "skill does not state " .. pct)
-  local marker = read(root .. "/lua/straps/rollover.lua"):match('"(%[straps%] Predecessor session path: )"')
-  assert(marker, "rollover.lua no longer writes the predecessor marker")
+  local marker = require("straps.state").PREDECESSOR_LABEL
   assert(source:find(marker, 1, true), "skill does not quote " .. marker)
 end)
 
-it("the skill.guards outline names every command tool except capture and pipe, which gate as bash", function()
+it("the skill.guards outline names every command tool except capture, pipe, tee and peek, which gate as bash", function()
   local line = registry.get("skill.guards").source:match("and name is ([^\n]+)")
   assert(line, "outline tool list not found")
   local listed = {}
@@ -283,7 +282,7 @@ it("the skill.guards outline names every command tool except capture and pipe, w
   for _, n in ipairs(registry.names("tool")) do
     local entry = registry.get(n)
     local props = type(entry.input_schema) == "table" and entry.input_schema.properties
-    if props and props.command and n ~= "tool.capture" and n ~= "tool.pipe" then with_command[n:sub(6)] = true end
+    if props and props.command and n ~= "tool.capture" and n ~= "tool.pipe" and n ~= "tool.tee" and n ~= "tool.peek" then with_command[n:sub(6)] = true end
   end
   assert.are.same(sorted_keys(with_command), sorted_keys(listed))
 end)

@@ -40,7 +40,7 @@ Codex model discovery sends the pinned `client_version=1.180.0`. Straps does not
 
 ## Install
 
-To install Straps with seventeen extensions, use [straps-suite](https://github.com/ducharmemp/straps-suite). To install Straps alone with lazy.nvim:
+To install Straps with nineteen extensions, use [straps-suite](https://github.com/ducharmemp/straps-suite). To install Straps alone with lazy.nvim:
 
 ```lua
 {
@@ -120,24 +120,26 @@ Switch with `:StrapsProvider` and `:StrapsModel`. `:help straps-providers` cover
 
 ## Extensions
 
-Straps runs without extensions. [straps-suite](https://github.com/ducharmemp/straps-suite) installs Straps and seventeen extensions and sets them up from one options table:
+Straps runs without extensions. [straps-suite](https://github.com/ducharmemp/straps-suite) installs Straps and nineteen extensions and sets them up from one options table:
 
 | Extension | What it does |
 | --- | --- |
 | [straps-divergent](https://github.com/ducharmemp/straps-divergent) | Fork a session into a new one that keeps the full transcript, from `:StrapsFork` or the agent's `fork` tool. |
-| [straps-exoskeleton](https://github.com/ducharmemp/straps-exoskeleton) | Open shared Org-format notebooks that you and the agent both edit, for questions, code changes and evidence. |
+| [straps-org](https://github.com/ducharmemp/straps-org) | Edit Org files and shared notebooks, for you and the agent; headings can be tasks that agents work on. It also runs without Straps. |
+| [straps-exoskeleton](https://github.com/ducharmemp/straps-exoskeleton) | Open shared Org-format notebooks that you and the agent both edit, for questions, code changes and evidence. Requires straps-org. |
 | [straps-chartifier](https://github.com/ducharmemp/straps-chartifier) | The agent draws numeric results as text charts in a split beside the transcript. |
 | [straps-diagrams](https://github.com/ducharmemp/straps-diagrams) | The agent draws flow and sequence diagrams as text; press `gf` on a node to open the file it references. |
 | [straps-tables](https://github.com/ducharmemp/straps-tables) | The agent shows results as sortable, filterable tables and foldable trees; `gf` opens referenced files. |
 | [straps-buff](https://github.com/ducharmemp/straps-buff) | The agent opens and operates web pages in a Chromium or Chrome browser through buff.nvim. |
 | [straps-kagi](https://github.com/ducharmemp/straps-kagi) | The agent searches the web and reads pages through your Kagi account. |
 | [straps-renamer](https://github.com/ducharmemp/straps-renamer) | A model titles your sessions, so the resume picker and agent dashboard show what each one is about. |
-| [straps-messaging](https://github.com/ducharmemp/straps-messaging) | Send and receive encrypted messages with the Android app through your relay; with `agent_messages` on (straps-suite turns it on), the agent can message or ask you. |
+| [straps-messaging](https://github.com/ducharmemp/straps-messaging) | Send and receive encrypted messages with the Android app through your relay; with `session_sync` on, you read sessions, answer questions and approve or deny permission requests on the phone; with `inbound_sessions` on, the phone can message open sessions, top-level sessions only when `session_sync` is off. straps-suite turns both on. |
 | [straps-management](https://github.com/ducharmemp/straps-management) | Checks GitHub for newer commits of Straps and the extensions it knows about, and tells you which to update. |
 | [straps-render.nvim](https://github.com/ducharmemp/straps-render.nvim) | Shows headings, bold text, tables and code blocks as formatted Markdown in transcripts, without changing the text you edit. |
 | [straps-eyecandy](https://github.com/ducharmemp/straps-eyecandy) | Adds a home screen, menus, statusline buttons and mouse support, so you need less Vim knowledge to use Straps. |
 | [straps-everything](https://github.com/ducharmemp/straps-everything) | Opens a remote collection, such as a repository's GitHub issues, as a text buffer; `:w` lists the commands and runs them after you approve. |
 | [straps-precedent](https://github.com/ducharmemp/straps-precedent) | The agent finds project conventions, compares implementations and cites exceptions with source locations. |
+| [straps-brief](https://github.com/ducharmemp/straps-brief) | The agent prepares a child task from selected transcript excerpts and shows a preview to inspect before `spawn`; it starts no child. |
 | [straps-recipes](https://github.com/ducharmemp/straps-recipes) | Adds a note asking the agent to propose a project tool or skill when it uses the same sequence of three different search or read tools across runs. |
 | [straps-related](https://github.com/ducharmemp/straps-related) | Lists, under each file the agent reads, the files it read or saved together with that file in earlier turns; optional semantic search finds project files by description. |
 | [straps-classifier](https://github.com/ducharmemp/straps-classifier) | Rates agent tool calls with TypeSafe before they run and blocks the ones it rates dangerous; an opt-in mode asks you instead and can add Anthropic or OpenAI as judges (straps-suite turns it on). |
@@ -193,7 +195,7 @@ Straps is not a sandbox. Approved commands, Lua, file changes and trusted regist
 - `:help straps` is the reference manual, organized by task.
 - `:checkhealth straps` checks the install, keys, parser and registry.
 - [DESIGN.md](DESIGN.md) describes the architecture and invariants.
-- [ROADMAP.md](ROADMAP.md) lists ideas that are not built yet.
+- [ROADMAP.md](ROADMAP.md) lists ideas that are not built yet. [DESIGN.md](DESIGN.md)'s "Decision records" section holds the shelved and rejected ideas.
 
 ## Development
 

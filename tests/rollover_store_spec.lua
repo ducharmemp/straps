@@ -44,6 +44,217 @@ it("switches the same buffer, preserves draft, freezes original, and writes succ
   assert.are.equal("unsent", state.draft_text(buf))
   assert.truthy(table.concat(state.transcript_lines(buf), "\n"):find("later", 1, true))
 end)
+it("keeps carriage returns in the successor and its file", function()
+  local text = {"%%[straps:user]%%", "first\r", "a\rb", "\r", "last"}
+  local next_path = assert(store.commit(buf, snap, text, valid))
+  assert.are.same(text, state.transcript_lines(buf))
+  assert.are.equal(table.concat(text, "\n") .. "\n", disk(next_path))
+  assert.are.equal("unix", vim.bo[buf].fileformat)
+end)
+for _, format in ipairs({"dos", "mac"}) do
+  it("keeps carriage returns when 'fileformats' is " .. format, function()
+    local formats = vim.go.fileformats
+    vim.go.fileformats = format
+    local text = {"%%[straps:user]%%", "first\r", "last"}
+    local next_path, err = store.commit(buf, snap, text, valid)
+    vim.go.fileformats = formats
+    assert(next_path, err)
+    assert.are.same(text, state.transcript_lines(buf))
+    assert.are.equal("unix", vim.bo[buf].fileformat)
+    assert(store.capture(buf))
+  end)
+end
+for _, formats in ipairs({"dos,unix", "dos", "mac", ""}) do
+  it("creates a session that can roll over when 'fileformats' is '" .. formats .. "'", function()
+    local saved, format = vim.go.fileformats, vim.go.fileformat
+    vim.go.fileformats = formats
+    if formats == "" then vim.go.fileformat = "dos" end
+    local created = state.new_session()
+    local after = vim.go.fileformats
+    vim.go.fileformats, vim.go.fileformat = saved, format
+    local captured, err = store.capture(created)
+    local ends, text = vim.bo[created].fileformat, disk(api.nvim_buf_get_name(created))
+    api.nvim_buf_delete(created, {force = true})
+    assert(captured, err)
+    assert.are.equal(formats, after)
+    assert.are.equal("unix", ends)
+    assert.is_nil(text:find("\r", 1, true))
+  end)
+end
+it("refuses a draft edited after the snapshot", function()
+  state.open_draft(buf)
+  snap = assert(store.capture(buf))
+  api.nvim_buf_set_lines(buf, -2, -1, true, {"edited"})
+  local next_path, err = store.commit(buf, snap, lines, valid)
+  assert.is_nil(next_path)
+  assert.matches("rollover source changed", err)
+end)
+it("refuses a draft that another program wrote to the file and keeps it when the session is saved later", function()
+  state.open_draft(buf)
+  state.persist(buf)
+  snap = assert(store.capture(buf))
+  local file = assert(io.open(path, "ab"))
+  file:write("EXTERNAL DRAFT\n")
+  file:close()
+  local reset = state.reset_draft
+  state.reset_draft = function() error("injected reload failure") end
+  local next_path, err = store.commit(buf, snap, lines, valid)
+  state.reset_draft = reset
+  assert.is_nil(next_path)
+  assert.matches("rollover source changed", err)
+  state.append(buf, "assistant", nil, "later")
+  assert.matches("EXTERNAL DRAFT", disk(path), 1, true)
+  assert.is_string(vim.b[buf].straps_save_error)
+end)
+it("rolls over when the file was replaced by a copy with the same text", function()
+  local copy = path .. ".copy"
+  assert(uv.fs_copyfile(path, copy))
+  assert(uv.fs_rename(copy, path))
+  local current = assert(store.capture(buf))
+  assert.are_not.equal(snap.ino, current.ino)
+  assert(store.commit(buf, snap, lines, valid))
+end)
+it("leaves a session unmodified when it was saved after the snapshot and the switch fails", function()
+  vim.bo[buf].modified = true
+  snap = assert(store.capture(buf))
+  api.nvim_buf_call(buf, function() vim.cmd("silent write") end)
+  local reset, first = state.reset_draft, true
+  state.reset_draft = function(b)
+    if first then first = false; error("injected reload failure") end
+    return reset(b)
+  end
+  local next_path = store.commit(buf, snap, lines, valid)
+  state.reset_draft = reset
+  assert.is_nil(next_path)
+  assert.is_false(vim.bo[buf].modified)
+end)
+it("refuses a session whose file has a byte order mark after 'nobomb'", function()
+  vim.bo[buf].bomb = true
+  state.append(buf, "assistant", nil, "marked")
+  vim.bo[buf].bomb = false
+  local captured, err = store.capture(buf)
+  assert.is_nil(captured)
+  assert.matches("unsupported transcript encoding", err)
+  state.append(buf, "assistant", nil, "unmarked")
+  assert(store.capture(buf))
+end)
+for _, change in ipairs({{"unix", "dos"}, {"dos", "unix"}, {"mac", "unix"}, {"dos", "mac"}}) do
+  local function resaved()
+    vim.bo[buf].fileformat = change[1]
+    state.append(buf, "assistant", nil, "a\rb")
+    snap = assert(store.capture(buf))
+    vim.bo[buf].fileformat = change[2]
+    api.nvim_buf_call(buf, function() vim.cmd("silent write") end)
+    assert.are_not.equal(snap.disk, disk(path))
+    return disk(path)
+  end
+  local name = "a session saved again as " .. change[2] .. " after a snapshot as " .. change[1]
+  it("rolls over " .. name, function()
+    local saved = resaved()
+    local next_path = assert(store.commit(buf, snap, lines, valid))
+    assert.are.equal(saved, disk(path))
+    assert.are.equal(table.concat(lines, "\n") .. "\n", disk(next_path):sub(1, #table.concat(lines, "\n") + 1))
+  end)
+  it("restores " .. name .. " when the switch fails", function()
+    local saved = resaved()
+    local reset, first = state.reset_draft, true
+    state.reset_draft = function(b)
+      if first then first = false; error("injected reload failure") end
+      return reset(b)
+    end
+    local next_path, err = store.commit(buf, snap, lines, valid)
+    state.reset_draft = reset
+    assert.is_nil(next_path)
+    assert.is_nil(err:find("buffer rollback failed", 1, true))
+    assert.are.equal(change[2], vim.bo[buf].fileformat)
+    assert.are.same(snap.full, api.nvim_buf_get_lines(buf, 0, -1, true))
+    assert.are.equal(saved, disk(path))
+  end)
+  it("refuses other text in " .. name, function()
+    resaved()
+    state.append(buf, "assistant", nil, "other text")
+    local next_path, err = store.commit(buf, snap, lines, valid)
+    assert.is_nil(next_path)
+    assert.matches("rollover source changed", err)
+  end)
+end
+for format, line_end in pairs({dos = "\r\n", mac = "\r"}) do
+  local function saved_session()
+    state.append(buf, "assistant", nil, "a\rb\nend\r")
+    state.open_draft(buf)
+    api.nvim_buf_set_lines(buf, -2, -1, true, {"unsent"})
+    vim.bo[buf].fileformat = format
+    state.persist(buf)
+    local text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, true), "\n") .. "\n"
+    assert.are.equal(format == "mac" and text:gsub("[\r\n]", {["\r"] = "\n", ["\n"] = "\r"}) or text:gsub("\n", line_end), (disk(path)))
+    return assert(store.capture(buf))
+  end
+  it("rolls a session saved with " .. format .. " line endings over to unix line endings", function()
+    snap = saved_session()
+    local next_path = assert(store.commit(buf, snap, lines, valid))
+    assert.are.equal("unix", vim.bo[buf].fileformat)
+    assert.are.equal(table.concat(lines, "\n") .. "\n%%[straps:draft]%%\nunsent\n", disk(next_path))
+    assert.are.equal(snap.disk, disk(path))
+    assert(store.capture(buf))
+  end)
+  it("rolls over when 'fileformat' changes from " .. format .. " after the file was saved", function()
+    snap = saved_session()
+    vim.bo[buf].fileformat = "unix"
+    local current = assert(store.capture(buf))
+    assert.is_true(current.modified)
+    current.modified = snap.modified
+    assert.are.same(snap, current)
+    local next_path = assert(store.commit(buf, snap, lines, valid))
+    assert.are.equal("unix", vim.bo[buf].fileformat)
+    assert.are.equal(snap.disk, disk(path))
+    assert.are.equal(table.concat(lines, "\n") .. "\n%%[straps:draft]%%\nunsent\n", disk(next_path))
+  end)
+  it("restores a session saved with " .. format .. " line endings when the switch fails after 'fileformat' changed", function()
+    snap = saved_session()
+    vim.bo[buf].fileformat = "unix"
+    local reset, first = state.reset_draft, true
+    state.reset_draft = function(b)
+      if first then first = false; error("injected reload failure") end
+      return reset(b)
+    end
+    local next_path, err = store.commit(buf, snap, lines, valid)
+    state.reset_draft = reset
+    assert.is_nil(next_path)
+    assert.is_nil(err:find("buffer rollback failed", 1, true))
+    assert.are.equal(format, vim.bo[buf].fileformat)
+    assert.is_false(vim.bo[buf].modified)
+    assert.are.same(snap.full, api.nvim_buf_get_lines(buf, 0, -1, true))
+    assert.are.equal(snap.disk, disk(path))
+  end)
+  it("restores a session saved with " .. format .. " line endings when the switch fails", function()
+    snap = saved_session()
+    local reset, first = state.reset_draft, true
+    state.reset_draft = function(b)
+      if first then first = false; error("injected reload failure") end
+      return reset(b)
+    end
+    local next_path, err = store.commit(buf, snap, lines, valid)
+    state.reset_draft = reset
+    assert.is_nil(next_path)
+    assert.matches("injected reload failure", err)
+    assert.is_nil(err:find("buffer rollback failed", 1, true))
+    assert.are.equal(format, vim.bo[buf].fileformat)
+    assert.are.same(snap.full, api.nvim_buf_get_lines(buf, 0, -1, true))
+    assert.are.equal(snap.disk, disk(path))
+    assert.are.same({path}, vim.fn.glob(dir .. "/*", false, true))
+    assert(store.capture(buf))
+  end)
+  it("opens a session saved with " .. format .. " line endings", function()
+    local expected = saved_session().full
+    api.nvim_buf_delete(buf, {force = true})
+    local formats = vim.go.fileformats
+    vim.go.fileformats = format == "dos" and "unix" or "mac"
+    buf = state.open_session_file(path)
+    vim.go.fileformats = formats
+    assert.are.equal(format, vim.bo[buf].fileformat)
+    assert.are.same(expected, api.nvim_buf_get_lines(buf, 0, -1, true))
+  end)
+end
 it("does not overwrite a successor that another process changed after the switch", function()
   local next_path = assert(store.commit(buf, snap, lines, valid))
   vim.fn.writefile({"external"}, next_path)

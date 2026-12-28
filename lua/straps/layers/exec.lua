@@ -1,6 +1,6 @@
 -- straps/layers/exec.lua — the EXEC layer: shell execution (bash, the
 -- windowless terminal runner and show_terminal, and the quickfix-parsing runner).
--- Future prompt-fragment slot: fn.system_prompt_layer.exec.
+-- tools.lua registers the layer's prompt-fragment slot, fn.system_prompt_layer.exec, which returns ''.
 
 local M = {}
 
@@ -340,6 +340,8 @@ return function(input, ctx)
   elseif shown(term_buf) then
     if not sid then vim.bo[term_buf].bufhidden = "wipe" end
     note = ("[terminal buffer %d is shown in a window]"):format(term_buf)
+  elseif sid and vim.b[term_buf].straps_terminal_stored then
+    note = ("[terminal buffer %d is stored for the user; it is not on screen]"):format(term_buf)
   elseif sid then
     note = ("[terminal buffer %d has no window; show_terminal { buffer = %d } opens it]")
       :format(term_buf, term_buf)
@@ -398,37 +400,136 @@ return function(input, ctx)
   if vim.bo[buf].buftype ~= "terminal" or type(info) ~= "table" then
     error("show_terminal: buffer " .. buf .. " is not a run_in_terminal buffer", 0)
   end
-  local win
-  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if vim.w[w].straps_view == "terminal"
-      and type(vim.b[vim.api.nvim_win_get_buf(w)].straps_terminal) == "table" then
-      win = w
-      break
-    end
-  end
-  if not win then
-    local cur = vim.api.nvim_get_current_win()
-    local ok, err = pcall(vim.cmd, "botright 15split")
-    if not ok then error("show_terminal: could not open a split: " .. tostring(err), 0) end
-    win = vim.api.nvim_get_current_win()
-    pcall(vim.api.nvim_set_current_win, cur)
-    local ok_set, set_err = pcall(vim.api.nvim_win_set_buf, win, buf)
-    if not ok_set then
-      pcall(vim.api.nvim_win_close, win, true)
-      error("show_terminal: " .. tostring(set_err), 0)
-    end
-    vim.w[win].straps_view = "terminal"
-  else
-    local ok_set, set_err = pcall(vim.api.nvim_win_set_buf, win, buf)
-    if not ok_set then error("show_terminal: " .. tostring(set_err), 0) end
-  end
-  vim.wo[win].number = false
-  vim.wo[win].relativenumber = false
-  vim.wo[win].signcolumn = "no"
   local command = tostring(info.command or "")
-  pcall(function() vim.wo[win].winbar = (command:gsub("%%", "%%%%")) end)
-  pcall(vim.api.nvim_win_set_cursor, win, { vim.api.nvim_buf_line_count(buf), 0 })
+  local ok, wins = pcall(require("straps.registry").call, "fn.place_view", {
+    kind = "terminal",
+    bufs = { buf },
+    title = command,
+    present = function(shown)
+      local win = shown[1]
+      vim.wo[win][0].number = false
+      vim.wo[win][0].relativenumber = false
+      vim.wo[win][0].signcolumn = "no"
+      pcall(function() vim.wo[win][0].winbar = (command:gsub("%%", "%%%%")) end)
+      local last = vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(win))
+      pcall(vim.api.nvim_win_set_cursor, win, { last, 0 })
+    end,
+  }, ctx or {})
+  if not ok then error("show_terminal: " .. tostring(wins), 0) end
+  vim.b[buf].straps_terminal_stored = not wins or nil
+  if not wins then
+    return ("show_terminal: stored buffer %d for the user; it is not on screen — %s"):format(buf, command)
+  end
   return ("show_terminal: opened buffer %d — %s"):format(buf, command)
+end
+]==],
+  })
+
+  define({
+    name = "fn.place_view",
+    kind = "fn",
+    doc = "Choose windows for a view a tool shows the user: fn.place_view(view, ctx) -> wins | nil."
+      .. " view = { kind = 'file'|'buffer'|'diff'|'terminal'|'session', bufs, title, split?, present? }."
+      .. " Puts each buffer of view.bufs in one window, calls view.present(wins) to set cursor, winbar and"
+      .. " window options, and returns the windows. Return nil when you kept the view for later: the tool then"
+      .. " tells the agent that the view is not on screen. present may be called again, also with other"
+      .. " buffers in the windows. run_in_terminal wipes a session's previous terminal buffer when no window"
+      .. " shows it, so keep its text on BufUnload if you store it. Leave focus where it was. Raise on failure."
+      .. " ctx.bufnr is the calling session and can be nil or 0."
+      .. " The default opens splits in the current tab, reuses the window of an earlier buffer, diff or"
+      .. " terminal view, and leaves focus where the user was. Redefine to change where agent views go.",
+    source = [==[
+local api = vim.api
+
+local function is_session(buf)
+  local ok, session = pcall(function() return vim.b[buf].straps_session end)
+  return ok and session ~= nil and session ~= false
+end
+
+local function tagged(kind)
+  local out = {}
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    local vars = vim.b[api.nvim_win_get_buf(win)]
+    local ours = vars.straps_view == kind
+    if kind == "terminal" then ours = type(vars.straps_terminal) == "table" end
+    if vim.w[win].straps_view == kind and ours and not vim.wo[win].winfixbuf then out[#out + 1] = win end
+  end
+  return out
+end
+
+local function place_file(view, user_win, open)
+  local buf = view.bufs[1]
+  if api.nvim_win_get_buf(user_win) == buf then return { user_win } end
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if api.nvim_win_get_buf(win) == buf then return { win } end
+  end
+  local anchor = user_win
+  if is_session(api.nvim_win_get_buf(user_win)) then
+    for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+      if not is_session(api.nvim_win_get_buf(win)) and api.nvim_win_get_config(win).relative == "" then
+        anchor = win
+        break
+      end
+    end
+  end
+  api.nvim_set_current_win(anchor)
+  local win = open(anchor == user_win and "botright vsplit" or "aboveleft split")
+  api.nvim_win_set_buf(win, buf)
+  return { win }
+end
+
+local function place_diff(view, _, open)
+  local views = tagged("diff")
+  table.sort(views, function(a, b)
+    local pa, pb = api.nvim_win_get_position(a), api.nvim_win_get_position(b)
+    if pa[2] ~= pb[2] then return pa[2] < pb[2] end
+    return pa[1] < pb[1]
+  end)
+  for i = 3, #views do pcall(api.nvim_win_close, views[i], true) end
+  local left = views[1] or open("botright vsplit")
+  local right = views[2]
+  if not right then
+    api.nvim_set_current_win(left)
+    right = open("rightbelow vsplit")
+  end
+  api.nvim_win_set_buf(left, view.bufs[1])
+  api.nvim_win_set_buf(right, view.bufs[2])
+  return { left, right }
+end
+
+local function place_one(view, _, open)
+  local commands = { terminal = "botright 15split", session = "botright vsplit",
+    buffer = view.split == "horizontal" and "botright split" or "botright vsplit" }
+  local command = commands[view.kind] or error("fn.place_view: unknown kind " .. tostring(view.kind), 0)
+  local win = view.kind ~= "session" and tagged(view.kind)[1] or open(command)
+  api.nvim_win_set_buf(win, view.bufs[1])
+  return { win }
+end
+
+local places = { file = place_file, diff = place_diff }
+
+return function(view)
+  local user_win, before = api.nvim_get_current_win(), api.nvim_tabpage_list_wins(0)
+  local function open(command)
+    vim.cmd(command)
+    return api.nvim_get_current_win()
+  end
+  local ok, wins = pcall(function()
+    local wins = (places[view.kind] or place_one)(view, user_win, open)
+    if view.kind ~= "file" and view.kind ~= "session" then
+      for _, win in ipairs(wins) do vim.w[win].straps_view = view.kind end
+    end
+    if view.present then view.present(wins) end
+    return wins
+  end)
+  if not ok then
+    for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+      if not vim.tbl_contains(before, win) then pcall(api.nvim_win_close, win, true) end
+    end
+  end
+  if api.nvim_win_is_valid(user_win) then pcall(api.nvim_set_current_win, user_win) end
+  if not ok then error(wins, 0) end
+  return wins
 end
 ]==],
   })
@@ -443,10 +544,10 @@ end
       .. " parse its output into this session's findings list (the session"
       .. " window's location list when on-screen; a windowless session keeps it in"
       .. " a private session store and never touches the global quickfix list)"
-      .. " through Vim's native errorformat, then open it without moving focus — so a failing build"
-      .. " lands as :lnext/:lprev navigable"
-      .. " file:line entries in the user's editor instead of a wall of"
-      .. " text in the transcript. Use this instead of bash/run_in_terminal when"
+      .. " through Vim's native errorformat, then open it without moving focus — so a failing build's"
+      .. " errors become file:line entries that the user steps with :lnext/:lprev"
+      .. " in the session window, and the transcript holds a summary in place of"
+      .. " the raw output. Use this instead of bash/run_in_terminal when"
       .. " the command emits compiler/linter-style diagnostics you want the user"
       .. " to step through. The result the agent sees is a compact summary: exit"
       .. " code and the parsed entries as `file:line:col: message` (capped),"

@@ -770,6 +770,9 @@ it("# Tool use says when to capture and pipe, and what delivered=true means", fu
     "Never pipe output you have not read into a field that runs or installs code",
     "delivered=true",
     "means the tool raised no error; check its effect",
+    "When you need to read a command's output and also keep it or write it to a file, use tee",
+    "use peek",
+    "To wait for a condition, run a loop through tee with a timeout_ms",
   })
 end)
 

@@ -116,10 +116,6 @@ end)
 it('rejects a credential change before a progress summary', function()
   local buf, requests = state.new_session(), 0
   require('straps.ui').show_session(buf, 'none')
-  local store = require('straps.rollover_store')
-  local capture = store.capture
-  finally(function() store.capture = capture end)
-  store.capture = function(b) return { path = vim.api.nvim_buf_get_name(b), lines = state.transcript_lines(b) } end
   vim.system = function(cmd, opts, done)
     if cmd[1] ~= vim.fn.exepath('curl') then return system(cmd, opts, done) end
     requests = requests + 1
@@ -140,3 +136,85 @@ it('rejects a credential change before a progress summary', function()
   local text = table.concat(state.transcript_lines(buf), '\n')
   check('guard', text:find('rollover: continuation route changed', 1, true) ~= nil, true)
 end)
+
+local function progress_rollover(step, act)
+  local buf, requests, lookups, texts = state.new_session(), {}, 0, { 'progress', 'SUMMARY', 'done' }
+  require('straps.ui').show_session(buf, 'none')
+  local path, acted = vim.api.nvim_buf_get_name(buf), false
+  local function reach(name)
+    if name ~= step then return end
+    assert(not acted, 'step reached twice')
+    acted = true
+    act(buf)
+  end
+  _G.progress_lookup = function()
+    if #requests == 0 then return end
+    lookups = lookups + 1
+    reach(lookups)
+  end
+  finally(function() _G.progress_lookup = nil end)
+  registry.define({ name = 'fn.openai_api_key', kind = 'fn', source = [[return function() _G.progress_lookup(); return 'key', 'codex', 'A' end]] })
+  vim.system = function(cmd, opts, done)
+    if cmd[1] ~= vim.fn.exepath('curl') then return system(cmd, opts, done) end
+    requests[#requests + 1] = vim.json.decode(opts.stdin)
+    local n = #requests
+    local output = { { type = 'message', role = 'assistant', phase = n == 1 and 'commentary' or 'final_answer',
+      content = { { type = 'output_text', text = texts[n] } } } }
+    if n == 1 then table.insert(output, 1, { type = 'reasoning', encrypted_content = 'opaque-private' }) end
+    local event = { type = 'response.completed', response = { status = 'completed', output = output,
+      usage = { input_tokens = n == 1 and 29000 or 100, output_tokens = 10 } } }
+    vim.schedule(function()
+      if n == 2 then reach('summary') end
+      opts.stdout(nil, 'data: ' .. vim.json.encode(event) .. '\n\n')
+      done({ code = 0, stderr = 'STRAPS_HTTP_STATUS:200\n' })
+    end)
+    return { kill = function() end }
+  end
+  vim.api.nvim_buf_set_lines(buf, state.draft_row(buf) + 1, -1, false, { 'start' })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'mx', false)
+  check('progress stop', vim.wait(4000, function() return not loop.running(buf) end), true)
+  return { requests = requests, lookups = lookups, acted = acted, rolled = vim.api.nvim_buf_get_name(buf) ~= path,
+    text = table.concat(state.transcript_lines(buf), '\n') }
+end
+
+local function save(buf)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  vim.bo[buf].modified = true
+  vim.api.nvim_buf_call(buf, function() vim.cmd('silent write') end)
+  assert.is_true(vim.api.nvim_buf_get_changedtick(buf) > tick)
+end
+
+it('rolls over a progress continuation', function()
+  local run = progress_rollover(nil)
+  assert.are.equal(3, #run.requests, run.text:sub(-400))
+  assert.is_true(run.rolled)
+  assert.are.equal(5, run.lookups)
+end)
+
+for _, step in ipairs({ 1, 2, 3, 'summary', 4, 5 }) do
+  local name = step == 'summary' and 'summary generation' or 'key lookup ' .. step
+  for _, format in ipairs({ 'unix', 'dos' }) do
+    it('rolls over a progress continuation when the session is saved as ' .. format .. ' during ' .. name, function()
+      local run = progress_rollover(step, function(buf)
+        vim.bo[buf].fileformat = format
+        save(buf)
+      end)
+      assert.is_true(run.acted)
+      assert.are.equal(3, #run.requests, run.text:sub(-400))
+      assert.is_true(run.rolled)
+      assert.is_nil(run.text:find('run error', 1, true), run.text:sub(-400))
+      assert.matches('opaque-private', vim.json.encode(run.requests[2]), 1, true)
+      assert.is_nil(vim.json.encode(run.requests[3]):find('opaque-private', 1, true))
+    end)
+  end
+  it('stops a progress continuation when the session is edited and saved during ' .. name, function()
+    local run = progress_rollover(step, function(buf)
+      vim.api.nvim_buf_set_lines(buf, 1, 2, false, { 'EDITED' })
+      save(buf)
+    end)
+    assert.is_true(run.acted)
+    assert.are.equal((step == 'summary' or type(step) == 'number' and step > 3) and 2 or 1, #run.requests)
+    assert.are.equal(step == 5, run.rolled)
+    assert.matches(step == 5 and 'successor changed before dispatch' or 'rollover: transcript changed', run.text, 1, true)
+  end)
+end

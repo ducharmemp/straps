@@ -405,3 +405,24 @@ it('retains reasoning after its function call when the output order is message, 
   assert.same({ 'rs_1', 'rs_2' }, private_ids(third))
   assert.same({ 'assistant', 'function_call', 'reasoning' }, { types[2], types[3], types[4] }, vim.inspect(types))
 end)
+
+for _, change in ipairs({ { 'keeps', 'saved', { 'rs_1' } }, { 'drops', 'edited', {} }, { 'drops', 'given another question', {} } }) do
+  it(change[1] .. ' private reasoning when the session is ' .. change[2] .. ' during the key lookup', function()
+    run('first')
+    _G.retention_key = function()
+      if change[2] == 'edited' then vim.api.nvim_buf_set_lines(buf, 0, 0, false, { 'EDITED' }) end
+      if change[2] == 'given another question' then
+        local last = state.transcript_end(buf) - 1
+        assert.equals('second', vim.api.nvim_buf_get_lines(buf, last, last + 1, false)[1])
+        vim.api.nvim_buf_set_lines(buf, last, last + 1, false, { 'other question' })
+      end
+      vim.bo[buf].modified = true
+      vim.api.nvim_buf_call(buf, function() vim.cmd('silent write') end)
+    end
+    registry.define({ name = 'fn.openai_api_key', kind = 'fn', source = "return function() _G.retention_key(); return 'key', 'env', '' end" })
+    state.ensure_trailing_user(buf)
+    local body = run('second')
+    _G.retention_key = nil
+    assert.same(change[3], private_ids(body))
+  end)
+end

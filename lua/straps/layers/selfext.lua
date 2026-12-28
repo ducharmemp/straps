@@ -1,7 +1,7 @@
 -- straps/layers/selfext.lua — the SELF-EXTENSION layer: registry inspection
 -- and (re)definition (registry_list/get/define), skill loading, eval_lua,
 -- and the skill pointers appended to tool results.
--- Future prompt-fragment slot: fn.system_prompt_layer.selfext.
+-- tools.lua registers the layer's prompt-fragment slot, fn.system_prompt_layer.selfext, which returns ''.
 
 local M = {}
 

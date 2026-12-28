@@ -431,6 +431,10 @@ function M.jwt_payload(token)
   return payload
 end
 
+function M.login_identity(cred)
+  return cred.login or vim.fn.sha256(cred.access)
+end
+
 function M.codex_account_id(access)
   local payload = M.jwt_payload(access)
   local auth = payload and payload[M.JWT_AUTH_CLAIM]

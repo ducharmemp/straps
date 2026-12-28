@@ -302,7 +302,8 @@ function M.persist_checked(bufnr, previous_disk)
     attempted = true
     state.write_transcript(bufnr)
     assert(live_bytes(bufnr) == data, "live transcript changed during persistence")
-    assert(disk(path) == data, "transcript write verification failed")
+    local written = state.written_bytes(bufnr)
+    assert(disk(path) == written, "transcript write verification failed")
     fd = assert(vim.uv.fs_open(path, "r", 0))
     assert(vim.uv.fs_fsync(fd))
     assert(vim.uv.fs_close(fd))
@@ -311,7 +312,7 @@ function M.persist_checked(bufnr, previous_disk)
     assert(vim.uv.fs_fsync(directory))
     assert(vim.uv.fs_close(directory))
     directory = nil
-    assert(disk(path) == data, "transcript changed after persistence")
+    assert(disk(path) == written, "transcript changed after persistence")
     state.note_saved(bufnr)
   end)
   if fd then pcall(vim.uv.fs_close, fd) end
@@ -402,7 +403,7 @@ local function transaction(source, final, ctx, appended)
       return outcome("conflict", "live transcript changed during persistence", appended)
     end
     local verified, saved = pcall(function()
-      return source.buftype ~= "" or source.path == "" or disk(source.path) == live_bytes(bufnr)
+      return source.buftype ~= "" or source.path == "" or disk(source.path) == state.written_bytes(bufnr)
     end)
     if not verified or not saved then return outcome("ambiguous", "cannot verify persisted transcript", appended) end
     return outcome("committed_live", nil, appended, persist_err)
@@ -474,7 +475,7 @@ function M.consume_pending(capture, ctx)
   if source.buftype == "" and source.path ~= "" and source.disk ~= capture.disk then
     local current = table.concat(source.original, "\n") .. "\n"
     local sent = table.concat(capture.original, "\n") .. "\n"
-    local saved = state.transcript_bytes(source.disk)
+    local saved = state.transcript_bytes(state.saved_transcript_text(capture.bufnr, source.disk))
     if not saved or saved:sub(1, #sent) ~= sent or current:sub(1, #saved) ~= saved then
       return outcome("conflict", "persisted transcript diverged during response")
     end

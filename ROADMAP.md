@@ -1,8 +1,10 @@
 # Straps roadmap
 
-Ideated but not yet built. Each entry is self-contained enough to pick up
-cold. Ordered roughly by value-per-line, not commitment. Delete an entry
-when it ships (and fold its design into DESIGN.md).
+This file lists ideas that no one has built. Each entry holds what a reader needs to start
+the work. The order shows no ranking and no commitment. Delete an entry
+when it ships (and fold its design into DESIGN.md). DESIGN.md's "Decision
+records" section holds the shelved and rejected ideas, with the reasons, and
+the delivered parts of entries that remain here.
 
 ## Registry undo: version history, diff, rollback
 
@@ -127,19 +129,18 @@ What it buys, all agent-facing (no human need be watching):
   share a byte-identical prefix, which may benefit from provider prompt caching;
   cost depends on the provider and workload. `spawn` for breadth on a fresh
   question; fork for depth on this one.
-- **Non-destructive compaction.** `fn.compact` is lossy and permanent. Fork
-  first, compact the branch, keep full history at the parent seq.
+- **Non-destructive compaction.** Fork first, compact the branch, keep full
+  history at the parent seq. Rollover and mechanical context management
+  already keep the full history on disk (`:help straps-rollover`,
+  `:help straps-context-management`); this entry adds the same for
+  `fn.compact`.
 - **Counterfactual self-comparison.** N siblings from a byte-identical prior with
   different model/effort (per-buffer overrides already exist) — a controlled
   experiment instead of folklore.
 
-**Partly delivered:** `tool.transcript_excise` (tools.lua, tests/excise_spec.lua)
-ships the reclaim half of this — an agent excising a named dead end from its own
-transcript, or a parent doing it to a child's, with a visible receipt per block
-and the system block plus the turn in flight locked. It does not fork: there is
-one timeline, and the reversal channel is the buffer's undo tree
-(`undo_edit`), not addressable branches. Everything below about forking,
-`timelines`, and counterfactual siblings remains open.
+These parts remain open: forks as undo-tree branches of one buffer, `rewind`, `timelines`, `timeline_diff` and counterfactual
+siblings. DESIGN.md's "Decision records" section describes the delivered parts (`tool.transcript_excise` and
+straps-divergent's fork).
 
 Sketch: `fork { note? }` -> seq handle; `rewind { to_seq, keep? }` (the `keep`
 receipt is carried back); `timelines {}`; `timeline_diff { a, b }`.
@@ -151,7 +152,7 @@ target it was never pointed at.
 
 The paused case is the tame version. Because the buffer is re-parsed every turn,
 a **third party can rewrite a child's mind while it runs**. Verified headless
-(`/tmp/probe_surgery.lua`, three turns, edits applied during turn 2's await):
+(the probe script no longer exists; three turns, edits applied during turn 2's await):
 
 ```
 surgeries: falsified tool_result, rewrote system prompt, injected a user block
@@ -190,8 +191,9 @@ Uses, in rough order of value:
 probe hit an arbitrary moment and turn 3 saw the implant *and* a second genuine
 tool_result. `state.parse` runs synchronously right after the tool_result
 append with no yield between, so "between turns" is not a window a timer can
-reliably hit. This needs a real seam — `hook.before_turn(bufnr)` called before
-parse (operate on the BUFFER, not a message list — invariant 1), or explicit
+reliably hit. The loop already calls `hook.on_turn_start` before the parse
+that builds each turn's request (lua/straps/loop.lua); a surgery hook there
+operates on the buffer (invariant 1). Still unbuilt: explicit
 `agent_pause { handle }` / `agent_resume` at block boundaries, which is already
 the loop's natural rhythm. Never mid-stream: a block written during a stream
 lands below the text streamed so far and above the turn's `tool_use` blocks,
@@ -227,7 +229,7 @@ is a rewind I cannot remember choosing: if the `keep` receipt is bad I will
 re-explore the same dead end forever, so `timelines` should surface
 automatically at a fork point rather than be left to the agent's judgment.
 
-`/tmp/probe_surgery.lua` is the working proof and is ~90% of `tests/surgery_spec.lua`.
+The probe script no longer exists, and no `tests/surgery_spec.lua` exists.
 
 ## The multiverse buffer: N competing implementations as undo-tree branches
 
@@ -384,8 +386,8 @@ Two consumers:
   load as context when a future session touches that region — a knowledge
   substrate spatially indexed by the code it is about.
 
-Ranked last of the four because both consumers presume someone eventually looks
-at the file; the value is real but it is latent, not immediate.
+This entry has the lowest value of the four entries from "Forkable minds" through this one,
+because both consumers presume someone eventually looks at the file; the notes help only when someone reads the file.
 
 Open questions: write trigger is `hook.after_write` / end-of-run, never
 keystrokes (one reasoning pass per change set is affordable; per-cursor-move is
@@ -440,8 +442,8 @@ Feasibility boundaries:
   Never label static inspection a test.
 - Correspondence to source uses extmarks plus context hashes and inherits the
   why-layer's "may be stale" state when re-anchoring is uncertain.
-- Promotion/materialization must force the undo boundaries described below;
-  multi-file candidates are coordinated sets, not one atomic Neovim undo.
+- Promotion/materialization must force the undo boundaries described under
+  "Cross-cutting gotcha" above; Neovim cannot undo a multi-file candidate as one step.
 - Collapse identical outcomes and cap the candidate count. This is for genuine
   forks in the road, not routine edits.
 
@@ -532,58 +534,9 @@ its own natural runtime, and the failure is annoyance, not corruption.
 If the dead-timeout case bites in practice, build option 1, prototyping
 the wrapper's completion semantics first.
 
-## (shelved) offer_command: agent-written Ex commands with live preview
+## Remove `spawn_wait` and the spawn deadline
 
-Prototyped and reviewed four times, then shelved on 2026-12-25 because the
-change it handles is rare. It extends "the macro as the artifact" with
-arguments the user controls. When one change repeats at several places and
-holds a choice for the user, the agent writes a Lua transform with named
-parameters and offers it as an Ex command:
-
-    :WrapRetry attempts=5 backoff=fixed
-
-Every visible site changes as the user types (`preview` in
-`nvim_create_user_command`). Enter saves each file as one undo block and
-returns the chosen values to the agent. Esc keeps the offer open and `!`
-declines it.
-
-**Why shelved.** A count over 3,564 saved sessions (2026-07-18 to 2026-12-25,
-8,425 `edit_file` calls) found 77 cases where one request led to edits at 3 or
-more places that added the same words. 44 of them kept the line count, which
-the design requires. Those hold 202 edits, 2.4% of the total. The count does
-not show how many held a choice for the user. It leaves out `patch_file` and
-sites whose added words differ. Whether a model writes correct transforms was
-never measured.
-
-**What the prototype showed:**
-- The wait, preview, apply, decline and stop cycle works in the real loop with
-  a scripted provider. The preview callback took 16 to 22 ms for 12,200 lines
-  in 3 files.
-- `preview` restores only buffers shown in the current tab. Editing any other
-  buffer inside it leaves the change behind after Esc.
-- `'inccommand'` set in `CmdlineEnter` is restored by Neovim. Setting it while
-  a preview is active raises E474.
-- Files that change while the offer waits caused defects in every review
-  round. End the offer when any listed file differs from what the agent read.
-- Text the agent filled into the command line must never be recorded as the
-  user's words.
-
-**Open defect.** If another agent writes a file inside the offer's own save and
-a formatter then runs, that agent can overwrite the applied change without a
-refusal. Stamping session 0 as the last writer fixed it in a probe.
-
-**Revisit if** edits with a real choice at 3 or more places become common.
-Count them again first, then measure transform accuracy on past edits. The
-module was about 600 lines, plus edits in core, straps-classifier,
-straps-eyecandy and straps-divergent.
-
-## (rejected) Quit guard for running agents
-
-Considered and dropped. A QuitPre/ExitPre hook can only veto a *polite* `:qa`
-(by dirtying a buffer, or erroring in the handler — both verified); `:qa!`,
-`kill -9`, and crashes bypass it entirely, so it is a false sense of safety.
-The real protection is durability, which already exists: the session buffer
-is file-backed and `state.persist` writes it at every block boundary
-(state.append / ensure_trailing_user), so an abrupt exit loses at most the
-in-flight assistant text since the last block, never the conversation.
-`:checkhealth straps` already reports runs in flight for the curious.
+The deadline that `spawn` stamps on a child (`straps_spawn_timeout_ms`) keeps counting while the child waits on a deferred
+permission review (`permission_review = "deferred"`), so the deadline can expire and stop the child during the review
+(DESIGN.md, `spawn_wait`). The recorded intent is to remove `spawn_wait` and the spawn deadline. No design exists beyond
+that intent.

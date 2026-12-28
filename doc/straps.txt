@@ -16,7 +16,14 @@ CONTENTS                              *straps-contents* *straps* *straps.nvim*
 	     llama.cpp ................................. |straps-llamacpp|
 	4. Sessions ..................................... |straps-session|
 	     Keys ......................................... |straps-keys|
+	     Transcript ............................. |straps-transcript|
 	     Steering .................................. |straps-steering|
+	     Reasoning replay ................. |straps-reasoning-replay|
+	     Response phases ................... |straps-response-phases|
+	     Progress ................................. |straps-progress|
+	     Session winbar ..................... |straps-session-winbar|
+	     Turn stats ............................. |straps-turn-stats|
+	     Session dock ......................... |straps-session-dock|
 	     Terminal attention ....................... |straps-attention|
 	     Claim evidence ............................ |straps-evidence|
 	     Permission review ................ |straps-permission-review|
@@ -41,6 +48,8 @@ CONTENTS                              *straps-contents* *straps* *straps.nvim*
 	     Tool permissions .................. |straps-tool-permissions|
 	18. Tools ......................................... |straps-tools|
 	     Capture and pipe ...................... |straps-capture-pipe|
+	     Tee and peek .......................... |straps-tee-peek|
+	     Comparing data ............................. |straps-diff|
 	19. Hooks ......................................... |straps-hooks|
 	     Guards ...................................... |straps-guards|
 	20. Core functions (fn.*) ............................ |straps-fn|
@@ -80,7 +89,7 @@ check your install; see |straps-health|.
 ==============================================================================
 2. INSTALLATION AND SETUP		*straps-install* *straps-setup*
 
-straps-suite installs Straps and seventeen extensions; see |straps-extensions|.
+straps-suite installs Straps and nineteen extensions; see |straps-extensions|.
 To install Straps alone, use one of the plugin managers below, then run
 `:checkhealth straps`.
 
@@ -118,7 +127,8 @@ The Nix package includes the compiled tree-sitter parser and the JSON parser,
 and the module adds `curl` and ripgrep to the Neovim environment. The flake
 also exports `packages.<system>.tree-sitter-straps`.
 
-Straps looks up programs on Neovim’s $PATH at launch, not at startup.
+Straps looks up each program on Neovim’s $PATH every time it runs that
+program.
 
 To try Straps without changing your configuration, run: >sh
     nix run github:ducharmemp/straps#trynix
@@ -435,6 +445,7 @@ When another ftplugin/straps file sets `b:did_ftplugin` first, neither runs;
 set 'omnifunc' to `v:lua.require'straps.ask'.omnifunc` and 'formatlistpat'
 yourself.
 
+                                                           *straps-transcript*
 Transcript grammar. Blocks are marker lines `%%[straps:KIND]%%` (with compact
 JSON attrs for tool blocks) followed by content; KIND is one of
 `system user assistant assistant_message assistant_commentary
@@ -453,13 +464,13 @@ after another program writes the file) and shown again. |straps-config|
 'filetype' away from `straps` removes the layer and stops re-rendering.
 
 Straps renders the transcript as a conversation and folds tool calls, harness
-notices and agent messages by default. Switching buffers or splits sets up
-transcript folds in each window and keeps existing windows' open and closed
-folds. Setting the transcript's 'filetype' again, which resuming a loaded
-session and some editor tools do, keeps each window's open and closed folds
-and its 'foldlevel'. A context rollover keeps each window's open or closed
-system prompt fold. Reloading the buffer, and the origin window of
-|:StrapsOutline|, reset folds to the window's 'foldlevel'. When output arrives
+notices, agent messages and rollover handoffs by default. Switching buffers
+or splits sets up transcript folds in each window and keeps existing windows'
+open and closed folds. Setting the transcript's 'filetype' again, which
+resuming a loaded session and some editor tools do, keeps each window's open
+and closed folds and its 'foldlevel'. A context rollover keeps each window's
+open or closed system prompt fold. Reloading the buffer, and the origin window
+of |:StrapsOutline|, reset folds to the window's 'foldlevel'. When output arrives
 while you type in the draft or a picker, Straps refreshes the transcript folds
 when you leave Insert or Replace mode, and keeps existing fold choices.
 
@@ -514,15 +525,19 @@ If a run fails, stops or reaches a limit before it reads a message you typed,
 Straps puts the message at the start of the draft and notifies you. Phone
 messages, notices and agent messages stay queued for the next run.
 
+                                                     *straps-reasoning-replay*
 OpenAI and Codex requests can include encrypted reasoning from earlier user
 turns in the same loaded session. Editing prior history invalidates reasoning
-from the affected point onward. Replay requires the same model, endpoint,
+from the affected point onward. A text change while Straps prepares a request,
+including one in the draft, omits all retained reasoning from that request; a
+save does not. Replay requires the same model, endpoint,
 credential and effective instructions. The model determines whether to use
 prior reasoning. Retention has no size limit. Use :bunload on the session to
 release its items. Saved transcripts and forks contain only visible history.
 Anthropic thinking replay ends with the user turn. Image submissions
 and context-managed requests omit private reasoning history.
 
+                                                      *straps-response-phases*
 OpenAI and Codex distinguish assistant progress messages (`commentary`)
 from final messages (`final_answer`). Straps saves each public phase with
 its text. During a run, a completed commentary-only response can continue
@@ -534,6 +549,7 @@ when the streamed text differs from the response's final text; the run then
 ends. Reopening a transcript does not start a request.
 
 
+                                                             *straps-progress*
 Progress. During a run, the last transcript line above any trailing concealed
 evidence declaration lines shows the phase, elapsed time, stream liveness and
 the stop/steer hints. If the line is a header, Straps puts progress to its
@@ -544,11 +560,14 @@ argument of `ui.progress()` and read `ui.progress_info(bufnr)`: `phase`,
 `turn`, `max`, `seconds` and `silent` (seconds without provider output), or
 nil when idle.
 
+                                                       *straps-session-winbar*
 Winbar. Session windows get a window-local winbar showing the effective model,
 effort and run status, plus live token usage once the first response arrives —
 the context fill (e.g. 47.0k/1000k (5%)) and cache hit rate, from
 `ui.usage_status()`. The winbar shows `not saved` while `b:straps_save_error`
-is set: the last write of the transcript failed. Disable with |straps-config| `session_winbar = false`.
+is set: the last write of the transcript failed, or Straps skipped it because
+another process changed the file. Disable with |straps-config|
+`session_winbar = false`.
 Buffer/window leave removes only the Straps expression and restores the prior
 local value. Returning to the session reinstalls the expression. Global values
 and user replacements remain unchanged.
@@ -556,6 +575,7 @@ and user replacements remain unchanged.
 The session winbar shows `◆ waiting` when a permission request needs a
 decision (|straps-permission-review|).
 
+                                                           *straps-turn-stats*
 Turn stats. Each assistant turn that calls tools shows on its rule in the
 transcript the number of calls, its seconds without the time spent waiting
 for you, and its output tokens when the provider reports them:
@@ -563,6 +583,7 @@ for you, and its output tokens when the provider reports them:
 run's final answer, shows none of these. The seconds and tokens last for the
 Neovim session; a reopened transcript shows the call count only.
 
+                                                         *straps-session-dock*
 Session dock. Set `session_dock = true` to open sessions in a shallow,
 full-width bottom split (|straps-config-session_dock|). The dock shows the
 editable transcript. Drag the separator or use |:resize| from the dock to see
@@ -694,10 +715,10 @@ larger `timeout_ms` when it spawns the child. `fanout` workers are always
 gated children (default `allow = { "edit" }`) and never wait on a review.
 
 With `permission_review = "modal"`, a confirmation prompts with |confirm()|
-when the request arrives, except a file edit in a session buffer and any
-request while the session dock is visible; those wait for
-|:StrapsPermission|. Requests made outside a run prompt at once in both
-modes.
+when the request arrives, except a file edit in a session buffer, any
+request while the session dock is visible, and a request that goes to an
+active phone adapter; those wait for |:StrapsPermission|. Requests made
+outside a run prompt at once in both modes.
 
 With an active phone adapter, answer a session prompt in Neovim or on the
 paired phone. Straps accepts the first valid answer. Stopping the run
@@ -728,7 +749,8 @@ printable ASCII character other than space, distinct, and not `g`, `i` or
 `q`, and `choices` must not be empty; otherwise review calls `present`
 instead. Without `spec`, review calls `present`. In "modal" mode
 `dock.confirm` defers only while the session dock is visible, and review calls
-`present`; otherwise it calls `present` at once.
+`present`, or when `spec` has `relay = true` and a phone adapter is active,
+and review opens the float; otherwise it calls `present` at once.
 
 							*straps-dashboard*
 AGENT DASHBOARD~
@@ -922,8 +944,7 @@ SESSION COMMANDS~
 			review the filename, image dimensions and destination
 			before choosing "Share once". The transcript keeps a
 			text receipt. Later turns, forks and reopened sessions
-			do not receive the pixels. Desktop capture installs no
-			model tool.
+			do not receive the pixels.
 
 							*:StrapsSend*
 :StrapsSend		Submit the draft: queue steering during a run, or
@@ -961,11 +982,11 @@ SESSION COMMANDS~
 			transcript is already well-formed. The
 			continued run gets a fresh |straps-config| `max_turns`
 			budget, a fresh stall counter and fresh blank-turn
-			nudges; the conversation itself is unaffected. Errors
-			if a run is already active — |:StrapsStop| it first,
-			or |:StrapsSteer| it instead. Distinct from
-			|:StrapsResume|, which reopens a saved transcript from
-			disk.
+			nudges; the conversation itself is unaffected. Warns
+			and does nothing if a run is already active;
+			|:StrapsStop| it first, or |:StrapsSteer| it instead.
+			Distinct from |:StrapsResume|, which reopens a saved
+			transcript from disk.
 
 							*:StrapsExport*
 :StrapsExport [file]	Write the session files on disk to a new ZIP (64 MiB
@@ -1118,9 +1139,9 @@ PERMISSION COMMANDS~
 							*:StrapsAuto*
 :StrapsAuto [off, all or {cats}]
 			Grant capability categories to the current session so
-			the matching tool calls run without a confirm prompt
-			(session buffers only). Protected paths still prompt
-			(|hook.confirm|). |:StrapsAuto| edit,exec grants
+			the matching tool calls run without a confirm prompt.
+			Protected paths still prompt (|hook.confirm|).
+			|:StrapsAuto| edit,exec grants
 			those categories; `all` includes `agent_tool`. With
 			Snacks, no argument opens a multi-select picker with
 			current grants selected. Tab
@@ -1304,19 +1325,21 @@ REGISTRY COMMANDS~
 
 							*:StrapsPromote*
 :StrapsPromote[!] {name}
-			From a session buffer, append that session's own
-			definition of tool or skill {name} to the nearest
+			Append the session's own definition of tool or skill
+			{name} to the nearest
 			`.straps.lua` above the working directory, or to a new
 			one at the jj/git root (else the working directory).
 			With [!], append to the global corpus
 			(`stdpath("config")/straps/init.lua`) instead. A split
 			shows the rendered definition and a dialog asks before
-			writing. Refuses protected names, a target file that
-			is not a regular file, a `.straps.lua` whose current
-			content is not trusted, a file that already defines
-			{name}, a name that already has a global definition
-			(a builtin or a `.straps.lua` entry), and names the
-			session did not define itself.
+			writing. The session is the current buffer when it is
+			a session, else the sole session buffer visible in the
+			current tab. Refuses protected names, a target file
+			that is not a regular file, a `.straps.lua` whose
+			current content is not trusted, a file that already
+			defines {name}, a name that already has a global
+			definition (a builtin or a `.straps.lua` entry), and
+			names the session did not define itself.
 			Defines the entry globally first; a guard veto writes
 			nothing. Then writes the file, keeping its mode, and
 			records the project file's new hash as trusted.
@@ -1390,13 +1413,14 @@ llamacpp_base_url	(string|nil) nil -> http://127.0.0.1:8080. Prefixes
 			/v1/messages and /v1/models for the llama.cpp backend.
 			See `base_url` for the URL rule.
                                                         *straps-config-models*
-models			(list) 4 curated Anthropic entries { id, label?,
+models			(list) 5 curated Anthropic entries { id, label?,
 			thinking?, context?, max_output? }. The |:StrapsModel|
 			Anthropic seed/cache; `thinking` is "adaptive" or
 			"budget", `context` is its input window, and
 			`max_output` is its max response tokens (the default
-			max_tokens for that model). Opus 4.8, Sonnet 5 and
-			Sonnet 4.6 have a `context` of 1000000; Haiku 4.5 has
+			max_tokens for that model). Opus 4.8, Sonnet 5.6,
+			Sonnet 5 and Sonnet 4.6 have a `context` of 1000000;
+			Haiku 4.5 has
 			200000. |:StrapsModel| replaces a `context` from this
 			list, or from an earlier discovery, with the one
 			Anthropic reports. A `context` you set stays. An
@@ -1649,8 +1673,9 @@ permission_review	("deferred"|"modal") "deferred". How a run's
 			|hook.confirm| prompt inside a run waits in the corner
 			float for `gy` or |:StrapsPermission|. "modal": a
 			confirmation prompts with |confirm()| when the request
-			arrives, except session-buffer file edits and requests
-			while the dock is visible. A request made
+			arrives, except session-buffer file edits, requests
+			while the dock is visible and requests that go to an
+			active phone adapter. A request made
 			outside a run prompts at once in both modes. An entry
 			keeps the mode it was created in.
 
@@ -1764,23 +1789,39 @@ estimates the modified request in full without reasoning replay. If the
 request still exceeds the allowance, Straps stops before sending it.
 Straps estimates the successor in full.
 
-If steering arrives during summarization, Straps discards the stale summary
-and retries with the new messages up to three times per turn. A fourth
-interruption stops the run and puts the messages you typed in the draft
-(|straps-steering|). Straps also
-stops if the saved transcript changed or the composer contains a new draft.
+If steering arrives before the switch, Straps discards any stale summary and
+retries with the new messages. If it arrives after the switch and before the
+successor's first request, Straps adds the messages to the successor. Straps
+retries up to three times per turn. A fourth interruption stops the run and
+puts the messages you typed in the draft (|straps-steering|). Straps also
+stops if the saved transcript changed or the composer contains a new draft
+while it writes the summary or prepares the successor.
 
 An unsubmitted draft defers rollover while the ordinary request still fits.
 If it no longer fits, submit or clear the draft before continuing. If the
 summary fails, Straps stops without switching transcripts. On success, the
-same buffer and run continue in a new .straps file. Straps copies the system
-text, links to the predecessor and preserves the original and latest marked
-human submissions when present. It never guesses who wrote unmarked text. It
-also copies your `ask_user` and legacy `ask_app` answers with their questions,
-newest first, until the copies reach 32000 bytes, or fewer when the successor
-would be too large. The successor holds only what the summary says about the
-other answers.
+same buffer and run continue in a new .straps file, which has unix line
+endings for every value of 'fileformats'. The progress line shows
+`rolling over` while the summary runs. If the |command-line-window| is open
+when Straps is ready to switch, it asks you to close the window and then
+continues the rollover. The summary folds to one line,
+`handoff · N lines`; open it with |zo|. Undo does not go back past a
+rollover; the previous text stays in the predecessor's file. If an older
+version of Straps saved the previous text in a session's |undo-persistence|
+file, Straps clears that session's undo history when it loads. It also does
+so if you edited the line that names the predecessor. Straps copies
+the system text, links to the predecessor and preserves the original and
+latest marked human submissions when present. It never guesses who wrote
+unmarked text. It also copies your `ask_user` and legacy `ask_app` answers
+with their questions, newest first, until the copies reach 32000 bytes, or
+fewer when the successor would be too large. The successor tells the agent how
+many messages and answers rollover did not copy, how many tool outputs it
+omitted from the summary request, and whether the predecessor also continues
+an earlier file. It counts messages from other agents and goals that ended. It
+does not count other `[straps]` notices or the active goal, which it repeats.
 The successor includes a historical summary and a cue to continue the work.
+The cue tells the agent that the summary can leave out or misstate facts, and
+to search the predecessor's file or ask you before it acts on a missing fact.
 For an active goal, Straps repeats the goal and latest review feedback. The
 run keeps its reviewer and remaining continuations.
 
@@ -1823,12 +1864,10 @@ Mechanical mode archives old eligible tool results and replaces them with
 `[straps-context:<id>]` receipts. It preserves user and assistant prose.
 Summary mode may replace older completed assistant/tool intervals with
 attributed summaries between preserved original user/system blocks. Summary
-requests have no tools. Generation makes provider requests; structural tests
-do not establish fidelity. Codex per-request output-cap support is not
+requests have no tools. Generation makes provider requests.
+Codex per-request output-cap support is not
 established; the summary integration refuses that route without probing it.
-The standalone tests/context_quality_eval.lua runner has offline self-test and
-dry-run modes and a separately gated live mode. Offline modes do not measure
-model quality. Summary preview uses one bounded attempt across selected spans,
+Summary preview uses one bounded attempt across selected spans,
 recounts aggregate replacements, and stops at the target. It adopts no span
 when a required later span fails.
 
@@ -1854,17 +1893,14 @@ unchanged.
 Archives and trusted grants persist in the private `.context-archive` subtree
 under `session_dir`. Ephemeral transcripts also require persistent archives;
 the archives do not make ephemeral transcripts resumable. Failed archive
-persistence prevents adoption. Checked transcript persistence uses a native
-nonforced noautocmd write, verifies saved bytes, and synchronizes the file and
-parent directory. The writer does not provide controlled temporary-file/rename
-atomicity. A failure after the native write begins reports an ambiguous disk
-outcome. Compaction attempts live rollback; pending-result transactions
-restore live text only when unchanged disk and source identity remain
-verified. Archives have no automatic deletion. Grant updates use a per-session
-exclusive lock and merge current durable grants. A busy lock fails without
-waiting. After a crashed writer, confirm that no writer remains before
-removing its reported `.lock` file; never remove a lock held by another
-process. Fork integration inherits only
+persistence prevents adoption. A failure after the transcript write begins
+reports an ambiguous disk outcome. Compaction attempts live rollback;
+pending-result transactions restore live text only when unchanged disk and
+source identity remain verified. Archives have no automatic deletion. Grant
+updates use a per-session exclusive lock and merge current durable grants. A
+busy lock fails without waiting. After a crashed writer, confirm that no
+writer remains before removing its reported `.lock` file; never remove a lock
+held by another process. Fork integration inherits only
 trusted references within the copied transcript cutoff; pasted IDs grant no
 access. File-backed archive grants use the session's absolute pathname.
 Renaming or using `:saveas` on a compacted transcript does not migrate those
@@ -1922,39 +1958,9 @@ source, cancellation, transaction and archive failures never enable fallback.
 Usage observations can calibrate later append-only requests; see
 |fn.context_budget|.
 
-                                                *fn.context_plan*
-fn.context_plan(input, ctx) -> proposal
-The late-bound registry interface accepts detached core-eligible proposal
-data. Core validates selections before generation or mutation. Input fields:
-  version = 1
-  snapshot_id = opaque snapshot identity
-  reason = "pressure" | "idle" | "overflow" | "explicit"
-  mode = "mechanical" | "summary"
-  before = {tokens, limit, source, exact}
-  target_tokens = desired continuation token limit
-  eligible = {{index, first_block, last_block, mode, sources?}, ...}
-Each interval's index equals its array position. The default returns
-{version = 1, snapshot_id = input.snapshot_id, selections = {indices...}}
-in eligible order without changing history or generating summaries. Custom
-policies return the same proposal schema. An explicit adapter override is:
->lua
-  require("straps.registry").define({
-    name = "fn.context_plan", kind = "fn", source = [[
-      return function(input, ctx)
-        return require("straps.registry").call("fn.compact", nil,
-          {context_plan = input})
-      end
-    ]],
-  })
-<
-Only a custom fn.compact that handles
-`if opts and opts.context_plan then ... end` and returns the proposal schema
-from that branch supports this adapter. Existing string-returning overrides
-remain manual-only. Default fn.compact has no proposal branch. Core captures
-the policy function and policy/adapter source identities. Results require
-version 1, the exact snapshot and a dense ordered array of unique known
-eligible indices. Input mutation, overlap and mode mismatch refuse. Core owns
-eligibility and protections; policies cannot expand the eligible set.
+The registry entries |fn.context_plan|, |fn.context_budget| and
+|fn.context_summarize| are in |straps-fn|. The |context_retrieve| tool entry
+is in |straps-tools|.
 
 context_management.transaction_status(bufnr) exposes terminal archive
 transaction state.
@@ -1967,124 +1973,6 @@ own effects; the stop does not sandbox them. Compare live and disk
 transcripts without saving over either version. Preserve divergent versions,
 reconcile the intended transcript, then wipe and reopen it before continuing.
 There is no reset command. Reopening reconstructs remaining pending markers.
-
-						*context_retrieve*
-context_retrieve({id, source_index?, offset?, limit?})
-        Read a bounded archive page authorized for the calling session.
-        Requires enabled context management and a current continuation budget.
-        Omit source_index to list source roles, byte sizes, and child IDs.
-        Include source_index to retrieve original source text with its role.
-        Both forms include recorded tool name/id/error status and block
-        coordinates. Only attrs.name, attrs.id and attrs.is_error are exposed;
-        unrelated attributes are omitted. Identity strings have a 256-byte
-        limit each; oversized metadata refuses rather than truncates identity.
-        Encoded metadata and evidence labels count toward the byte allowance.
-        offset starts at 1: listing entries or original text bytes.
-        limit defaults to 20 entries or 4096 bytes; hard caps are 100 entries
-        and 16384 bytes. The available continuation reserve can reduce a page.
-        Read next_offset for the next page. Sources precede children in the
-        combined listing. Only one page is permitted until a successful
-        continuation consumes the protected result. Repeat calls refuse.
-        Successful results store context_pending=true in tool-result attrs.
-        The loop clears only unchanged results captured in the final request
-        after a complete, noncancelled end_turn or tool_use response. Provider
-        failure and partial responses retain protection. Reopen and fork infer
-        protection from the transcript; manual compaction and excision also
-        preserve pending results. Editing away
-        the attribute releases protection without proving consumption.
-        Pending markers grant no archive access or instruction authority.
-        Originals are labeled untrusted archived evidence. Archived roles
-        describe provenance and do not give the text new authority. The tool
-        has trusted capability="read", including for read-only children;
-        session ownership still restricts which archives the child may read.
-
-						*fn.context_budget*
-fn.context_budget(prepared, ctx) -> budget
-        prepared = {body, provider, model?, model_entry?, output_reserve?,
-                    route, calibration_identity?}
-        Built-in body is final provider JSON, including system text and tools.
-        model_entry supplies input_limit/context_limit/context metadata.
-        Custom-provider preparation uses {body = req, provider = "custom",
-        route = "custom", output_reserve?}; configure conservative
-        input_limit. Accounting cannot inspect a custom provider's eventual
-        wire request.
-
-        Default result = {tokens, limit, source, exact = false, safety_margin,
-          provider, model?, route, output_reserve?, fingerprint,
-          cache = {configured_retention?, observed = "unknown", expiry =
-          "unknown"}}
-        fingerprint hashes the UTF-8-scrubbed serialized body. Calibration
-        adds observed_input, delta_bytes, calibration_identity, and changes
-        source to "observed input + wire-byte delta estimate". Replacement
-        counters must return nonnegative numeric tokens and positive finite
-        limit; retain source/exact for diagnostics and policy input.
-
-        Enabled file-backed sessions record successful noncancelled built-in
-        usage observations. Input totals sum normalized input_tokens and
-        optional cache_read_input_tokens/cache_creation_input_tokens.
-        OpenAI normalization subtracts cached tokens from inclusive input
-        before exposing the cache-read component; Anthropic-compatible usage
-        separates uncached input and cache components. Each is added once.
-        Invalid or missing input usage supplies no observation.
-        Reuse requires matching provider/model/route, hashed endpoint/account
-        identity, provider/auth source identities, identical nonmessage
-        fields, and an exact ordered message prefix with optional
-        final-content extension. Earlier edits, compaction, changed
-        tools/system/settings or identities prevent reuse and restore
-        wire-byte accounting until a compatible observation exists. Added
-        bytes use the configured rate/margin plus 64 tokens. exact remains
-        false; acceptance is not guaranteed. Isolated summaries neither
-        observe nor use session calibration. Observations remain in memory
-        until buffer wipe and measure neither cache residency nor expiry.
-						*fn.context_summarize*
-fn.context_summarize(req, ctx) -> result
-        req = {system, sources, tools = {}, tool_choice = "none",
-               max_output_tokens, thinking_tokens,
-               phase = "leaf" or "merge"}
-        max_output_tokens limits the summary. thinking_tokens is the
-        additional output the budget reserves for thinking; it is 0 for a
-        custom implementation or a custom fn.provider.
-        Leaf sources carry ref, kind, text, optional id/attrs/block
-        coordinates, source_index, start_byte/end_byte, and continuation =
-        {before, after, total_bytes}. Merge sources carry ref, kind =
-        "summary", text, depth, and original_ranges.
-
-        result = {summary, complete = true, source_refs,
-                  stop_reason = "end_turn" or "stop", truncated?, tool_calls?,
-                  usage?}
-        summary must contain nonblank text. source_refs must match every
-        supplied ref once in order. truncated=true and nonempty tool_calls
-        refuse. Optional usage requires nonnegative integer
-        input_tokens/output_tokens and optional
-        cache_read_input_tokens/cache_creation_input_tokens. Total input and
-        output must fit their reservations. The attempt is then charged this
-        usage instead of its reservation. The default uses the configured
-        provider with no tools or transcript streaming and decodes response
-        text as JSON. Custom implementations must honor limits and the source
-        contract and raise on provider failure.
-        context_summary.new_attempt/generate convert failures to nil, message,
-        {kind = "invalid", "budget", "cancelled", "generation", or
-        "internal"}. The registry function does not return that tuple.
-
-        Configure bounded summary mode and an explicit override after setup:
-        >lua
-  require("straps").setup({context_management = {
-    enabled = true, mode = "summary", input_limit = 100000,
-    summary = {max_input_tokens = 8192, max_output_tokens = 4096,
-      max_total_tokens = 65536, max_calls = 32, max_depth = 4,
-      max_retries = 0},
-  }})
-  require("straps.registry").define({
-    name = "fn.context_summarize", kind = "fn", source = [[
-      return function(req, ctx)
-        return require("straps.context_management").summarize(req, ctx)
-      end
-    ]],
-  })
-<
-        The example delegates to the default generator. Replace the delegation
-        with a generator satisfying the same contract. A summary preview with
-        ! permits provider spending; setup alone does not generate a summary.
 
 ==============================================================================
 8. AUTO GRANTS							*straps-auto*
@@ -2359,6 +2247,16 @@ investigation so the parent transcript keeps only the conclusion. Without a
 `provider` argument, a child uses its parent's resolved provider. Without a
 `model` argument, it inherits the parent's model for that provider.
 
+						*straps-models-tool*
+models		Tool. Lists the models available to this session: each id
+		exactly as `tool.spawn`'s `model` argument takes it, its
+		capability/cost label, its context window, and the effort
+		names, with the session's active model marked. Reads the
+		configured/discovered catalog for the active provider (no
+		network call; |:StrapsModel| refreshes it). Read-only and
+		auto-allowed. Pairs with |fn.model_note|, which says
+		which of them you are running.
+
 `spawn` takes `allow` (an array of strings) to grant the child permission
 categories. Each entry is a grantable category (see |fn.capability|) or a
 specific tool name; an unknown entry errors at spawn time, and so does any
@@ -2381,6 +2279,8 @@ See |straps-auto|.
 
 A spawned child's opening task shows the parent's agent number. The
 transcript labels harness messages `harness` and agent messages `agent N`.
+The stock `spawn` and `spawn_wait` skip ordinary confirmation; custom
+confirmation vetoes still apply.
 `spawn` asks once per parent session before it shares a child's task and
 metadata with a resolved provider route other than the parent's current
 route. A route change invalidates an in-flight call. `spawn` refuses provider
@@ -2490,16 +2390,6 @@ applies.
 
 Awareness, before the collision:
 
-						*straps-models-tool*
-models		Tool. Lists the models available to this session: each id
-		exactly as `tool.spawn`'s `model` argument takes it, its
-		capability/cost label, its context window, and the effort
-		names, with the session's active model marked. Reads the
-		configured/discovered catalog for the active provider (no
-		network call; |:StrapsModel| refreshes it). Read-only and
-		auto-allowed. Pairs with |fn.model_note|, which says
-		which of them you are running.
-
 			*straps-agents-tool* *fn.peer_agents*
 agents		Tool. Lists every other session in this Neovim: running or
 		idle, its relation to the caller (parent/child/sibling/peer),
@@ -2537,12 +2427,8 @@ send_message	Tool. Send a message to another session in this Neovim:
 		idle one finds it appended and is NOT started. On an idle
 		session the block lands after any text the user had typed in
 		the trailing prompt. In the `spawn` permission category
-		(|fn.capability|). Stock `send_message`, `spawn_wait`, and
-		`spawn` skip ordinary confirmation; `fanout` asks once per
-		call. Custom confirmation
-		vetoes still apply. `spawn` asks once per parent session per
-		resolved provider route other than the parent’s current
-		route before sharing the child’s task and metadata.
+		(|fn.capability|). The stock `send_message` skips ordinary
+		confirmation; custom confirmation vetoes still apply.
 		A readonly/allow-gated
 		child may always send `to="parent"`; any other target needs
 		a grant and must be its parent, one of its own children, or
@@ -2699,7 +2585,7 @@ Kept on disk~
 Extensions are separate Neovim plugins that add tools, commands and displays
 to Straps through the registry. Straps runs without any of them.
 
-straps-suite installs Straps and seventeen extensions and sets them up from
+straps-suite installs Straps and nineteen extensions and sets them up from
 one options table. See https://github.com/ducharmemp/straps-suite and
 |straps-suite|. Each extension also installs on its own; its help page gives
 the steps.
@@ -2707,9 +2593,12 @@ the steps.
 straps-divergent					|straps-divergent|
 	Fork a session into a new one that keeps the full transcript, from
 	`:StrapsFork` or the agent's `fork` tool.
+straps-org						|straps-org|
+	Edit Org files and shared notebooks, for you and the agent; headings
+	can be tasks that agents work on. It also runs without Straps.
 straps-exoskeleton					|straps-exoskeleton|
 	Open shared Org-format notebooks that you and the agent both edit, for
-	questions, code changes and evidence.
+	questions, code changes and evidence. Requires straps-org.
 straps-chartifier					|straps-chartifier|
 	The agent draws numeric results as text charts in a split beside the
 	transcript.
@@ -2729,9 +2618,10 @@ straps-renamer						|straps-renamer|
 	show what each one is about.
 straps-messaging					|straps-messenger|
 	Send and receive encrypted messages with the Android app through your
-	relay. With `agent_messages` on, the agent can message or ask you;
-	with `inbound_sessions` on, the phone can message any open top-level
-	session. straps-suite turns both on.
+	relay. With `session_sync` on, the paired phone reads your sessions,
+	answers questions and approves or denies permission requests; with
+	`inbound_sessions` on, the phone can message open sessions (top-level
+	sessions only when `session_sync` is off). straps-suite turns both on.
 straps-management					|straps-management|
 	Checks GitHub for newer commits of Straps and the extensions it knows
 	about, and tells you which to update.
@@ -2747,6 +2637,9 @@ straps-everything					|straps-everything|
 straps-precedent					|straps-precedent|
 	The agent finds project conventions, compares implementations and
 	cites exceptions with source locations.
+straps-brief						|straps-brief|
+	The agent prepares a child task from selected transcript excerpts and
+	shows a preview to inspect before `spawn`; it starts no child.
 straps-recipes						|straps-recipes|
 	Adds a note asking the agent to propose a project tool or skill when
 	it uses the same sequence of three different search or read tools
@@ -2822,8 +2715,16 @@ follow your colorscheme; a user `hi link` wins and survives a re-apply.
                                                             *hl-StrapsFileRef*
 	StrapsFileRef		Underlined	path:line references
 
-The `@straps.marker.*` and `@straps.esc` tree-sitter captures mirror these for
-the parser-based highlighting engine.
+The parser-based highlighting engine uses six tree-sitter captures with their
+own default links. They do not link to the `Straps*` groups above, so
+relinking a `Straps*` group leaves them unchanged:
+
+	@straps.marker.system		Title
+	@straps.marker.user		Question
+	@straps.marker.assistant	Function
+	@straps.marker.tool_use		PreProc
+	@straps.marker.tool_result	Comment
+	@straps.esc			Special
 
 ==============================================================================
 16. EVENTS						*straps-events*
@@ -2837,9 +2738,10 @@ b:straps_run_reason	The last observed run-ending reason: "ok",
 			"cancelled", "max_turns", "stalled", "blank",
 			"truncated" (the answer was cut off at the output
 			token limit), "refused" (the model refused the
-			request), "unverified", or "error". Cleared when a new
-			run starts. This value belongs to the loaded buffer
-			and is not persisted.
+			request), "unverified" (a goal run whose answer was
+			not accepted; |straps-api-goal|), or "error". Cleared
+			when a new run starts. This value belongs to the
+			loaded buffer and is not persisted.
 
 Straps fires these |User| autocmds from its own modules, not through
 registry hooks, so redefining `hook.on_run_start`, `hook.on_run_end` or any
@@ -3062,13 +2964,16 @@ original call order.
 						*registry.get* *registry.bind*
 What you get back. `registry.get(name)` returns a read-only COPY of the
 entry's public fields (`name, kind, doc, input_schema, capability,
-capability_resolver, read, write, source, version, seq, scope`). The copy
+capability_resolver, segment_break, read, write, source, version, seq, scope,
+identity`). The copy
 omits the compiled function. Changes to the copy leave the stored table
 intact. To chain onto a previous definition
 (the |fn.capability| example under |straps-auto|), capture it with
 `registry.bind(name)`, which returns the compiled function resolved now.
-`bind` refuses `tool.*`: tools run only through `registry.call`, which passes
-the guard chain (|hook.guard|). Entry storage is private to the module;
+`bind` refuses `tool.*` and guard names (`hook.guard` and `hook.guard.*`):
+tools run only through `registry.call`, which passes the guard chain
+(|hook.guard|), and guards run only through that chain.
+Entry storage is private to the module;
 `registry.entries` and `registry.scopes` do not exist. Grants live in the
 registry too (`registry.grant`, `registry.granted`, `registry.clear_grants`;
 see |straps-auto|). A tool-name grant is keyed `<name>@v<version>`, plus
@@ -3087,12 +2992,13 @@ tool.NAME|) and every write goes through |hook.confirm|. The defaults:
          *tool.path_info* *tool.tree* *tool.fetch_url* *tool.glob* *tool.grep*
    *tool.bash* *tool.run_in_terminal* *tool.show_terminal* *tool.run_quickfix*
      *tool.move_file* *tool.move_files* *tool.delete_file* *tool.delete_files*
-                                                    *tool.capture* *tool.pipe*
+*tool.capture* *tool.pipe* *tool.tee* *tool.peek* *tool.handles* *tool.diff*
 File & shell:
 	read_file, write_file, edit_file, patch_file, path_info, tree,
 	fetch_url, glob, grep, bash, run_in_terminal, show_terminal,
-	run_quickfix, move_file(s), delete_file(s), capture, pipe
-	(|straps-capture-pipe|)
+	run_quickfix, move_file(s), delete_file(s), capture, pipe,
+	tee, peek, handles, diff
+	(|straps-capture-pipe|, |straps-tee-peek|, |straps-diff|)
 
                 *tool.diagnostics* *tool.diagnostic_at* *tool.diagnostic_next*
   *tool.fix_diagnostic* *tool.lsp_status* *tool.declaration* *tool.definition*
@@ -3233,8 +3139,15 @@ Each stage passes the gate as the direct call it stands for: a command as
 `bash` (with any stdin bytes in a `stdin` field), a buffer as `read_file`, a
 destination or tool source as itself, with |hook.confirm|, `hook.before_tool`
 and guards applied. Only tools offered to the session are reachable: a
-subagent's `tools` list, the spawn depth limit, the hidden `ask_user` and
-the tools a restricted child's rules deny for every input apply. `hook.after_tool` does not run on pipeline stages. After-guards see a
+subagent's `tools` list, the spawn depth limit and the tools a restricted
+child's rules deny for every input apply. `ask_user`, `ask_app` and
+`context_retrieve` work only as direct calls. Straps recognizes your answers
+by tool name and protects them from excision, compaction and rollover; an
+answer read from a handle would lose that protection. Straps marks and
+releases a pending `context_retrieve` result only for a direct call. No
+pipeline tool accepts `capture`, `pipe`, `tee`, `peek`, `handles` or `diff` as
+a source or destination; pass a handle as `from` instead.
+`hook.after_tool` does not run on pipeline stages. After-guards see a
 command's raw stdout and stderr separately and a buffer's raw content.
 `command` and `buffer` refuse when the session resolves a redefined `bash` or
 `read_file`. When the destination may prompt and the field listing would clip
@@ -3243,13 +3156,19 @@ prompting command reads data on stdin, the full input opens in a split while
 the prompt waits; if the split cannot open, the stage is refused. A refused or
 failed destination's message and a failed command's streams are kept as a
 `pipe:N` handle instead of entering the transcript; a session holds one
-`pipe:N` handle at a time, and the next pipe result or diagnostic replaces it.
+`pipe:N` handle at a time. The next pipe result, `tee` destination result or
+failure diagnostic of `capture`, `pipe`, `tee` or `peek` replaces it.
 A nonzero exit keeps no capture unless `allow_failure = true`; a timeout,
 cancellation, or output past the limit keeps nothing. Limits: 16 MiB per
 capture, 64 MiB and 32 handles
 per session (`require("straps.pipeline").limits`). Handles belong to the
 session that made them and are dropped when its buffer unloads; `release`
-frees one handle or `"all"`.
+frees one handle or `"all"`. `handles` lists the handles of the session with
+their byte counts and `source`: the start of the command, the file path, or
+the tool that made the data. For failure diagnostics, `source` names only the
+pipeline tool that failed, such as `capture diagnostics`. `handles` returns
+none of the data. `source` can show a command that is no longer in the
+transcript.
 
 Permission to capture output does not authorize the transform or the
 destination. Straps does not retry a failed or uncertain execution. A receipt
@@ -3267,9 +3186,113 @@ combined streams must fit the capture limit before and after guards.
 The call raises an error on refusal, failure to start, timeout,
 cancellation, overflow or a signal that kills the shell.
 
-Goal reviews require `straps.pipeline.strict_observation`. Straps rejects
-incomplete command output, stream errors and guard rewrites for these
-reviews. Ordinary `observe_command` calls still accept guarded edits.
+An optional third argument `on_confirm` is a function. When the checks for the
+command reach the confirmation step, Straps calls it with `true` right before
+that step and with `false` right after it, before the `hook.before_tool`
+hooks. Straps passes that one argument and ignores what the function
+returns. The `before` guards have passed by then. Straps makes neither
+call when the command is refused earlier, for example by a guard. For a
+child session that `spawn` restricted, Straps can settle the step without
+running `hook.confirm`; it makes both calls then too. `hook.confirm` can
+wait between the two calls, so other code can run between them. Neither
+call says that the command was allowed or that it started. When
+`hook.confirm` raises an error, Straps makes the `false` call, drops an
+error that this call raises, and refuses the command with
+`observe_command: bash: ` and the error of `hook.confirm` as text. No
+`false` call follows when the `true` call raises an error, or when the wait
+of `hook.confirm` never ends. A caller that keeps state between the calls
+must clear that state in those two cases, and after `observe_command`
+raises if its own `false` call can raise. Apart from that dropped error,
+an error that `on_confirm` raises refuses the command with
+`observe_command: bash: ` and the error as text; raise a string at level 0
+to choose that text. A third argument that is neither nil nor a function
+raises
+`observe_command: on_confirm must be a function` after the session and the
+input table are checked and before the input's keys are. `registry.grant`
+refuses a tool body that grants its own session, also inside `on_confirm`.
+`capture`, `pipe`, `tee` and `peek` take no such argument.
+`require("straps.pipeline").observe_command_on_confirm` is `true` in a Straps
+that makes these calls.
+
+							*straps-tee-peek*
+`tee` returns data and copies it to files and tools, like Unix tee: >
+	tee {command = "make test", to = {"test.log"}}
+<runs the command once, returns stdout and stderr, and writes stdout to
+test.log. Add `2>&1` to the command to write stderr too. The source is
+`from` (a handle), `buffer` (a file path), `tool` with `args`, or `command`
+alone. A `command` given with `from` or `buffer` reads that data on stdin.
+`to` takes up to 8 destinations. A string is a file path, overwritten through
+`write_file`; an existing file keeps its line endings, byte order mark and
+encoding. An object `{tool, field, args}` sends the data to a tool as `pipe`
+does. `show = false` returns only the first line; diagnostics that a
+`write_file` destination triggers can still quote the data.
+
+The first result line is JSON with `handle`, `exit`, `signal`, a byte count
+per stream and `outputs`. Each entry of `outputs` has `to`, `delivered`,
+`result` (a stream of a `pipe:N` handle) and `error`. `delivered` is true when
+the destination raised no error; it does not certify that the destination
+succeeded. `handle` is null when the data did not fit the session limits, and
+`unkept` gives the reason. `outputs_unkept` gives the reason when the
+destination results were not kept.
+
+A nonzero exit still delivers, and a failed destination does not stop the
+others. Straps cuts the middle out of the returned data when it exceeds
+`max_tool_result_bytes` less 8192 bytes for diagnostics, or half of
+`max_tool_result_bytes` when that is larger. Destinations and the handle get
+all of the data. Output past the capture limit or a cancellation before the
+source finishes delivers and keeps nothing. A later cancellation skips the
+remaining destinations. There is no append mode.
+
+When a command reaches `timeout_ms`, `tee` and `peek` keep and return the
+output so far. The first line then has `timed_out = true` and no `exit`, the
+tool result is recorded with exit 124, and `tee` runs no destination. To wait
+for a condition, run a loop: >
+	tee {command = "until make check; do sleep 5; done",
+	     timeout_ms = 600000}
+<The user confirms the loop once. The output holds every attempt, and the
+command must be safe to repeat.
+
+`peek` returns numbered lines of the same sources: >
+	peek {from = "pipe:3/stderr", tail = 40}
+	peek {tool = "references", args = {...}, head = 20}
+<`head` and `tail` count lines from the start and the end, `match` first keeps
+the lines that contain a literal text, and `lines = "120-180"` selects a
+range. With no selector, `head = 10` and `tail = 10` apply. `match` alone
+returns every matching line. When the selected lines exceed the size limit
+given above for `tee`, `peek` leaves out the middle ones and counts them.
+Reading a handle needs no shell permission. The first result line is JSON with
+`handle`, `exit`, `signal`, a byte count and a line count per stream, and
+`final_newline = false` when the data does not end in a newline. The full data
+stays under the reported handle, except for a `buffer` without `command`,
+which `read_file` can read again.
+
+Both tools move a `pipe:N` source to a new handle, reported as `source`, when
+the call could otherwise replace it. Both free handles with `release`. Neither
+accepts `bash` as `tool`; give `command` instead. Each stage passes the gate
+as |straps-capture-pipe| describes. |hook.after_tool| runs with the name `tee`
+or `peek`, never with the name of the source tool, so put redaction in a
+guard.
+
+								*straps-diff*
+`diff` compares two pieces of data and returns a unified diff from `a` to
+`b`: >
+	diff {a = "capture:1", b = "capture:2"}
+	diff {a = "tee:3/stderr", b = {buffer = "expected.txt"}, context = 0}
+<Each side is a handle or a file read through its buffer, which passes the
+gate as `read_file`. `context` is the number of unchanged lines around each
+change, 0 to 100, default 3. The first result line is JSON with `identical`,
+the numbers `added`, `removed` and `hunks`, and `handle`, which holds the whole
+diff. Straps cuts the middle out of a long diff as it does for `tee`. Equal
+data returns `identical = true` and no handle. When the diff does not fit the
+session limits, `handle` is null and `unkept` gives the reason. At 32 handles
+or a full 64 MiB, `diff` is refused unless the data is equal; free a handle
+with `release` on `capture`, `tee` or `peek`.
+
+Each side may have 4 MiB and 200000 lines. The comparison runs outside the
+main thread, so the editor stays usable. One comparison runs at a time; a
+second one is refused, also while a cancelled one still finishes. Quitting
+Neovim waits until a running comparison ends. To show the user a proposed
+file change, the agent uses `show_diff`.
 
 `run_in_terminal` runs its command in a |terminal| buffer that has no window,
 so agents running terminals do not change your layout. The result names the
@@ -3279,7 +3302,9 @@ closes. `show_terminal` opens a
 terminal buffer (default: the session's last one) in a 15-line split at the
 bottom without moving focus, and reuses that split on later calls.
 `run_in_terminal` with `show=true` opens the split when the job starts, so
-the output can be watched live. To open one yourself: `:sbuffer {N}` with the
+the output can be watched live. Redefine |fn.place_view| to change where
+these views go.
+To open one yourself: `:sbuffer {N}` with the
 buffer number from the tool result.
 Writes (write_file/edit_file and the LSP refactors) apply THROUGH the file's
 buffer, so they land in the file's native undo tree — the user reverts with
@@ -3287,6 +3312,36 @@ buffer, so they land in the file's native undo tree — the user reverts with
 When write_file, edit_file or patch_file cannot save, or the new text has a
 character that the file's 'fileencoding' cannot represent, the call fails and
 the buffer returns to its text before the call, unsaved changes included.
+
+						*context_retrieve*
+context_retrieve({id, source_index?, offset?, limit?})
+        Read a bounded archive page authorized for the calling session.
+        Requires enabled context management and a current continuation budget.
+        Omit source_index to list source roles, byte sizes, and child IDs.
+        Include source_index to retrieve original source text with its role.
+        Both forms include recorded tool name/id/error status and block
+        coordinates. Only attrs.name, attrs.id and attrs.is_error are exposed;
+        unrelated attributes are omitted. Identity strings have a 256-byte
+        limit each; oversized metadata refuses rather than truncates identity.
+        Encoded metadata and evidence labels count toward the byte allowance.
+        offset starts at 1: listing entries or original text bytes.
+        limit defaults to 20 entries or 4096 bytes; hard caps are 100 entries
+        and 16384 bytes. The available continuation reserve can reduce a page.
+        Read next_offset for the next page. Sources precede children in the
+        combined listing. Only one page is permitted until a successful
+        continuation consumes the protected result. Repeat calls refuse.
+        Successful results store context_pending=true in tool-result attrs.
+        The loop clears only unchanged results captured in the final request
+        after a complete, noncancelled end_turn or tool_use response. Provider
+        failure and partial responses retain protection. Reopen and fork infer
+        protection from the transcript; manual compaction and excision also
+        preserve pending results. Editing away
+        the attribute releases protection without proving consumption.
+        Pending markers grant no archive access or instruction authority.
+        Originals are labeled untrusted archived evidence. Archived roles
+        describe provenance and do not give the text new authority. The tool
+        has trusted capability="read", including for read-only children;
+        session ownership still restricts which archives the child may read.
 
 Run |:StrapsRegistry| for the live list with one-line docs, or `registry_list`
 from the agent side.
@@ -3330,7 +3385,8 @@ hook.confirm(name, input, ctx, call_id?) -> allowed, reason, source
 		been granted (a `cap:<category>` key in the session's grant
 		set, written by |:StrapsAuto| or a subagent `allow`);
 		otherwise prompt (Yes / No / Always this tool / for edits,
-		Always in <dir> / Always all edits). Inside a run the prompt
+		Always in <dir> / Always in this project <root> / Always all
+		edits). Inside a run the prompt
 		waits in the corner float (|straps-permission-review|) unless
 		`permission_review = "modal"`. For pending file edits,
 		the review float shows the diff above the fields;
@@ -3342,15 +3398,22 @@ hook.confirm(name, input, ctx, call_id?) -> allowed, reason, source
 		a dangling one included, and `..` after a missing
 		directory removes one component, so a path that leaves
 		the granted directory prompts.
+		"Always in this project" appears when a project root
+		marker (`.jj`, `.git`, `.straps.lua`, `.hg` or `.svn`) is
+		found above the file and the root differs from the file's
+		parent directory. It grants every later `write_file`,
+		`edit_file` and `patch_file` under that root.
 		"Always all edits" (`editfiles:*`) covers every
 		|fn.capability| `edit` call, including bulk_replace,
-		rename_symbol, format, move_file(s), undo_edit and code_action
-		with an index; those tools also offer it.
+		rename_symbol, format, move_file(s), undo_edit, and
+		code_action or fix_diagnostic with an index; those tools
+		also offer it.
 		delete_file/delete_files offer only Yes / No and warn that
 		deletion is not undo-reversible. No grant covers a
 		protected path: a write, delete or move destination
 		under `stdpath("config")`, the credential directory,
 		the trust stores of straps, straps-org and Neovim (|:trust|),
+		the approval store and the schedule directory of straps-org,
 		the session tool store,
 		`stdpath("data")/site`, a `.git` or
 		`.jj` directory, or named `.straps.lua`, `.nvim.lua`,
@@ -3527,7 +3590,9 @@ hook.on_progress(ev, ctx)
 		(with `turn`, `max`) `tool` (with `name`) `tool_done` (with
 		`name`, `is_error`) `gate` (with `name`; emitted before a call
 		in a serial segment enters the permission gate, whether or not
-		it prompts, and not for parallel read batches) `steer_queued`
+		it prompts, and not for parallel read batches) `rollover`
+		(when a summary is about to be requested,
+		|straps-rollover|) `steer_queued`
 		`done` (with `reason`).
 		Redefine to reroute to vim.notify, fidget.nvim, etc.
 
@@ -3672,7 +3737,8 @@ fn.provider(req, ctx) -> { content, stop_reason, usage?, model?,
 fn.provider_anthropic(req, ctx)	The Anthropic backend: calls
 		|fn.anthropic_messages| with no `opts`, so endpoint, key and
 		model come from `provider.base_url`,
-		|fn.anthropic_api_key| and b:straps_model / config `model`.
+		|fn.anthropic_api_key| and the resolved model
+		(|fn.model_pref|).
 		Redefining it changes only Anthropic sessions.
 						*fn.anthropic_messages*
 fn.anthropic_messages(req, ctx, opts?)
@@ -3693,8 +3759,8 @@ fn.anthropic_messages(req, ctx, opts?)
 						*fn.provider_llamacpp*
 fn.provider_llamacpp(req, ctx)	A llama.cpp `llama-server` through
 		|fn.anthropic_messages| with `opts`: endpoint
-		`provider.base_url("llamacpp")`, model b:straps_llamacpp_model
-		else config `llamacpp_model` (an error when both are unset),
+		`provider.base_url("llamacpp")`, the resolved model
+		(|fn.model_pref|; an error when no step yields one),
 		no gzip, and an optional Bearer key from
 		|fn.llamacpp_api_key|.
 						*fn.llamacpp_api_key*
@@ -3708,8 +3774,9 @@ fn.llamacpp_api_key(opts?) -> key?, source
 fn.provider_openai(req, ctx)	The OpenAI Responses API over streaming
 		SSE via curl. Translates the request/response to and from
 		the same block shape; Bearer auth via |fn.openai_api_key|,
-		endpoint `provider.base_url("openai")`, and model config
-		`openai_model`. It emits text (|fn.provider|), with the
+		endpoint `provider.base_url("openai")`, and the resolved
+		model (|fn.model_pref|).
+		It emits text (|fn.provider|), with the
 		item's `phase`, only for a message item that starts before
 		the response's first function call; the text of later items is
 		returned in `content` only.
@@ -3726,6 +3793,12 @@ fn.model_pref(provider, value?, entry?) -> value, entry?
 		|:StrapsModel| pick. Read on each request, so it applies to
 		every model key that setup{} did not set, and to other running
 		Neovim instances at once.
+		Each backend resolves its model on every request in this
+		order: the session's buffer variable (b:straps_model,
+		b:straps_openai_model or b:straps_llamacpp_model), the
+		setup{} key (`model`, `openai_model` or `llamacpp_model`),
+		this saved pick, then the provider's default model.
+		llama.cpp has no default model.
 						*fn.api_key_store*
 fn.api_key_store(provider, value?)
 		The stored key at $XDG_CONFIG_HOME/straps/<provider>_api_key
@@ -3757,7 +3830,7 @@ fn.anthropic_api_key(opts?) -> key, source
 		neither is set. `opts.base_url` is the server the key is for
 		(the default ignores it).
 						*fn.openai_api_key*
-fn.openai_api_key(opts?) -> key, source, account_id?
+fn.openai_api_key(opts?) -> key, source, account_id?, login?
 		Resolve the OpenAI key. A stored ChatGPT login
 		(|:StrapsLogin|) wins, refreshed when it expires within 5
 		minutes; else a stored Codex login
@@ -3765,8 +3838,9 @@ fn.openai_api_key(opts?) -> key, source, account_id?
 		its ChatGPT account id as the third value; else the stored key
 		(|fn.api_key_store|, |:StrapsLogin| openai key), then
 		$OPENAI_API_KEY. `source` is "oauth", "codex", "stored" or
-		"env"; with `opts.ctx` cancelled during a refresh it returns
-		nil, "cancelled". opts: `ctx` (wait for a refresh through
+		"env". `login` identifies a ChatGPT or Codex login and stays
+		the same when its token refreshes. With `opts.ctx` cancelled
+		during a refresh it returns nil, "cancelled". opts: `ctx` (wait for a refresh through
 		ctx.await), `refresh = false` (never refresh; used by health),
 		`base_url` (the login token is refused for anything but
 		https://api.openai.com after normalization, so "/v1", upper
@@ -3842,7 +3916,7 @@ fn.openai_codex_refresh(opts, done)	Refresh the Codex login under
 						*fn.openai_codex_credential*
 fn.openai_codex_credential(value?)	Read, write or delete
 		$XDG_CONFIG_HOME/straps/openai_codex.json { access, refresh,
-		expires, account_id }.
+		expires, account_id, login? }.
 						*fn.openai_codex_logout*
 fn.openai_codex_logout(cb?)	Cancel a pending Codex login and delete
 		the stored one: cb(err?, result), where result is "deleted",
@@ -4012,6 +4086,32 @@ fn.agents_winbar() -> string
 						*fn.tool_display*
 fn.tool_display(name, input)	Format the expanded tool header. Overrides
 				also set the closed fold's label and target.
+						*fn.place_view*
+fn.place_view(view, ctx) -> wins | nil
+				Choose the windows for a view a tool shows you:
+				`show_user`, `show_buffer`, `show_diff`,
+				`show_terminal` and `spawn` with `show=true`.
+				{view} is `{kind, bufs, title, split?,
+				present?}`; `kind` is "file", "buffer", "diff",
+				"terminal" or "session". Put each buffer in one
+				window, call `view.present(wins)` when it is
+				set, and return the windows. A diff has two
+				buffers, every other kind one. `split` is
+				"vertical", "horizontal" or nil, and only
+				`show_buffer` sets it. Return nil when your
+				function kept the view for later; Straps does
+				not keep it, and tells the agent that it is
+				not on screen. An error becomes the tool's
+				error; `spawn` still starts the subagent and
+				reports it. `present` may be called
+				again later, also with other buffers in the
+				windows. `run_in_terminal` wipes a session's
+				previous terminal buffer when no window shows
+				it, so copy the text on |BufUnload| if you
+				store it. Leave the focus where it was.
+				`ctx.bufnr` is the calling session and can be
+				nil or 0. The default opens splits in
+				the current tab and keeps your focus.
 						*fn.compact*
 fn.compact(bufnr, opts?)	Mechanically shrink old tool block contents;
 				returns a summary. |:StrapsCompact|. Keeps each
@@ -4019,6 +4119,126 @@ fn.compact(bufnr, opts?)	Mechanically shrink old tool block contents;
 				legacy `ask_app` result with its question. If
 				the question's `content` exceeds 200 bytes,
 				Straps replaces it with a one-line stub.
+						*fn.context_plan*
+fn.context_plan(input, ctx) -> proposal
+The late-bound registry interface accepts detached core-eligible proposal
+data. Core validates selections before generation or mutation. Input fields:
+  version = 1
+  snapshot_id = opaque snapshot identity
+  reason = "pressure" | "idle" | "overflow" | "explicit"
+  mode = "mechanical" | "summary"
+  before = {tokens, limit, source, exact}
+  target_tokens = desired continuation token limit
+  eligible = {{index, first_block, last_block, mode, sources?}, ...}
+Each interval's index equals its array position. The default returns
+{version = 1, snapshot_id = input.snapshot_id, selections = {indices...}}
+in eligible order without changing history or generating summaries. Custom
+policies return the same proposal schema. An explicit adapter override is:
+>lua
+  require("straps.registry").define({
+    name = "fn.context_plan", kind = "fn", source = [[
+      return function(input, ctx)
+        return require("straps.registry").call("fn.compact", nil,
+          {context_plan = input})
+      end
+    ]],
+  })
+<
+Only a custom fn.compact that handles
+`if opts and opts.context_plan then ... end` and returns the proposal schema
+from that branch supports this adapter. Existing string-returning overrides
+remain manual-only. Default fn.compact has no proposal branch. Core captures
+the policy function and policy/adapter source identities. Results require
+version 1, the exact snapshot and a dense ordered array of unique known
+eligible indices. Input mutation, overlap and mode mismatch refuse. Core owns
+eligibility and protections; policies cannot expand the eligible set.
+						*fn.context_budget*
+fn.context_budget(prepared, ctx) -> budget
+        prepared = {body, provider, model?, model_entry?, output_reserve?,
+                    route, calibration_identity?}
+        Built-in body is final provider JSON, including system text and tools.
+        model_entry supplies input_limit/context_limit/context metadata.
+        Custom-provider preparation uses {body = req, provider = "custom",
+        route = "custom", output_reserve?}; configure conservative
+        input_limit. Accounting cannot inspect a custom provider's eventual
+        wire request.
+
+        Default result = {tokens, limit, source, exact = false, safety_margin,
+          provider, model?, route, output_reserve?, fingerprint,
+          cache = {configured_retention?, observed = "unknown", expiry =
+          "unknown"}}
+        fingerprint hashes the UTF-8-scrubbed serialized body. Calibration
+        adds observed_input, delta_bytes, calibration_identity, and changes
+        source to "observed input + wire-byte delta estimate". Replacement
+        counters must return nonnegative numeric tokens and positive finite
+        limit; retain source/exact for diagnostics and policy input.
+
+        Enabled file-backed sessions record successful noncancelled built-in
+        usage observations. Input totals sum normalized input_tokens and
+        optional cache_read_input_tokens/cache_creation_input_tokens.
+        OpenAI normalization subtracts cached tokens from inclusive input
+        before exposing the cache-read component; Anthropic-compatible usage
+        separates uncached input and cache components. Each is added once.
+        Invalid or missing input usage supplies no observation.
+        Reuse requires matching provider/model/route, hashed endpoint/account
+        identity, provider/auth source identities, identical nonmessage
+        fields, and an exact ordered message prefix with optional
+        final-content extension. Earlier edits, compaction, changed
+        tools/system/settings or identities prevent reuse and restore
+        wire-byte accounting until a compatible observation exists. Added
+        bytes use the configured rate/margin plus 64 tokens. exact remains
+        false; acceptance is not guaranteed. Isolated summaries neither
+        observe nor use session calibration. Observations remain in memory
+        until buffer wipe and measure neither cache residency nor expiry.
+						*fn.context_summarize*
+fn.context_summarize(req, ctx) -> result
+        req = {system, sources, tools = {}, tool_choice = "none",
+               max_output_tokens, thinking_tokens,
+               phase = "leaf" or "merge"}
+        max_output_tokens limits the summary. thinking_tokens is the
+        additional output the budget reserves for thinking; it is 0 for a
+        custom implementation or a custom fn.provider.
+        Leaf sources carry ref, kind, text, optional id/attrs/block
+        coordinates, source_index, start_byte/end_byte, and continuation =
+        {before, after, total_bytes}. Merge sources carry ref, kind =
+        "summary", text, depth, and original_ranges.
+
+        result = {summary, complete = true, source_refs,
+                  stop_reason = "end_turn" or "stop", truncated?, tool_calls?,
+                  usage?}
+        summary must contain nonblank text. source_refs must match every
+        supplied ref once in order. truncated=true and nonempty tool_calls
+        refuse. Optional usage requires nonnegative integer
+        input_tokens/output_tokens and optional
+        cache_read_input_tokens/cache_creation_input_tokens. Total input and
+        output must fit their reservations. The attempt is then charged this
+        usage instead of its reservation. The default uses the configured
+        provider with no tools or transcript streaming and decodes response
+        text as JSON. Custom implementations must honor limits and the source
+        contract and raise on provider failure.
+        context_summary.new_attempt/generate convert failures to nil, message,
+        {kind = "invalid", "budget", "cancelled", "generation", or
+        "internal"}. The registry function does not return that tuple.
+
+        Configure bounded summary mode and an explicit override after setup:
+        >lua
+  require("straps").setup({context_management = {
+    enabled = true, mode = "summary", input_limit = 100000,
+    summary = {max_input_tokens = 8192, max_output_tokens = 4096,
+      max_total_tokens = 65536, max_calls = 32, max_depth = 4,
+      max_retries = 0},
+  }})
+  require("straps.registry").define({
+    name = "fn.context_summarize", kind = "fn", source = [[
+      return function(req, ctx)
+        return require("straps.context_management").summarize(req, ctx)
+      end
+    ]],
+  })
+<
+        The example delegates to the default generator. Replace the delegation
+        with a generator satisfying the same contract. A summary preview with
+        ! permits provider spending; setup alone does not generate a summary.
 						*fn.log*
 fn.log(ev)			Append a JSONL event to |straps-config|
 				`log_file` (no-op when unset).
@@ -4577,11 +4797,61 @@ reason: `fault` (a context transaction fault), `context`
 ends at once, and returns nothing when it refuses. It still raises when the
 run's first step raises after Straps registered the run.
 
-For goal runs, `steering.goal_ready` checks admission before the extension
-creates a notebook. `steering.start_goal` starts a run with a finish
-callback. The callback reviews the visible final answer before success and
-can request another attempt in the same run. |:StrapsStop| cancels the run.
-Later sends do not resume the review.
+							*straps-api-goal*
+GOAL RUNS~
+
+A goal run is a run whose final answer a review function checks before the
+run ends. Straps has no command that starts one; straps-exoskeleton starts
+goal runs for |:StrapsGoal|.
+
+`require("straps.steering").goal_ready(bufnr)` returns `true`, or `nil` and a
+reason, so an extension can check admission before it creates anything. The
+reasons are `open a Straps session`, `child session`, `permission-gated
+session`, `stop pending`, `submission pending`, `messages queued`, `send or
+clear the draft`, `unsent user message`, or a `loop.can_start` reason.
+
+`steering.start_goal(bufnr, text, review, limit)` appends `text` as a user
+block and starts the run. `limit` is a nonnegative integer: the number of
+times the review may ask for more work. The call returns `true`, or `nil` and
+a reason. When the reason starts `goal appended but not started`, the user
+block stays in the transcript.
+
+When the agent ends a turn without tool calls, Straps calls
+`review(ctx, claim, current)`. `claim` is the visible text of the final
+answer. `current()` returns `true` while the run is still the one under
+review. It returns `false` and a reason once the run is cancelled or ended,
+a steering message is queued, or the transcript changed. `review` returns
+`{ status, reason }`, where `reason` is visible text and `status` is one of:
+
+- `supported`: the run ends with reason "ok".
+- `continue`: Straps appends a harness note that carries `reason`,
+  JSON-encoded, and the same run goes on. After `limit` continuations, or on
+  the last |straps-config| `max_turns` turn, the run ends with reason
+  "unverified".
+- `blocked`: the run ends with reason "unverified".
+
+When a steering message arrives during the review, Straps delivers it,
+discards the review's result, and the run goes on.
+
+A goal run ends with reason "unverified" (|b:straps_run_reason|) when the
+review did not accept the answer or Straps could not review it. The cases
+include: the review returned `blocked`, raised, or returned an invalid
+result; the review returned `continue` after `limit` continuations or on the
+last `max_turns` turn; the transcript changed during the review; the provider
+refused or returned an incomplete response; the final turn requested tools;
+the final response held only progress text and Straps could not continue
+it; and the transcript differs from the streamed answer. A goal run can also
+end with reason "max_turns", "stalled", "blank", "cancelled" or "error".
+Straps appends a harness note with the reason; the note starts
+`[straps] goal supported:` when the run reason is "ok" and
+`[straps] goal unverified:` for every other run reason.
+
+|:StrapsStop| cancels the run. Later sends do not resume the review.
+
+`require("straps.pipeline").strict_observation` is `true` in a Straps that
+supports the command checks goal reviews require. For a goal review's
+command, Straps rejects incomplete command output, stream errors and guard
+rewrites. Ordinary `observe_command` calls still accept guarded edits.
 
 							*straps-statusline*
 STATUSLINE AND WINBAR COMPONENTS~

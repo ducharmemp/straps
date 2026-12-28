@@ -1,6 +1,6 @@
 -- straps/layers/search.lua — the SEARCH layer: filesystem discovery (glob,
 -- path_info, tree), content search (grep) and its bulk-edit companion.
--- Future prompt-fragment slot: fn.system_prompt_layer.search.
+-- tools.lua registers the layer's prompt-fragment slot, fn.system_prompt_layer.search, which returns ''.
 
 local M = {}
 

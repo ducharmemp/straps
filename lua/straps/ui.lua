@@ -380,6 +380,17 @@ local function tool_fold_summary(name, target, result, width)
   end
   return chunks
 end
+
+local function is_handoff(bufnr, marker_lnum)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, marker_lnum - 1, marker_lnum + 1, false)
+  return lines[1] == "%%[straps:assistant]%%" and lines[2] == require("straps.state").HANDOFF_HEADING
+end
+
+local function line_count_chunks(blk, label, hl)
+  local nlines = math.max(0, (blk.last_lnum or blk.first_lnum) - blk.first_lnum + 1)
+  return { { "▸ ", "StrapsRule" }, { label, hl }, { (" · %d lines"):format(nlines), "StrapsRule" } }
+end
+
 local function fold_chunks(bufnr, blocks, idx, blk, width)
   if blk and blk.kind == "user" then
     local role = role_for(bufnr, blk)
@@ -394,14 +405,8 @@ local function fold_chunks(bufnr, blocks, idx, blk, width)
       }
     end
   end
-  if blk and blk.kind == "system" then
-    local nlines = math.max(0, (blk.last_lnum or blk.first_lnum) - blk.first_lnum + 1)
-    return {
-      { "▸ ", "StrapsRule" },
-      { "system prompt", "StrapsRoleSystem" },
-      { (" · %d lines"):format(nlines), "StrapsRule" },
-    }
-  end
+  if blk and blk.kind == "system" then return line_count_chunks(blk, "system prompt", "StrapsRoleSystem") end
+  if blk and is_handoff(bufnr, blk.marker_lnum) then return line_count_chunks(blk, "handoff", "StrapsRoleAgent") end
   if blk and blk.kind == "tool_use" then
     local attrs = blk.attrs or {}
     local name = fold_label(attrs.name) or "tool"
@@ -538,7 +543,7 @@ local function render_block(bufnr, blocks, idx, key_counts)
     conceal_marker(bufnr, row, line, blk.attrs and blk.attrs.submitted_human)
     decorations.header(bufnr, render_ns, row, blk, role, {
       virt_text = role_chunks(role, blk.kind == "assistant" and turn_stats_suffix(bufnr, blocks, idx, key_counts) or nil),
-      virt_text_pos = blk.kind == "assistant" and "overlay" or "inline",
+      virt_text_pos = blk.kind == "assistant" and not is_handoff(bufnr, blk.marker_lnum) and "overlay" or "inline",
       hl_mode = "combine",
     })
   elseif blk.kind == "tool_use" then
@@ -1987,6 +1992,11 @@ function M.progress(bufnr, ev, opts)
     st.phase = "thinking"
     st.label = "⏳ thinking"
     st.streaming = false -- the next turn's "thinking" event re-arms it
+  elseif ev.type == "rollover" then
+    st.phase, st.turn, st.max = "rolling over", nil, nil
+    st.label = "⏳ rolling over"
+    st.streaming = true
+    st.last_activity = vim.uv.hrtime()
   end -- start keeps the initial label; steer_queued keeps the current one
   progress_draw(bufnr)
 end
@@ -2826,7 +2836,7 @@ function M.foldexpr(lnum)
     local blk = { kind = kind, marker_lnum = lnum, first_lnum = lnum + 1, last_lnum = last }
     return role_for(bufnr, blk).hl == "StrapsRoleNotice" and ">1" or 0
   elseif kind then
-    return 0
+    return is_handoff(bufnr, lnum) and ">1" or 0
   end
   return "="
 end
@@ -3216,7 +3226,7 @@ local function attach_fold_updates(bufnr)
     on_lines = function(_, buf, _, first)
       if editing_mode(vim.api.nvim_get_mode().mode) then
         local draft = require("straps.state").draft_row(buf)
-        if not draft or first <= draft then fold_pending[buf] = true end
+        if not draft or first <= draft then fold_pending[buf] = fold_pending[buf] or true end
       end
     end,
     on_detach = function(_, buf)
@@ -3225,9 +3235,56 @@ local function attach_fold_updates(bufnr)
   })
 end
 
+function M.session_view(buf)
+  local pending = fold_pending[buf]
+  local highlighter = vim.treesitter.highlighter.active[buf]
+  local view = { folds = {}, windows = {}, rendered = render_attached[buf] ~= nil,
+    language = highlighter and highlighter.tree:lang() }
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    view.windows[win] = vim.api.nvim_win_call(win, vim.fn.winsaveview)
+  end
+  view.draft = require("straps.state").draft_row(buf)
+  if type(pending) == "table" then
+    view.folds = pending
+  else
+    local ok, folds = pcall(M.system_fold_states, buf)
+    if ok then view.folds = folds end
+  end
+  return view
+end
+
+function M.reattach(buf, view)
+  attach_fold_updates(buf)
+  if editing_mode(vim.api.nvim_get_mode().mode) then fold_pending[buf] = next(view.folds) and view.folds or true end
+  pcall(M.restore_system_folds, buf, view.folds)
+  if view.rendered then M.apply_render(buf) end
+  if view.language then
+    vim.treesitter.start(buf, view.language)
+  elseif vim.bo[buf].syntax ~= "" then
+    vim.bo[buf].syntax = vim.bo[buf].syntax
+  end
+end
+
+function M.restore_cursors(buf, view, same_text)
+  local draft = require("straps.state").draft_row(buf)
+  for win, saved in pairs(view.windows) do
+    if vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf then
+      local target = same_text and saved
+      if not target and draft and view.draft then
+        if saved.lnum > view.draft + 1 then
+          target = { lnum = saved.lnum - view.draft + draft, col = saved.col, coladd = saved.coladd, curswant = saved.curswant }
+        elseif saved.lnum > draft then
+          target = { lnum = draft, col = 0 }
+        end
+      end
+      if target then vim.api.nvim_win_call(win, function() vim.fn.winrestview(target) end) end
+    end
+  end
+end
+
 local function refresh_pending_folds()
   if editing_mode(vim.api.nvim_get_mode().mode) then return end
-  for buf in pairs(fold_pending) do
+  for buf, states in pairs(fold_pending) do
     fold_pending[buf] = nil
     local last = vim.api.nvim_buf_line_count(buf)
     for _, win in ipairs(vim.fn.win_findbuf(buf)) do
@@ -3235,6 +3292,7 @@ local function refresh_pending_folds()
         vim._foldupdate(win, 0, last)
       end
     end
+    if type(states) == "table" then M.restore_system_folds(buf, states) end
   end
 end
 
@@ -3247,7 +3305,7 @@ local function register_fold_lifecycle()
     callback = function()
       local event = vim.v.event
       if next(fold_pending) and editing_mode(event.old_mode) and not editing_mode(event.new_mode) then
-        vim.schedule(refresh_pending_folds)
+        refresh_pending_folds()
       end
     end,
   })

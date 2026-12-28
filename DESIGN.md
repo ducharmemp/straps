@@ -14,7 +14,6 @@ Three invariants (do not violate):
    live in private core state. Editing transcript text or buffer variables
    cannot grant a permission.
    PNG attachments use a separate private record. A human provides a file path or invokes an optional capture command, then approves one submission to one destination. File paths never select a capture source. Core exposes no model tool for desktop capture. Only that submission can consume the bytes. The transcript keeps a text receipt; parsing, copying, or reopening the receipt cannot recover pixels. Provider preparation, context management, and registry hooks receive no PNG payload. The native image transport does not replay a failed request.
-   Trusted startup code can call `require('straps.images').register_command(command, source, capture)` before trusted setup closes. The no-argument human command calls `capture(buf, done, valid)`. Check `valid()` before starting delayed work and before retrieving a result. On the main loop, call `done(bytes, nil, guard, label)` once for success or `done(nil, reason)` for failure. `guard()` must return true while the selected target remains valid; the label appears only in the local confirmation. Return an optional cancellation function to stop a pending picker and remove temporary output. Registering a command grants no model tool permission.
    Same-process Lua access is not an operating-system security boundary.
 2. **Everything is late-bound and redefinable.** All tools, hooks, the provider,
    and the key loop functions are entries in a registry, stored as *Lua source
@@ -41,39 +40,97 @@ except `curl` on PATH. No plenary.
 
 ## File layout
 
+The list names every module under `lua/straps/` (66 files, plus the nine layer manifests under `lua/straps/layers/`).
+`tests/` holds one `*_spec.lua` file per area; the list names none of them (see "Tests").
+
 ```
-lua/straps/init.lua        -- setup(), config, wires everything together
-lua/straps/registry.lua    -- the late-bound registry (heart of the plugin)
-lua/straps/state.lua       -- transcript buffer format: create/append/parse
+lua/straps/init.lua        -- config table, setup(), loading of the global corpus and trusted .straps.lua, promote()
+lua/straps/registry.lua    -- late-bound registry: define, call-time lookup, session scopes, guards, tool gate, hook fan-out, grants, dump
+lua/straps/state.lua       -- transcript format (create/append/parse), draft, session files, persist, save conflicts, metadata, path/UTF-8
 lua/straps/migrations.lua  -- moves saved transcripts to renamed or changed tools; backups and restore
 lua/straps/migration_peers.lua  -- script of the child Neovim that asks other Neovims for their open sessions
-lua/straps/provider.lua    -- registers fn.provider plus Anthropic/OpenAI/llama.cpp curl backends
+lua/straps/provider.lua    -- provider and model resolution; registers fn.provider, the Anthropic/OpenAI/llama.cpp curl backends,
+                           -- the credential and preference fns, the system-prompt fns, fn.list_models, fn.build_tools,
+                           -- fn.compact, fn.log, two skills; base URL and auth header helpers; the PNG request route
 lua/straps/skills.lua      -- builtin skill prose and its register(), which provider.register() calls
-lua/straps/oauth.lua       -- Sign in with ChatGPT and the Codex login: constants, PKCE/URL/JWT helpers, loopback callback server, pending-login state
+lua/straps/oauth.lua       -- ChatGPT and Codex sign-in: constants, Codex model list, PKCE/URL/JWT helpers, loopback callback server
 lua/straps/loop.lua        -- coroutine agent loop
 lua/straps/tools.lua       -- registration dispatcher; composes builtin-tool layer manifests
-lua/straps/layers/*.lua    -- layer manifests: builtin tools/hooks/fns grouped by layer (files, agents, exec, session, search, selfext, net, permissions)
-lua/straps/editor.lua      -- editor-native tools (LSP + tree-sitter)
-lua/straps/findings.lua    -- per-session findings-list service (loclist/quickfix)
+lua/straps/layers/*.lua    -- layer manifests: builtin tools/hooks/fns grouped by layer
+                           -- (files, agents, exec, session, search, selfext, net, permissions, pipeline)
+lua/straps/editor.lua      -- editor tools: diagnostics, LSP navigation and edits, tree-sitter reads, file move/delete, undo, findings
+lua/straps/findings.lua    -- per-session findings list (location list, private session store or quickfix) and its diagnostics
 lua/straps/buffer_save.lua -- snapshot, encoding check, write and rollback of a file buffer (fn.save_file_buf, bulk_replace)
 lua/straps/process_group.lua -- signals to the process group a shell tool started (bash, run_in_terminal, run_quickfix, pipeline commands)
-lua/straps/ui.lua          -- registry edit buffers, listing, keymaps, folds; findings.lua delegations kept for back-compat
+lua/straps/ui.lua          -- session UI: open/resume/pick/search/rename, transcript render, progress display, folds, winbar and
+                           -- status components, keymaps, turn motions and outline, model/provider/effort pickers, login/logout,
+                           -- :StrapsAuto grants, registry listing, edit and eval buffers, fn.tool_display;
+                           -- session_win/set_locations/get_locations/locations_do delegate to findings.lua
 lua/straps/agents.lua      -- agent dashboard trees, folds, details and management actions
 lua/straps/health.lua      -- :checkhealth straps (install/environment probes)
-plugin/straps.lua          -- user commands (guarded, no heavy requires at load)
+lua/straps/ask.lua         -- :StrapsAsk (quotes a range into the draft) and the draft's omnifunc
+lua/straps/attention.lua   -- run and wait records per session; sends OSC 7501 terminal status, fires User StrapsBlocked/StrapsUnblocked
+lua/straps/buffer_reasoning.lua -- per-buffer reasoning-replay records; a change at or above a record's last row drops it
+lua/straps/call_report.lua -- child answers, run-ending text, and the records behind spawn's report_calls
+lua/straps/context_archive.lua -- private archive records and per-session grants under <session_dir>/.context-archive
+lua/straps/context_calibration.lua -- input-token estimate from the last observed usage plus the wire-byte delta
+lua/straps/context_management.lua -- input budget check, pins, pending retrieval results, compaction (preview, apply, boundary, recover)
+lua/straps/context_summary.lua -- bounded summary requests for context management
+lua/straps/context_ui.lua  -- user controls for context management (preview, apply, pin, unpin, cancel)
+lua/straps/decorations.lua -- header and fold decorator callbacks behind ui.add_decorator
+lua/straps/delegation.lua  -- routes, approvals and the wait for spawn, spawn_wait and send_message
+lua/straps/desktop_capture.lua -- optional :StrapsCaptureRegion command, registered through images.register_command
+lua/straps/dock.lua        -- dock windows and deferred confirm prompts (dock.confirm)
+lua/straps/eggs.lua        -- :StrapsEgg animations
+lua/straps/evidence.lua    -- [[straps-evidence]] declaration lines: detection, source binding, jump
+lua/straps/executable.lua  -- resolves a program name with exepath; keeps the bare name when the cwd differs and $PATH has a relative entry
+lua/straps/extension_policy.lua -- protected entry names, permission categories (core, added, per-input resolvers), read/write flag check
+lua/straps/images.lua      -- pending PNG attachment per session: file or capture command, confirmation, one dispatch
+lua/straps/image_wire.lua  -- adds the PNG to a provider request body after a context-budget check
+lua/straps/instructions.lua -- discovers AGENTS.md and CLAUDE.md instruction files
+lua/straps/model_request.lua -- model_request.prepare: one short model request for an extension tool
+lua/straps/net_address.lua -- IP address parsing and the internal-address test of the SSRF guard
+lua/straps/openai_output.lua -- collects OpenAI Responses stream output items by index and builds the content blocks
+lua/straps/outline.lua     -- :StrapsOutline prompt folds
+lua/straps/permission_review.lua -- the pending-permission float and the review of each entry
+lua/straps/pipeline.lua    -- capture, pipe, tee, peek and diff: sources, stages and their gates, strict observation
+lua/straps/handles.lua     -- the per-session handle store: limits, quota, eviction of pipe:N, lookup, release
+lua/straps/schema.lua      -- validates a tool input against the JSON schema keywords that pipe and tee support
+lua/straps/excerpt.lua     -- clips data to a byte budget (tee) and selects numbered lines from it (peek)
+lua/straps/png.lua         -- PNG validation (chunk order, checksums, IHDR fields) and the byte, side and pixel limits
+lua/straps/protected_paths.lua -- matches protected paths in write-tool calls: .git/.jj, startup files, config, credential, trust and approval stores, straps-org schedule
+lua/straps/provenance.lua  -- user-block provenance markers (user_original, user_submitted)
+lua/straps/provider_transport.lua -- vim.system wrapper that keeps credentials out of subprocess arguments
+lua/straps/questions.lua   -- ask_user prompts (questions.ask)
+lua/straps/quiet_load.lua  -- quiet tool loads of file buffers (fn.load_file_buf)
+lua/straps/ratchet.lua     -- the statusline ratchet
+lua/straps/relay.lua       -- adapter slot through which an extension receives messages, prompts and permission requests
+lua/straps/rollover.lua    -- automatic transcript rollover
+lua/straps/rollover_store.lua -- captures and commits the files of a rollover
+lua/straps/session_tools.lua -- session-scoped tool definitions of file-backed sessions: update, rollover, restore
+lua/straps/session_tool_store.lua -- the `<transcript>.tools.json` manifest and its trust digest, read and committed under a file lock
+lua/straps/short_request.lua -- token and effort settings for short model requests
+lua/straps/since_you_left.lua -- the unread divider
+lua/straps/steering.lua    -- draft send (start a run or steer the running one), phone-message delivery, goal start
+lua/straps/tabular.lua     -- tabular.read(source): bounded CSV and JSON table reader for extensions
+lua/straps/text_version.lua -- counts text changes per buffer; a save or an option change does not count
+lua/straps/transcript.lua  -- :StrapsExport and the matching import of a session ZIP
+lua/straps/turn_reasoning.lua -- binds private reasoning to a run's requests for replay
+lua/straps/workbench.lua   -- edit-diff review for confirm prompts (workbench.confirm)
+plugin/straps.lua          -- user commands (guarded; requires Straps modules inside callbacks only)
 doc/straps.txt             -- :help straps (vimdoc; tags via :helptags doc)
+doc/straps-desktop-capture.txt -- :help straps-desktop-capture
+ftdetect/straps.vim        -- sets the straps filetype
 syntax/straps.vim          -- legacy syntax highlighting (no-parser fallback)
 ftplugin/straps.lua        -- starts treesitter when the straps parser exists
 queries/straps/            -- highlight + injection queries (markdown/JSON)
 tree-sitter-straps/        -- the transcript grammar (generated src/ committed)
-tests/registry_state_spec.lua
-tests/loop_spec.lua
-tests/agents_buffer_spec.lua
-tests/reorg_spec.lua
+tests/                     -- specs, helpers, fixtures, the benchmark (see "Tests")
 README.md
 ```
 
-All modules return a table `M`. `provider.lua`, `tools.lua` expose
+Every module returns a table `M`, except `executable.lua` (returns a function) and `migration_peers.lua` (a script).
+`provider.lua`, `tools.lua` expose
 `M.register()` which defines their registry entries; `init.setup()` calls these.
 `provider.lua` also exposes `M.PROVIDERS`, `M.provider_names()`,
 `M.is_provider(name)`, `M.provider_slot(name)`, `M.effort_applies`,
@@ -115,7 +172,8 @@ end
   first use to keep startup short; a default whose source does not compile raises
   that error from each call. `hook.guard.*` entries always compile on define. Skills store prose source directly and expose a
   tiny function returning that prose so `call()` remains uniform. Stores
-  `{ name, kind, doc, input_schema, read, write, source, fn, version, seq }` where `version`
+  `{ identity, name, kind, doc, input_schema, source, capability, capability_resolver, segment_break, read, write, fn,
+  version, seq, scope, origin }` where `version`
   increments on each redefine and first-define `seq` is preserved for append-only
   tool ordering. Storage (`entries`, `scopes`) is private to the module. Before
   anything is stored the `define` guard op runs (see "Tool-call guards"); a
@@ -123,14 +181,15 @@ end
   `hook.on_define` exists, call it as `(entry)` inside `pcall` (never let it
   break define). `hook.on_define` does not fire for `hook.guard.*` defines.
 - `get(name) -> copy | nil` — a detached deep copy of
-  `{ name, kind, doc, input_schema, capability, read, write, source, version, seq, scope }`.
+  `{ name, kind, doc, input_schema, capability, capability_resolver, segment_break, read, write, source, version, seq,
+  scope, identity }`.
   Never the compiled `fn`, and never the stored table: writes to the copy are
   inert. A readable `fn` would be a way to run a tool without the gate; a
   writable `capability` would reclassify `bash` as read-only.
 - `bind(name) -> function | nil` — the compiled fn of a `hook.*`/`fn.*` entry,
   resolved NOW. This is the chaining idiom (`local base = registry.bind("fn.capability")`
   before redefining it); `call` cannot substitute there because `define` runs
-  the chunk before installing the entry. Refuses `tool.*`.
+  the chunk before installing the entry. Refuses `tool.*` and `hook.guard.*`.
 - `add_category(name)` — adds a custom grantable category to the list the
   default `fn.capability()` returns, without replacing that entry. Replacing it
   keeps read batches serial (see the loop, step e). Raises inside a session and for a name with characters other than letters, digits, `_` and `-`.
@@ -340,8 +399,7 @@ apply); `hook.on_file_result` in loop.lua (returns ignored); `hook.before_tool`,
 `hook.before_batch`, `hook.on_run_start`, `hook.on_turn_start` in loop.lua, with `hook.before_tool`
 also called in pipeline.lua for each stage and in session_tools.lua for
 restored session-tool definitions (results and errors
-ignored — a pcall'd fan-out is strictly more robust than the single `try_call`
-it replaces); `hook.on_run_end`, also in loop.lua, called as `(ctx, reason)`
+ignored; the fan-out calls each subscriber under `pcall`); `hook.on_run_end`, also in loop.lua, called as `(ctx, reason)`
 and the one call site that does NOT ignore the returns: each entry in `errors`
 is written to the run log as a `run_end_hook_error` event, and the
 `call_hooks` call is itself wrapped in `pcall` because RESOLUTION
@@ -365,7 +423,11 @@ raising guard BLOCKS (fail closed) — see "Tool-call guards".
 
 ## state.lua — transcript buffer format
 
-One session = one buffer. Name `straps://session/<n>`, `buftype=nofile`,
+One session = one buffer. By default the buffer is file-backed: its name is the
+transcript path and `buftype=""` (see `state.new_session` below). When
+`state.session_dir()` returns no directory, or `state.new_session` cannot create
+or load the transcript file, `state.new_session` names
+the buffer `straps://session/<n>` and sets `buftype=nofile`. Both forms set
 `bufhidden=hide`, `swapfile=false`, `filetype=straps`, `vim.b.straps_session = true`.
 
 ### Block grammar
@@ -382,7 +444,28 @@ Attrs: `tool_use` → `{"id":"...","name":"..."}`; `tool_result` →
 `{"id":"...","is_error":true|false}`, plus `"exit":N` when a stock `bash`,
 `run_in_terminal` or `run_quickfix` command exits with a nonzero code, or when its
 first result line has a "(killed ...)" or "(stopped ...)" note or an unknown code
-(128+N for a signal, -1 for a timeout or the output cap); others none.
+(128+N for a signal, -1 for a timeout or the output cap), or when the JSON
+line of a stock `tee` or `peek` reports a nonzero exit, a signal (128+N) or
+`timed_out` (124), and
+`"context_pending":true` on a result that a successful context retrieval
+marked; the other kinds above none.
+
+Four more marker forms exist; the first three carry a suffix that is not JSON
+(`lua/straps/provenance.lua` writes the two submission forms; `state.lua`
+parses them all):
+
+- `%%[straps:user_original]%% <lines> <sha256>` and
+  `%%[straps:user_submitted]%% <lines> <sha256>` mark text the user submitted:
+  `user_original` for the first submission of a session and `user_submitted`
+  for each later one. The count and digest cover the user's text when other
+  text follows it in the same block; otherwise the suffix is ` editable`. Both
+  parse to kind `user` with attrs `submitted_human` (`"original"` or
+  `"latest"`) and either `editable` or `lines` and `digest`.
+- `%%[straps:user_seed]%% <lines> <sha256>`, which `state.seed_user` writes
+  when its `instruction` argument is not nil, parses to kind `user` with
+  attrs `seed`, `lines`
+  (the instruction's line count) and `digest`.
+- `%%[straps:draft]%%` starts the draft area at the end of the buffer.
 
 - `tool_use` content = pretty-printed JSON of the tool input.
 - The writer puts one blank separator before each marker. The four `assistant_` markers preserve surrounding whitespace in each response text item, for every provider; the parser removes only the separator. Other block kinds trim leading and trailing blank lines.
@@ -513,16 +596,16 @@ A `<transcript>.tools.json` sidecar stores the latest session-local tool definit
   streamed delta (`state.utf8_split`) until the next delta or the end of the
   item.
 - `state.session_dir()` — ensure + return the dir (config-aware, pcall-safe).
-- `state.new_session()` — now file-backed: buffer name = the path,
+- `state.new_session()` — file-backed: buffer name = the path,
   `buftype=""` (normal, so `:w` works), swapfile=false, bufhidden=hide,
   fsync=false (buffer-local, nvim >= 0.12 only: the option is global on
   0.11 and `vim.bo` throws), filetype=straps, `vim.b.straps_session=true`;
   the load runs with `BufEnter` and `BufWinEnter` in `eventignore`, because no
   window shows the buffer yet and `bufload` would report that the user entered
   it (`state.open_session_file` keeps both events);
-  append system + trailing user
-  as today; then persist. **Fallback:** if the dir can't be created/written
-  (pcall fails), degrade to today's ephemeral buffer (buftype=nofile,
+  append system + trailing user;
+  then persist. **Fallback:** if the dir can't be created/written
+  (pcall fails), degrade to an ephemeral buffer (buftype=nofile,
   `straps://session/n`) so the harness still runs — notify once.
 - `state.persist(bufnr)` — best-effort write of a file-backed buffer to its
   file via `nvim_buf_call` + `silent noautocmd write` (noautocmd so it can't
@@ -547,27 +630,38 @@ A `<transcript>.tools.json` sidecar stores the latest session-local tool definit
   `"unchanged"`. A failed write sets the
   variable to the Vim error. Straps notifies when it sets the variable, not
   again while it stays set, and clears it after a write or a reload succeeds,
-  including the user's `:w!` and `:e!`. The notice is scheduled, because a
+  including the user's `:w!` and `:e!`. `state.lua` schedules the notice, because a
   message inside `nvim_buf_call` does not appear on the screen, and because an
   error message inside `vim.cmd` or `:try` raises. An error in `persist` before
-  the write, with the buffer still modified, sets the variable too. The notice
-  is shortened to `v:echospace`, because a longer one opens the hit-enter
+  the write, with the buffer still modified, sets the variable too. `state.lua`
+  shortens the notice to `v:echospace`, because a longer one opens the hit-enter
   prompt, which stops every run until a key is pressed. After its own check
   `persist` uses `:write!`, because a plain `:write` asks a question when the
   mtime changed. It uses a plain `:write` for a readonly buffer, a file that is
-  not writable and a renamed buffer, where Vim raises an error instead. A write
-  or load that fired no autocommand is recorded at the next transcript write if
+  not writable and a renamed buffer, where Vim raises an error instead. `state.lua`
+  records a write or load that fired no autocommand at the next transcript write if
   the buffer is unmodified and equal to the file. The write skips fsync
   (buffer-local `fsync=false`, set with the other session options). The
-  buffer is the state, and the file is a mirror rewritten at every block
+  buffer is the state, and `persist` rewrites the file from the buffer at every block
   boundary. Measured on a 465KB transcript, fsync took ~8ms of a 10-18ms
   write, and every tool call of every running agent paid it. A Neovim crash
   loses nothing, because the kernel holds the written data; an OS crash or
   power loss can lose writes made since the kernel's last flush. Neovim
   still flushes on CursorHold and abnormal exit (`:help 'fsync'`). A manual
-  `:w` on a transcript skips fsync too.
+  `:w` on a transcript skips fsync too. `context_management.persist_checked` verifies the write: it
+  writes through `state.write_transcript` (the same `silent noautocmd write`; Straps sets neither `'backupcopy'` nor
+  `'writebackup'`, so Neovim's values decide whether the write renames the old file: with Neovim 0.13.0 defaults and
+  an empty `'backupskip'` the file's inode changed, and with `backupcopy=yes` it stayed), reads the file back and
+  compares it with the bytes that Neovim writes for the buffer's 'fileformat', 'bomb', 'binary', 'endofline' and
+  'fixendofline', and calls `fs_fsync` on the file and on its parent directory. Text with 'endoffile' set or a
+  'fileencoding' other than utf-8 can fail this comparison. The record of the last read or write holds the file's
+  line ending and byte order mark. `consume_pending` and `rollover_store.capture` decode the file with that record, so
+  a change of 'fileformat' during a response does not count as a change of the file. Rollover refuses a file with a
+  byte order mark.
+  A failure after the write begins returns `"ambiguous"`.
 - Persist is called from `state.append` and `state.ensure_trailing_user`
-  (block boundaries), NOT from `append_text` (per-delta streaming). A crash
+  (block boundaries) and from the loop after a progress-only answer that it
+  continues, NOT from `append_text` (per-delta streaming). A crash
   mid-stream loses only the in-flight assistant text since the last block; the
   loop's end-of-run `ensure_trailing_user` persists the finished turn.
 - `state.list_sessions(opts)` (`opts.limit` returns the most recent n and reads only their transcripts; `opts.exclude` omits a set of paths) — `{ {path, name, mtime}, ... }` for `*.straps` in
@@ -608,13 +702,12 @@ A `<transcript>.tools.json` sidecar stores the latest session-local tool definit
   then let the real result land, leaving two results for one tool_use_id.
   Called from `ui.resume_session`, not from the loop.
 
-**ui.lua** — `open_session()` is unchanged in spirit (new_session is now
-durable; the `<CR>` keymap, folding, load_project_registry all stay); it runs
+**ui.lua** — `open_session()` runs
 load_global_registry and load_project_registry BEFORE `state.new_session`, so
-the new session's system prompt lists their entries. Add
-`resume_session(path?)`: same split, but opens the transcript via
+the new session's system prompt lists their entries.
+`resume_session(path?)` uses the same split, but opens the transcript via
 `state.open_session_file` instead of new_session; path nil → most recent from
-list_sessions (none → notify + fall through to a new session). Still runs
+list_sessions (none → notify + fall through to a new session). It also runs
 load_global_registry and load_project_registry (via show_session). Runs `state.heal_interrupted` on the reopened buffer and
 notifies when it repaired anything, so a session interrupted mid-tool is
 sendable again rather than permanently rejected by the API. It passes
@@ -635,7 +728,7 @@ Before a change, the old bytes go to `backups/<time>-<pid>/`, and `manifest.json
 
 **plugin/straps.lua** — `:StrapsResume [path]`: resume_session; completion
 lists session basenames (resolve basename → full path); no arg → most recent.
-`:Straps` stays "new session". `:StrapsRename [title]` gives the current
+`:Straps` opens a new session. `:StrapsRename [title]` gives the current
 session a durable title (stored in a companion `<transcript>.meta` JSON file,
 not the transcript); `:StrapsSearch {pattern}` greps every transcript's
 conversation content, without the system block, into the quickfix list (rg through a `vim.system`
@@ -649,16 +742,15 @@ relative age — a preview-capable fuzzy backend when one is present
 (`ui._pick_session_rich`), else `vim.ui.select`.
 
 **ftdetect** — `ftdetect/straps.vim` (or an autocmd): `*.straps` → setf straps,
-so a file opened with `:e` gets folding through the ftplugin, with ui.setup's FileType autocmd covering setups without ftplugins. The first fold configuration registers window-entry handling for subsequent native buffer switches and splits. The ftplugin's `b:undo_ftplugin` first calls `ui.save_folds(0)`, which records the window's foldlevel and each fold's open or closed state before the undo resets the fold options; when FileType sets straps again, `apply_fold_opts` restores that snapshot in place of the default foldlevel. A rollover's `edit!` runs without autocmds, so `rollover_store` saves and restores the system fold's state in each window showing the buffer.
+so a file opened with `:e` gets folding through the ftplugin, with ui.setup's FileType autocmd covering setups without ftplugins. The first fold configuration registers window-entry handling for subsequent native buffer switches and splits. The ftplugin's `b:undo_ftplugin` first calls `ui.save_folds(0)`, which records the window's foldlevel and each fold's open or closed state before the undo resets the fold options; when FileType sets straps again, `apply_fold_opts` restores that snapshot in place of the default foldlevel. A rollover's `edit!` runs without autocmds and detaches the buffer listeners, so `rollover_store` reads `ui.session_view` before the switch and passes it to `ui.reattach` afterwards (see "Automatic transcript rollover").
 
-**config (init.lua)** — add `session_dir = nil` (nil → computed default);
-document.
+**config (init.lua)** — `session_dir = nil` (nil → computed default).
 
 **Tests — isolation is mandatory.** Every test that creates a session
 (new_session / ui.open_session) must set `require("straps").config.session_dir`
 to a fresh `vim.fn.tempname()` near the top, so runs never write to the real
-data dir and stay hermetic. `state.persist` already no-ops on the scratch
-buffers built with nvim_create_buf. New suite `tests/session_file_spec.lua`:
+data dir and stay hermetic. `state.persist` no-ops on the scratch
+buffers built with nvim_create_buf. `tests/session_file_spec.lua` covers:
 new_session writes a file whose content equals the buffer and contains the
 system marker; append persists to disk; list_sessions returns it newest-first;
 open_session_file reloads a written transcript into a straps_session buffer
@@ -779,7 +871,7 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
       turn's request. Fan-out; results/errors ignored. No-op by default.
    b. `parsed = state.parse(bufnr)`, then `fn.model_note(ctx)` (pcall'd) and
       `evidence.prompt` are appended to `parsed.system`, in that order, for THIS
-      request only — the model-awareness note (see "Model AWARENESS") and the
+      request only — the model-awareness note (see "Model awareness") and the
       evidence note (see "Claim evidence"); the buffer is never touched. Every
       request carries `evidence.prompt`, so it never changes the system text
       between turns. The model note is left out when `fn.model_note` raises or
@@ -889,17 +981,18 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
       the provider returned, in the provider's order. For the last condition the
       loop requires all of these: the buffer did not change between the parse
       and the dispatch; every buffer change during the request and the walk was
-      a loop write for this turn (measured with `changedtick`); every streamed
+      a loop write for this turn (measured with `straps.text_version`, which counts text
+      changes; a save or an option change does not count); every streamed
       item is matched by a text block with the same text, where a tail the walk
       inserted into the item's own block counts as the same; the matched items
       appear in `content` in the order in which they opened, with no un-streamed
       text block or `tool_use` block written before one of them; and the
       response has at least one text block with a non-space character. Typing
-      in the draft during the request changes `changedtick`, so it ends the run
+      in the draft during the request changes the text version, so it ends the run
       "ok" without a continuation. `fn.provider` and the selected backend must
       be the defaults (and `fn.anthropic_messages` for a backend other than
       OpenAI), and the session must not have context management enabled or
-      pending. The loop checks the route, the `changedtick` and the
+      pending. The loop checks the route, the text version and the
       steering queue again before it builds the continuation request and before
       it dispatches it.
    e. Run the `tool_use` blocks that step d wrote, in response order. A batch of
@@ -935,7 +1028,7 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
          of the run) for which `fn.starts_segment(name, input)` is true; the
          default is true for an entry with `segment_break = true` (a
          `registry.define`-only field, like `capability`), so a tool that copies
-         the transcript (straps-divergent's fork) sees the results before it.
+         the transcript sees the results before it.
          During the gate run `ctx.batch_preview(path)` returns the text a
          write_file/edit_file/patch_file target will have after the earlier
          allowed edits of the same run (`state.simulate_edit`, keyed by
@@ -1035,8 +1128,8 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
 - An empty queue counts as no queue. A `{}` in vim.b reads back as a truthy
   table, so the loop tests for pending steering by length (`steering_pending`),
   never by truthiness; draining sets an empty table to nil, and a `spawn_wait`
-  that drops every queued entry writes nil, not `{}`. A stray `{}` once failed
-  every later turn's rollover check with "run cancelled or steering pending".
+  that drops every queued entry writes nil. A stray `{}` tested by
+  truthiness would make every later turn's rollover check retry until its limit.
 - `loop.steer(bufnr, text, opts)`: `opts = { quiet, source, phone }` (source
   defaults to `"user"`; `phone` stores `phone = true` on the entry); a legacy
   boolean `opts` is `quiet`, and a quiet legacy caller is the harness. If a run
@@ -1053,22 +1146,25 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   the entry at its next turn (see `spawn_wait`). It ends fanout's
   `delegation.wait` early too, but fanout keeps waiting for the worker's run
   to end, so queued entries wait until fanout returns.
-- Draining (single helper): pop all queued entries and
-  `state.append(bufnr, "user", nil, text)` each, clear the queue. Called at
-  two points in `run_turns`:
-  1. top of every turn iteration, before `state.parse` — so the next request
-     naturally includes the steering text (the buffer IS the request);
-  2. when a turn ends with `stop_reason ~= "tool_use"`: drain; if anything
-     was drained, CONTINUE the loop (another provider call) instead of
-     finishing — a message typed while the model streamed its final answer
-     still gets acted on. `max_turns` still bounds total iterations.
+- Draining (single helper): pop all queued entries and clear the queue. An
+  entry with source `"user"` goes through `provenance.append` (which writes
+  the `user_original` marker for a session's first submission and
+  `user_submitted` for each later one) and `loop.note_user_activity`; a harness or
+  agent entry goes through `state.append(bufnr, "user", nil, text)`.
+  `relay.message` receives each agent entry and each user entry that did not
+  come from the phone. The helper is `drain_steering` in `loop.lua`. `run_turns` drains before it parses the
+  transcript for a request, so the request includes the steering text. It drains again when a turn ends without
+  tool calls and with visible text or a refusal (a blank turn gets the nudge or ends the run as `blank`, without a drain);
+  when that drain appends an entry, the run makes another provider call, so the agent acts on a
+  message typed while the model streamed its final answer. `max_turns` still bounds the iterations. `review_goal`
+  drains when steering arrives during a goal review.
 - When a run ends with entries still queued, the loop puts the text of each
   `"user"` entry without `phone` at the start of the draft, separated by blank
   lines, removes those entries and notifies once. This rule covers a failed, stopped or
   limited run. Phone, harness and agent entries stay queued for the next run.
   When a send-now stop ended the run, the loop leaves the queue alone, because
   the send that follows delivers it. A transaction fault also leaves it alone.
-- `:StrapsSteer {text}` submits the supplied text directly. Without arguments,
+- `:StrapsSteer {text}` submits the supplied text. Without arguments,
   `:StrapsSteer` moves to the composer in the transcript window.
 - `:[range]StrapsAsk[!] [text]` (`straps.ask`) quotes the range from the current
   buffer under a `path:first-last` header in a fence one backtick longer than the
@@ -1135,7 +1231,7 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
   not undone. Delivery clears the draft if its text still matches the snapshot;
   text edited while a send-now stop is pending remains in the composer.
 - `steering.deliver(bufnr, text, on_result)` is the typed-submit path without
-  the draft, for straps-messenger's phone messages. It refuses for an
+  the draft, for straps-messaging's phone messages. It refuses for an
   unloaded buffer and for text without a non-space character. A running session
   gets `loop.steer` with `phone = true`. An idle session gets `loop.can_start`, then `provenance.append` and
   `loop.start`; a temporary `User StrapsRunStart` autocmd for the buffer tells
@@ -1196,7 +1292,7 @@ The session winbar reports pending approval while the reader scrolls through ear
 
 `session_dock` defaults to `false`. When enabled, default session opens request a native seven-line split at the bottom of the tab. Explicit placement modifiers override the dock. The split displays the session buffer, so Neovim controls scrolling, resizing, undo, and draft retention. The dock's winbar keeps the conversation name and permission state visible even if another window has focus or `session_winbar = false`. The name is `ui.session_title`: the filename, after a human-set title cut to 40 cells, placed before the waiting label so a pending request does not hide it. The winbar shortens the title in the middle so the filename and the first 12 cells of the waiting label fit the dock window, and drops the title when no room is left for it. Neovim cuts the run status after the `%<` from its left, and cuts the waiting label from the right only when the label alone overflows the window.
 
-`dock.lua` tracks dock windows and registers pending presentations with `permission_review.lua`. With `permission_review = "deferred"` (the default), every default `hook.confirm` prompt made inside a run coroutine (`ctx.await` and `ctx.on_cancel` present) defers. With `"modal"`, a non-edit prompt defers only while the dock is visible, and a session-buffer file edit defers through `workbench`; every other prompt calls `vim.fn.confirm` at once. Calls without a coroutine prompt at once in both modes.
+`dock.lua` tracks dock windows and registers pending presentations with `permission_review.lua`. With `permission_review = "deferred"` (the default), every default `hook.confirm` prompt made inside a run coroutine (`ctx.await` and `ctx.on_cancel` present) defers. With `"modal"`, a non-edit prompt defers only while the dock is visible or when its `spec` has `relay = true` and a relay is active, and a session-buffer file edit defers through `workbench`; every other prompt calls `vim.fn.confirm` at once. Calls without a coroutine prompt at once in both modes.
 
 An entry `{ bufnr, seq, spec, done, present, mode }` comes from `hook.confirm` through `dock.confirm` and `workbench.confirm`; `spec` carries the name, target, title, preview and keyed choices, plus `grants` (sanitized grant lines) and `fields` (the field listing) for default-hook file edits, `present` is the modal `vim.fn.confirm` closure, and `mode` is the setting at creation. `dock.defer(bufnr, entry)` refuses an invalid bufnr, so the caller falls back to the modal path. `dock.has_permission(bufnr)` reads the review entries, so the review module holds the only pending list. `seq` is a module-wide counter.
 
@@ -1220,12 +1316,13 @@ Buffer unload (`:bdelete`, `:bwipeout`, or `:bunload`) clears the session ID wit
   ev, ctx)` (progress must never break a run) and mirrors a short phase
   string into `vim.b[bufnr].straps_phase`:
   - `{type="start"}` at run start
-  - `{type="thinking", turn=n, max=n}` before each provider call
+  - `{type="thinking", turn=n, max=n}` before each turn's provider call
   - `{type="gate", name=name}` before a call in a serial segment enters the
     permission gate, whether or not it prompts; parallel read batches emit
     `tool` and no `gate`
   - `{type="tool", name=name}` before a tool executes
   - `{type="tool_done", name=name, is_error=b}` after
+  - `{type="rollover"}` when a rollover is ready to request its summary; the phase string is `rolling over`
   - `{type="steer_queued"}` from loop.steer
   - `{type="done", reason=...}` at run end (always); reason is "ok", "error",
     "cancelled", "max_turns", "stalled", "blank", "truncated", "refused" or
@@ -1269,11 +1366,11 @@ Buffer unload (`:bdelete`, `:bwipeout`, or `:bunload`) clears the session ID wit
   earlier call), it appends a DISTINCT note naming `config.stall_limit` and
   quoting the last error (or noting the repetition), so a stuck agent is
   caught early and legibly rather than burning the whole `max_turns` budget.
-  `max_turns` is deliberately generous because the stall detector, not the
-  ceiling, is now the thing that catches spinning. The cleanup wrapper feeds
+  `max_turns` defaults to 128 because the stall detector stops a run after
+  `config.stall_limit` (default 6) consecutive stalled turns. The cleanup wrapper feeds
   the reason (or "error") into the `done` progress event.
 - The `thinking` progress event carries `max = cfg.max_turns`; the default
-  virt text shows `turn 12/64` so turn burn is visible during long runs.
+  virt text shows `turn 12/128` so turn burn is visible during long runs.
 - `fn.log` (define_default in provider.register()): structured single-line
   JSON appended to `config.log_file` when set (default nil → no-op). Called
   via `pcall(registry.try_call, "fn.log", ev)`:
@@ -1286,7 +1383,15 @@ Buffer unload (`:bdelete`, `:bwipeout`, or `:bunload`) clears the session ID wit
 - Context is the transcript, so pruning old tool results is deleting buffer
   lines. `config.log_file` enables structured event logs for long runs.
 
-## provider.lua — registers `fn.provider` (+ `fn.anthropic_messages`, `fn.provider_anthropic`, `fn.provider_openai`, `fn.provider_llamacpp`, `fn.provider_pref`, `fn.model_pref`, `fn.api_key_store`, `fn.anthropic_api_key`, `fn.openai_api_key`, `fn.llamacpp_api_key`, `fn.openai_oauth_*`, `fn.openai_device_id`, `fn.list_models`, `fn.build_tools`, `fn.system_prompt`)
+## provider.lua — registers `fn.provider` and the provider backends
+
+`M.register()` defines `fn.provider`, `fn.anthropic_messages`, `fn.provider_anthropic`, `fn.provider_openai`,
+`fn.provider_llamacpp`, `fn.provider_pref`, `fn.model_pref`, `fn.api_key_store`, `fn.anthropic_api_key`,
+`fn.openai_api_key`, `fn.llamacpp_api_key`, the `fn.openai_oauth_*` and `fn.openai_codex_*` entries,
+`fn.openai_device_id`, `fn.list_models`, `fn.build_tools`, `fn.log`, `fn.compact`, `fn.context_plan`,
+`fn.context_budget`, `fn.context_summarize`, `fn.system_prompt`, `fn.system_prompt_core`, `fn.system_prompt_env`,
+`fn.system_prompt_project`, `fn.system_prompt_skills`, the four `fn.system_prompt_layer.*` entries that produce
+text, `skill.showing_user` and `skill.multiplayer`. It also calls `skills.register()`.
 
 `fn.provider` is a thin **dispatcher**: `function(req, ctx) -> { content =
 blocks, stop_reason = s }` that selects a backend and delegates. Resolution
@@ -1387,8 +1492,9 @@ registry entry that returns its key, the environment variables the default key
 entry reads, whether a missing key is an error (false for llama.cpp, which then
 sends no auth header), and the header style (`x-api-key` for Anthropic, `bearer`
 for OpenAI and llama.cpp). `fn.provider_pref`, `fn.list_models`, `ui.lua`
-(`effective_provider`, `effective_model`, `session_info`, `pick_model`,
-`pick_provider`), `tool.spawn` (its `provider` enum and validation),
+(`session_info`, `pick_model`,
+`pick_provider`; `effective_provider` and `effective_model` call `M.resolve_provider` and `M.resolve_model`),
+`tool.spawn` (its `provider` enum and validation),
 `tool.models` and `health.lua` read it through `M.provider_slot(name)`,
 `M.is_provider(name)` or `M.provider_names()`. `M.provider_slot` returns the
 `anthropic` slot for an unknown name so `session_info` on the statusline never
@@ -1420,10 +1526,12 @@ module-table exception: the rule for whether an effort changes a request.
 provider name. It returns `true` plus the matching `config.efforts` entry, or
 `false` plus a reason. `M.unapplied_effort_note(provider, entry)` is the text
 the note and health append to an inert or off effort: what the request carries
-instead, naming both OpenAI logins for a reasoning entry. A redefined backend
+instead, naming the API key and the Codex login for an OpenAI reasoning entry. A redefined backend
 that skips it can send something the
-note and health do not report. The plain helpers on the same table are listed
-below. Those that take `config` take it last; `resolve_model` and `model_entry`
+note and health do not report. The list below names plain helpers on the same
+table; it omits `M.redact_url`, `M.run_on_stored`, `M.credentials_changed`,
+`M.project_prompt`, `M.image_destination`, `M.image_response` and
+`M.send_image`. Those that take `config` take it last; `resolve_model` and `model_entry`
 return nil for an unknown provider.
 
 - `M.resolve_provider(bufnr, config)`: the provider and where its name came
@@ -1486,7 +1594,8 @@ A symlink at the path, such as one a secret manager places, is read through, but
 a write or delete on it raises. The default key entries `fn.anthropic_api_key`,
 `fn.openai_api_key` and `fn.llamacpp_api_key` return `key, source`: for OpenAI a
 ChatGPT login first (source "oauth"), then a Codex login ("codex", with the
-ChatGPT account id as a third return value), then the stored key ("stored"), then each
+ChatGPT account id as a third return value; both logins return their `login`
+identity as a fourth), then the stored key ("stored"), then each
 variable in `slot.key_env` that is not blank after trimming ("env", the trimmed
 value). A stored key wins over the environment so `:StrapsLogin` takes effect
 while a variable is exported; the cost is that a key file accessible by group or
@@ -1523,8 +1632,9 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
   max_output or config.default_max_tokens), stream=true,
   system=req.system (omit if nil), messages=req.messages, tools=req.tools (omit if empty) }`,
   plus optional `tool_choice=req.tool_choice` and
-  `stop_sequences=req.stop_sequences` when the caller sets them (both backends
-  thread these through; the loop leaves them unset today).
+  `stop_sequences=req.stop_sequences` when the caller sets them
+  (`fn.anthropic_messages` passes them on, the OpenAI backend ignores both, and
+  the loop leaves them unset).
   NOTE (LuaJIT): empty Lua tables encode as `{}` not `[]` — omit empty arrays,
   and ensure `input` for tool_use with no args decodes to an object
   (`vim.json.decode("{}")`; use `vim.empty_dict()` where an empty OBJECT is
@@ -1542,8 +1652,8 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
   via `ctx.await`, killed on cancel) and curl sends the compressed bytes with
   `Content-Encoding: gzip`. Requests carrying private reasoning skip compression
   and revalidate the history before each send. The replayed transcript is the whole request and
-  is re-uploaded every turn; measured on live sessions, 350-546KB of JSON
-  became 115-145KB. gzip stays optional: no gzip on PATH, a spawn failure,
+  is re-uploaded every turn ("Measurement records" holds the measured sizes).
+  gzip stays optional: no gzip on PATH, a spawn failure,
   or a non-zero exit falls back to the plain body with no header; a cancel
   during compression ends the call with `stop_reason = "cancelled"` like a
   cancel during curl. The `fn.log` request event carries `bytes` (JSON) and
@@ -1560,7 +1670,9 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
   accumulate partial_json; `thinking_delta` → accumulate without emitting it
   into the durable transcript; `signature_delta` → retain the signature with
   its thinking block for in-memory tool continuation), `content_block_stop`
-  (tool_use: `input = vim.json.decode(partial ~= "" and partial or "{}")`),
+  (tool_use: `input` is `partial` decoded under `pcall`; an unparseable
+  `partial` gives an empty object, and an empty `partial` keeps the `input`
+  from `content_block_start`, or an empty object when there is none),
   `message_delta` (capture stop_reason), `message_stop` (resolve), `error`
   (reject), ignore `ping`. The adapter emits text only for a text block that
   starts before the response's first `tool_use` block: the non-empty `text`
@@ -1587,8 +1699,9 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
   retries with backoff instead of escaping as `straps: run error`. Once the
   adapter has received non-empty text for a text block, emitted or not, the
   request is not retried: emitted text is in the transcript, and a retry
-  would stream it a second time. The OpenAI backend retries the same status
-  set (429/500/502/503/408 + curl failures).
+  would stream it a second time. The OpenAI backend retries
+  429/500/502/503/408, curl failures and a stream error whose code is
+  `rate_limit_exceeded` or `server_error`, and does not retry 529.
 - `config.base_url` (nil means `https://api.anthropic.com`; see `M.base_url`)
   prefixes `/v1/messages` so Anthropic-compatible servers/proxies are a config
   knob.
@@ -1651,7 +1764,8 @@ slow first byte, which the idle watchdog (`request_timeout_ms`) allows for.
 ### `fn.provider_openai` — the OpenAI Responses backend
 
 Same `(req, ctx)` contract, OpenAI's wire shape. Selected when
-`config.provider` (or `vim.b straps_provider`) is `"openai"`. It uses
+`M.resolve_provider` returns `"openai"`: from `vim.b straps_provider`,
+`config.provider` or the provider pref file. It uses
 `/v1/responses` because Chat Completions rejects function tools for models
 that reason by default (gpt-5.6-sol, gpt-6.1-sol) unless `reasoning_effort`
 is `"none"`, while other models reject `"none"`; the Responses API accepts
@@ -1705,7 +1819,7 @@ gpt-6.1-sol.
   `end_turn`. `response.done` (sent by the Codex backend) is dispatched on
   `response.status`: `incomplete` takes the `response.incomplete` path,
   `failed` the `response.failed` path, and any other or missing status the
-  `response.completed` path, as Pi does. The first terminal event finalizes;
+  `response.completed` path. The first terminal event finalizes;
   a later one is ignored. `response.incomplete` keeps a function call only if
   `output_item.done` confirmed it or the terminal item has `status = "completed"`. The reason
   `max_output_tokens` maps to `max_tokens`, other reasons to `end_turn`.
@@ -1744,8 +1858,7 @@ gpt-6.1-sol.
 
 ### Sign in with ChatGPT (`fn.openai_oauth_*`, `lua/straps/oauth.lua`)
 
-A port of Pi's "Sign in with ChatGPT" flow (earendil-works/pi,
-`packages/ai/src/auth/oauth/openai-chatgpt.ts`). The token it yields is a
+The token this flow yields is a
 Bearer token for `https://api.openai.com/v1`, so `fn.provider_openai` needs no
 second backend.
 
@@ -1838,7 +1951,7 @@ second backend.
   was replaced clears the field only when it still holds its own record.
 - **Storage.** `fn.openai_oauth_credential` writes
   `$XDG_CONFIG_HOME/straps/openai_oauth.json` `{ access, refresh, expires,
-  client_id, scopes }` through a `"wx"` mode-600 temp file and a rename, in a
+  client_id, scopes, login? }` through a `"wx"` mode-600 temp file and a rename, in a
   directory created 0700 or tightened to 0700 if group/other could access it;
   reads refuse group/other access. `expires` is epoch ms minus
   a 3-minute margin.
@@ -1856,8 +1969,14 @@ second backend.
   saved from the curl exit callback, independent of any coroutine, so
   `:StrapsStop` during a refresh cannot lose a rotated refresh token. A file
   deleted mid-refresh (logout) wins.
-- **Key order.** `fn.openai_api_key(opts?) -> key, source, account_id?`: a
-  stored ChatGPT login wins (Pi's rule), then a stored Codex login (below),
+- **Login identity.** `oauth.login_identity(cred)` is `cred.login`, or the hash
+  of the access token when the file has no `login`. A refresh stores the old
+  credential's identity as `login`, so the identity stays the same across
+  refreshes in every Neovim, and a new login gets a new one. The provider uses
+  it in place of the token to detect an account change in rollover, reasoning
+  replay and token calibration.
+- **Key order.** `fn.openai_api_key(opts?) -> key, source, account_id?, login?`: a
+  stored ChatGPT login wins, then a stored Codex login (below),
   then the stored key (`fn.api_key_store("openai")`), then `$OPENAI_API_KEY`. With a login stored, a failed refresh raises naming
   `:StrapsLogin openai` and never falls back to an API key. The login token is
   refused for any `base_url` other than `https://api.openai.com` after
@@ -1896,9 +2015,7 @@ second backend.
 
 ### Codex login (`fn.openai_codex_*`, `lua/straps/oauth.lua`)
 
-A port of Pi's "OpenAI Codex" login (badlogic/pi-mono,
-`packages/ai/src/auth/oauth/openai-codex.ts` and
-`packages/ai/src/api/openai-codex-responses.ts`): the Codex CLI's OAuth client
+This login uses the Codex CLI's OAuth client
 and the ChatGPT Codex backend, for accounts and models the ChatGPT login does
 not serve. It is the openai provider's third stored credential, so no
 provider slot is added.
@@ -1914,9 +2031,8 @@ provider slot is added.
   `ui.login` routes a `http://localhost:1455` URL to the Codex login and
   `http://127.0.0.1:1455` to the ChatGPT login. Port 1455 is the Codex CLI's
   login port, so a running Codex CLI login holds it and takes the code; straps
-  then cannot listen and the start notice says so. Pi also
-  accepts a bare code or `code#state`; straps requires the full URL with a
-  matching `state`. The exchange (`https://auth.openai.com/oauth/token`, no
+  then cannot listen and the start notice says so. Straps requires the full URL with a
+  matching `state`; it does not accept a bare code or `code#state`. The exchange (`https://auth.openai.com/oauth/token`, no
   `resource`) requires `access_token`, `refresh_token`, `expires_in > 0` and
   the account id: the claim `["https://api.openai.com/auth"].chatgpt_account_id`
   of the access token's JWT payload (base64url), with no whitespace, control
@@ -1925,7 +2041,7 @@ provider slot is added.
   `pending_login`. Starting either login cancels the other's pending login.
 - **Storage and lock.** `fn.openai_codex_credential` writes
   `$XDG_CONFIG_HOME/straps/openai_codex.json` `{ access, refresh, expires,
-  account_id }` as the ChatGPT login is written. Its lock is
+  account_id, login? }` as the ChatGPT login is written. Its lock is
   `fn.openai_oauth_lock(cb, "openai_codex")` (directory `openai_codex.lock`).
 - **Refresh.** `fn.openai_codex_refresh` follows `fn.openai_oauth_refresh`
   with the form `grant_type=refresh_token`, `refresh_token`, `client_id`, and
@@ -1969,14 +2085,14 @@ provider slot is added.
   none of the known levels. This covers effort off and an effort whose level
   the entry does not list. With no list from either source, and for an
   untagged entry, `reasoning` is omitted and the model uses its own default.
-  An entry that lists `none` gets `none`; no model in the measured catalog
-  lists it, and gpt-6.1-sol rejects it with HTTP 400.
+  An entry that lists `none` gets `none` ("Measurement records" holds the catalog observations).
 - **Session id.** `state.codex_session_id(bufnr)`: `vim.b
   straps_codex_session_id`, else the `codex_session_id` field of the session's
   `.meta`, else a new UUIDv4 written there, clamped to 64 characters. A resumed
   session keeps its id; another buffer, a spawned child included, gets its own.
-- **401.** The retry sends the body encoded for the first attempt and
-  replaces only the `Authorization` and `chatgpt-account-id` headers.
+- **401.** The retry encodes the body again (`prepare_attempt` runs for each
+  attempt), does not call `fn.openai_codex_request` again, and replaces the
+  `Authorization` and `chatgpt-account-id` headers.
 - **Errors.** A 429 is retried as before unless `error.code` or `error.type` is
   `usage_limit_reached` or `usage_not_included`; those, and a 429 that outlasts
   the retries, raise "You have hit your ChatGPT usage limit (<plan> plan). Try
@@ -1987,27 +2103,17 @@ provider slot is added.
   Codex headers, marks every entry `reasoning = true` and copies its
   `supported_reasoning_levels`; on any failure it returns `oauth.CODEX_MODELS`
   with a warning, including a catalog with no visible models. The server
-  filters the catalog by `client_version`: at `0.99.0` it held only the
-  hidden `codex-auto-review`, so every listing fell back. A model's
-  `minimal_client_version` does not predict the cutoff: on 2026-11-04
-  gpt-6.1-sol and gpt-6.1-terra report `0.153.0` but first appear at
-  `0.159.0`, while gpt-6-sol and gpt-6-luna report and appear at `0.155.0`.
-  `oauth.CODEX_CLIENT_VERSION` is `1.180.0`. An authenticated catalog request
-  on 2026-12-14 returned HTTP 200 and visible gpt-6.3-astra, gpt-6.2-sol and
-  gpt-6.2-astra entries with this version. This catalog probe does not verify
-  inference support or identify a published Codex release. The version is pinned;
-  Straps does not discover newer versions. `oauth.CODEX_MODELS` carries the measured level lists:
+  filters the catalog by `client_version`, and a model's `minimal_client_version` does not predict the cutoff
+  ("Measurement records" holds the dated catalog requests). `oauth.CODEX_CLIENT_VERSION` is `1.180.0`. The version is
+  pinned; Straps does not discover newer versions. `oauth.CODEX_MODELS` carries level lists copied from the catalog:
   `low` through `ultra` for the gpt-6.1, gpt-6-astra, gpt-6-sol and
   gpt-5.6-sol/terra models, `low` through `max` for the luna models. The
-  lists come from the catalog, which does not decide acceptance: the
-  gpt-6.1-sol 400 for `none` named `low` through `max` and omitted the
-  `ultra` the catalog lists. `openai_model` keeps its default (`gpt-5`),
+  catalog does not decide which level the backend accepts. With no buffer model, no `openai_model` and no
+  saved model pref, the model resolves to `gpt-5`,
   which the Codex backend may reject; the login notice says to pick a model
   with `:StrapsModel`, and health warns when the model is not in
   `oauth.CODEX_MODELS`. Unverified against the live backend: the
   `originator=straps` value.
-
-`fn.system_prompt` default source returns the default system prompt (below).
 
 ### Live model discovery (`fn.list_models`)
 
@@ -2102,7 +2208,10 @@ breakpoints so the replayed prefix becomes a server-side cache hit:
 - **Append-only tool ordering**: registry entries carry a monotonic `seq`
   stamped at first define and preserved across redefines; `fn.build_tools`
   orders by `registry.names_by_seq("tool")`, and `registry.dump()` is
-  seq-ordered so restores keep the order. A newly defined tool is appended
+  seq-ordered so restores keep the order, with one exception: it writes a
+  tool that precedes `fn.capability` and declares a category added through
+  `registry.add_category`, and each tool between it and `fn.capability`, as
+  the next entries after `fn.capability`. A newly defined tool is appended
   at the end of the tools array, so the existing prefix still matches the
   previous cache (the server checks ~20 blocks back from each breakpoint).
   Redefining an existing tool invalidates only from its position onward;
@@ -2180,13 +2289,19 @@ breakpoints so the replayed prefix becomes a server-side cache hit:
 
 For ordinary requests, Straps keeps the last complete native request’s input count and request fingerprints in memory per buffer. The count includes cache reads and writes. The provider, model, route and account must match. The previous history must remain a prefix, ignoring Anthropic cache marker placement. Straps adds a byte estimate for appended items, changed request fields and growth in reasoning replay. It takes no credit for removed fields or reduced replay. A mismatch, missing or invalid usage, a credential retry or an ineligible dispatch leaves the next check with the full request estimate.
 
-Rollover appends a user message requesting a historical handoff to a copy of the ordinary request. The system prompt, tools, structured history, model, effort and cache identity stay in place so the provider can reuse the prefix. When the summary fits without omissions, it uses a copy of eligible reasoning replay from the ordinary conversation. It cannot commit new reasoning. Straps checks the route, request body and replay before dispatch. It rejects tool calls without executing them.
+Rollover appends a user message requesting a historical handoff to a copy of the ordinary request. The message says that Straps sends it, asks for at most 12000 bytes and lists what to keep first when space is short. Straps does not enforce the size, and a handoff can exceed it. The message also asks for a closing section, "Not in this handoff", that names what the model shortened, left out or could not establish. Straps does not check that section. The user block that Straps writes after every handoff therefore says that the handoff can leave out or misstate facts, that the copied user messages and answers can be incomplete, that what they do not mention is unknown, and that the agent must search the predecessor file and any earlier session file that it names, or ask the user, before it acts on a missing fact. When Straps did not copy a marked human submission, an unmarked user message, a message from another agent or an answer, or replaced tool output in the summary copy, the same block gives the count of each. A goal that ended counts as an unmarked user message, unless its own text starts with `[straps] ` and it ended in the file where it started. The block does not count other `[straps]` notices or the active goal, which it repeats. The counts cover one rollover; when the predecessor is itself a successor, the block says so. Data piped into a copied submission is not counted. The system prompt, tools, structured history, model, effort and cache identity stay in place so the provider can reuse the prefix. When the summary fits without omissions, it uses a copy of eligible reasoning replay from the ordinary conversation. It cannot commit new reasoning. Straps checks the route, request body and replay before dispatch. It rejects tool calls without executing them.
 
 The same input estimate applies to the summary, including the extra instruction. If the request exceeds its allowance, Straps replaces tool output in the summary copy with omission notices, newest first, to preserve more of the conversation prefix for cache reuse. It keeps call and result pairs, skips results no larger than the notice after JSON encoding and preserves `ask_user` and legacy `ask_app` results. Straps estimates the modified request in full without reasoning replay and checks the original replay snapshot and route before dispatch. If the request still exceeds its allowance, Straps stops before sending it. The successor gets a separate full estimate.
 
 An unsubmitted draft defers rollover. A refusal stops the run on the predecessor. The successor keeps the original system text and links to the full predecessor. It copies the original and latest marked human submissions when present. It never promotes unmarked text to a human submission. It copies the user's answers in `ask_user` and legacy `ask_app` results (`state.user_answers`) as whole `tool_use` and `tool_result` blocks, in transcript order with the submissions, so that the classifier still reads them as the user's words. It takes the newest answers first and stops at 32,000 bytes. If the successor stays above the threshold, it tries 8,000 bytes and then no answers. Each call id is copied once. Active goals retain their reviewer and remaining continuations. Straps repeats the goal text and latest untrusted review feedback after the summary. New ordinary submissions use the `editable` marker suffix. Rollover reads their current text and removes one separator before the next block. For older submissions and instructions with piped data, rollover checks the predecessor’s line count and digest. It copies the instruction into an editable block without the piped data or digest. If either required submission fails validation, rollover reports its marker line. The generated assistant text describes historical actions, results and open work; a separate user cue resumes the task. The active buffer and run continue under the successor path. Manual `fn.compact` overrides do not participate in rollover.
 
-When steering arrives during a successful summary request, Straps checks the saved session and requires an empty draft. Submitting a draft can change the buffer tick, modified flag and file change time. The retry check ignores those fields and compares the file identity and contents. Commit still compares the full snapshot. Straps discards the summary, drains the queue and prepares the same turn again without repeating turn hooks or tool restoration. After three retries, another interruption stops the run, and the user's queued messages go back to the draft.
+`commit` switches the buffer to the successor with `noautocmd edit!`, and a rollback switches it back the same way. Each switch detaches every buffer listener and suppresses the events that attach them again. Before the first switch, `ui.session_view` records each window's system fold state, whether the render layer was attached and the active treesitter language. After each switch, `ui.reattach` attaches the fold listener, restores the system folds, and restarts the render layer and treesitter only where they were active. Without treesitter it loads the syntax file again. In Insert or Replace mode, Neovim does not compute folds for the new text, so `reattach` keeps the fold states and the `ModeChanged` handler restores them when the mode ends. It does not set `filetype`, because the undo hook resets the options of windows that `straps.outline` owns. `session_view` also records each window's view and the draft row. After a rollback, `ui.restore_cursors` restores each view, so typing continues in the draft. In Insert mode with closed folds on screen, the cursor line is kept and the scroll position can change. The reload closes tool folds that the user opened, so the scroll position can also move to the start of such a fold. After a commit, `restore_cursors` moves the cursors that were in the draft to the same draft line in the successor. A cursor in the predecessor's conversation or on its draft marker that would be in or below the successor's draft moves to the last line of the successor's conversation. Each switch sets 'undoreload' to 0 for the reload, and a rollback that restores the draft records no undo state when the buffer has no undo history. Undo therefore cannot put the successor's text into the predecessor's buffer or the predecessor's text into the successor's. With 'undofile' set, a rollback loads the predecessor's own saved undo history, and undo can remove the restored draft. Versions before this 'undoreload' setting saved the predecessor's text in the successor's undo file. When a session with a predecessor line loads with an undo history from its undo file, `state.note_loaded` reads that history in a scratch buffer. If its oldest text lacks the predecessor line, `note_loaded` clears the whole undo history of the session. The next save replaces the undo file. Editing the predecessor line and saving therefore also clears the history at the next load. While the command-line window is open, Neovim cannot read an undo file, so the check waits until it closes. If the buffer has unsaved changes at that point, the history stays until the session is saved and loads again. An error in the check does not stop the session from loading, and the history stays. The check does not run when the predecessor line was deleted or when 'undofile' is set after the session loads. A failed fold read or reattach does not stop the rollover. Listeners of other plugins stay detached unless the plugin attaches again from `on_detach`, as straps-render.nvim and straps-eyecandy do.
+
+Neovim refuses to switch the file of a buffer while the command-line window is open. When a usable summary arrives in that state, `prepare` notifies the user and checks every 100 ms until the window closes or the run is cancelled. It waits the same way directly before `commit`, with a second notice if the user opened the window again. After each wait it makes the usual checks, so steering that arrived while it waited causes a retry. `commit` refuses to start while the window is open, before it writes a file. A successor line can contain a carriage return, and `commit` rejects a newline or NUL. The reload sets `++ff=unix`, so 'fileformats' cannot change the line endings.
+
+Straps creates session files with unix line endings for every value of 'fileformats'. `state.with_transcript_options` loads a session with 'fileformats' set to `unix,dos`, or `unix,dos,mac` when the user's value contains `mac`, and restores the user's value. A session that already has dos or mac line endings keeps them. Rollover accepts such a session, leaves its file unchanged and writes the successor with unix line endings. A rollback reloads the predecessor with its own 'fileformat'.
+
+When steering arrives after Straps sends the summary request and before the switch, Straps checks the saved session and requires an empty draft. Submitting a draft can change the buffer tick, modified flag and file change time. The retry check ignores those fields. The retry check and commit compare the buffer text, the draft, the metadata and the session tools with the snapshot. Both accept a session file that was saved again or replaced, also with another 'fileformat', when the whole file, including its draft, holds the text of the buffer. A file with unchanged bytes needs no such comparison. Straps discards the summary, drains the queue and prepares the same turn again without repeating turn hooks or tool restoration. A draft that is typed but not submitted after the size check and before the summary request stops the run, and Straps does not send the summary request. Steering can also arrive earlier, from a `hook.on_progress` handler for the `rollover` event or while the provider waits for a login token refresh. Straps then takes the same retry before it sends the summary request, so there is no summary to discard and no session check. Steering that arrives after the switch and before the successor's first request keeps the successor and prepares the turn again. After three retries of any kind in one turn, another interruption stops the run, and the user's queued messages go back to the draft.
 
 ### Legacy archive operations
 
@@ -2196,10 +2311,10 @@ A successful retrieval marks its tool result `context_pending = true`. Only a co
 
 ### Self-extension activation (prompt) + global corpus + project registry (.straps.lua)
 
-The machinery exists; these changes make the agent actually USE it, and give
-its investments a place to survive the session.
+The core prompt tells the agent when to use the registry, and the global
+corpus and project registry keep what it defines after the session ends.
 
-**Core-prompt additions (fn.system_prompt_core):**
+**Core-prompt text (fn.system_prompt_core):**
 - Trigger rules, verbatim intent: done the same manual step twice → define a
   tool/hook before the third time; user says "always" / "every time" /
   "from now on" → that IS a registry_define, not something to remember; a
@@ -2251,9 +2366,9 @@ it defines one.
 - Plain Lua — `registry.define` and `registry.add_category` calls; `registry.dump()` output is valid
   content — same shape as `.straps.lua`. A dumped entry pins the source it had
   when dumped and replaces the default, so a corpus dumped from an older
-  straps can call module functions that no longer exist. After upgrading,
-  keep only the entries you changed and delete the dumped defaults; dumping
+  straps can call module functions that no longer exist. Dumping
   again from a session that loaded the file writes the old sources back.
+  `:help straps-persistent-entries` gives the upgrade procedure.
 
 **.straps.lua auto-load (init.lua) — direnv-style trust:**
 - `M.load_project_registry(opts?) -> loaded(bool), info(string)`. Finds the
@@ -2268,7 +2383,8 @@ it defines one.
   in-memory so the same content executes at most once per nvim session.
 - Untrusted or changed: `vim.fn.confirm("straps: found <path> (not trusted
   or changed since last trust). Execute it? Review it first.", "&Yes\n&No",
-  2)`; Yes → persist hash + execute; anything else (incl. headless 0) →
+  2)`; Yes → execute, and record the hash only after the content loaded and
+  ran without error; anything else (incl. headless 0) →
   skip, notify once. NEVER execute untrusted content silently.
 - Called from `ui.open_session()` (pcall-wrapped) BEFORE state.new_session,
   so project-defined entries reach the new session's system prompt and tools
@@ -2282,7 +2398,9 @@ it defines one.
 
 ## tools.lua + layers/ — builtin tools (each ~focused; all defined via source strings)
 
-API names (registry names prefixed `tool.`):
+API names (registry names prefixed `tool.`). This list is partial: it omits `run_quickfix`, `bulk_replace`, `capture`,
+`pipe`, `tee`, `peek`, `handles` and `diff` (see "Native Neovim integration"), `agents`, `models` and `send_message` (see "Multiplayer awareness",
+"Model awareness" and "Agent messaging"), `skill` and `context_retrieve`. `:help straps-tools` lists every tool.
 
 - `read_file {path, offset?, limit?}` — numbered lines, cap ~2000 lines,
   read through the target's live Neovim buffer (bufadd + `fn.load_file_buf`, reusing an
@@ -2298,7 +2416,7 @@ API names (registry names prefixed `tool.`):
   `[hook <name> error: <err>]` line instead of aborting the others.
   **`hook.after_write` ships as the LSP-diagnostics feedback loop** (below,
   registered as the lowest-seq, i.e. first, subscriber) — the canonical seam
-  for the "auto-run a linter after writes" idiom, now built by default; a
+  for the "auto-run a linter after writes" idiom, built by default; a
   second party adds `hook.after_write.<suffix>` instead of clobbering it.
 - `edit_file {path, old_string, new_string, replace_all?}` — exact-match edit;
   error if 0 or (when not replace_all) >1 matches (plain-text find, no
@@ -2362,7 +2480,7 @@ API names (registry names prefixed `tool.`):
   piped only into head/tail/wc/sort/uniq/cut/tr; bare curl/wget of a URL is
   refused toward fetch_url. The check first strips one leading `cd <dir> &&`
   or `cd <dir>;`, and ignores `|` inside single quotes. Any `>`, `<`, `;`,
-  `&&`, `||`, `&`, `$(`, backtick, `sudo`, or other pipeline stage lets the
+  `&`, `$`, `(`, backtick, `sudo`, or other pipeline stage lets the
   original command run unchanged. A per-session table keyed by the session
   bufnr (cleared on BufWipeout; no counting without a bufnr) counts identical
   trimmed commands of 12+ characters that ran; from the second run the result
@@ -2393,14 +2511,29 @@ API names (registry names prefixed `tool.`):
   and returns a function to remove it. A job that cannot start wipes the buffer
   and raises. Holds a subprocess slot for the life of the job.
 - `show_terminal {buffer?}` — opens a `run_in_terminal` buffer (default: the
-  session's `b:straps_last_terminal`) in a `botright 15split` without moving
-  focus, reusing a window tagged `w:straps_view = "terminal"` whose buffer is
+  session's `b:straps_last_terminal`) through `fn.place_view`, by default in a
+  `botright 15split` without moving focus, reusing a window tagged `w:straps_view = "terminal"` whose buffer is
   still a straps terminal; turns off number/relativenumber/signcolumn (the
   window would otherwise inherit the user's), puts the cursor on the last
   line and the command in the winbar. Refuses buffers without
   `b:straps_terminal` (the user's own terminals). Read-only for
   `hook.confirm`, like show_buffer. Lives in the exec layer beside
   run_in_terminal so `show=true` works with `layers.editor = false`.
+- `fn.place_view(view, ctx) -> wins | nil` — chooses the windows for every view a
+  tool shows: `show_user`, `show_buffer`, `show_diff`, `show_terminal` and `spawn`
+  with `show=true` call it. `view = {kind, bufs, title, split?, present?}`; `kind` is
+  `file`, `buffer`, `diff`, `terminal` or `session`. It puts one buffer in each
+  window, calls `view.present(wins)` for the cursor, winbar, diff mode and buffer
+  names, and returns the windows. nil means the view is stored for later; the tool
+  result then says it is not on screen, and `show_terminal` sets
+  `b:straps_terminal_stored` so the `run_in_terminal` note says the same. `present`
+  reads buffers from the windows, so an override can run it again with other
+  buffers. `run_in_terminal` wipes a session's previous terminal buffer when no
+  window shows it, stored or not, so an override that stores terminals must copy the
+  text on `BufUnload`. An override must leave focus where it was. `ctx.bufnr` can be
+  nil or 0. The default entry holds the split commands and the `w:straps_view` reuse rules, restores focus, and closes the windows it
+  opened when it raises. The exec layer registers it because `show_terminal` and
+  `spawn` exist with `layers.editor = false`.
 - `glob {pattern}` — `vim.fn.glob(pattern, false, true)`, cap 500 entries. With a run
   ctx it runs `glob()` in a child `v:progpath --headless -u NONE -i NONE --noplugin -n`
   through `ctx.await` (subprocess slot, killed on cancel or after 30 s), passing the pattern
@@ -2410,7 +2543,7 @@ API names (registry names prefixed `tool.`):
   for 2.8 s. A failed spawn, or a call without `ctx.await`, runs `glob()` in place.
   A pattern that contains a backtick raises an error before either call, because `glob()`
   runs the text between backticks as a shell command or a Vim expression.
-- `grep {pattern, path?, timeout_ms?, enclosing?}` — prefer `rg` if executable, else
+- `grep {pattern, path?, glob?, case_insensitive?, fixed_string?, context?, timeout_ms?, open?, enclosing?}` — prefer `rg` if executable, else
   `grep -rn`, cap output. Holds a subprocess slot; under `rg` passes
   `--threads` from `fn.subprocess_threads`; killed after `timeout_ms`
   (default 30000) with a timeout result carrying partial output. Unless
@@ -2493,8 +2626,8 @@ API names (registry names prefixed `tool.`):
   Read-category calls, granted categories/tools, builtin watch/unwatch on any agent, and
   builtin messages to `"parent"` run unprompted. Every other call is denied with a
   reason naming the child's grants, without a dialog. A granted edit, delete or move that names a
-  protected path is refused too. `readonly=true` is now equivalent
-  to `allow = {}` (same rules; its grant-less deny message is unchanged:
+  protected path is refused too. `readonly=true` is equivalent
+  to `allow = {}` (same rules; its grant-less deny message is
   "readonly subagent: <name> is not allowed"). `readonly` and `allow`
   together error (mutually exclusive). Every readonly/allow child also holds
   the registry grant `spawn:gated`; allow validation refuses it as an entry
@@ -2548,35 +2681,34 @@ API names (registry names prefixed `tool.`):
   `spawn`) is enforced against its `straps_spawn_started_ms` (so time the parent
   spent before calling spawn_wait counts against the child) — an overrunning
   child is `loop.stop`ped and marked timed out; cancelling the parent stops
-  every outstanding child. Temporary limitation: the deadline keeps counting while a
+  every outstanding child. Known limitation: the deadline keeps counting while a
   child waits on a deferred permission review (`permission_review = "deferred"`), so
-  it can expire and stop the child mid-review. A follow-up change removes
-  `spawn_wait` and the spawn deadline. Returns one `## subagent (buffer N)` section per
+  it can expire and stop the child mid-review (ROADMAP.md, "Remove `spawn_wait` and the
+  spawn deadline"). Returns one `## subagent (buffer N)` section per
   child (status + task + transcript path + the child's answer from `call_report.answer`;
   "Claim evidence" states which text parts the answer holds, and after a failed request
   it can hold the error note).
-  `fn.build_tools` hides `spawn`, `spawn_wait` and `fanout` at the spawn depth
-  limit and for a gated scope without `cap:spawn`; `pipeline.lua`'s
-  `advertised()` applies the same rule to capture and pipe stages. Both also drop what
-  `registry.child_can_call` refuses.
+  `pipeline.lua`'s `advertised()` applies the `fn.build_tools` hiding rule
+  above to capture, pipe, tee and peek stages, except for ask_user, which those tools
+  refuse in every session, and also drops what `registry.child_can_call` refuses.
   The wait itself is `delegation.wait(ctx, buffers, opts)`, which `spawn_wait`
   and `fanout` share. It returns `{ children, bad, early, stop_pending }`; its
   cancel handler is kept across awaits (`ctx.on_cancel(fn, true)`), stops only
   children still running, and is unregistered when the wait returns.
   Before its first await (one synchronous segment, so no child can finish
-  in between) it also **claims** each validated child
-  (`vim.b[child].straps_spawn_claimed = true`) and drops any already-queued
+  in between) it also **claims** each validated child it still waits on
+  (`claimed = true` on the child's call-report record when it has one, else
+  `vim.b[child].straps_spawn_claimed = true`) and drops any already-queued
   completion notice for it from the parent's steering queue (a queue left empty
   is set to nil) — see below. Only entries with source `harness` are
   candidates, so text the user typed with the notice prefix stays. A child
-  buffer wiped mid-wait no longer aborts the call:
+  buffer wiped mid-wait does not abort the call:
   `nvim_buf_get_name` is pcall'd, so one dead child cannot lose its live
   siblings' answers.
   **Early return.** The poll also resolves when the parent's steering queue is non-empty, whatever
   the entry's source (user, agent message, a notice for a
-  child outside this wait, a watch notice). A message that sits unread while
-  the parent blocks is the bug this prevents: before it, a child's
-  `send_message{to="parent"}` reached the parent only after the child ended.
+  child outside this wait, a watch notice). Without the early return, a child's
+  `send_message{to="parent"}` would reach the parent only after the child ended.
   After the 200 ms settle tick, one synchronous segment classifies each child:
   timed out first, then still running (`loop.running`), then finished. Each
   still-running child gets a `still running` section with no answer and has its
@@ -2587,6 +2719,11 @@ API names (registry names prefixed `tool.`):
   `ctx.forget_call("spawn_wait", input)`, which removes that call's key from
   `run.seen_calls`, so the identical re-wait is not counted as a repeat by the
   stall detector. `max_turns` still bounds a run of wakes.
+- `delegation.check_provider` runs before each request of a spawned child and refuses it with "spawn: child
+  provider route changed" when the provider, endpoint or account differs from the route approved at the spawn. A
+  ChatGPT login's account is the token's `sub`, or `oauth.login_identity` when the token has none, so a token
+  refresh keeps the route and a different account changes it. A retry may send an access token that was
+  current at an earlier check of the same child, because another session can refresh the login while the retry waits.
 - `fanout {model, ...}` (`layers/agents.lua` `register_fanout`, registered by
   `init.setup` after the editor layer and only when `layers.editor ~= false`,
   so it is the last tool and the prompt-cache prefix is unchanged) runs one
@@ -2648,8 +2785,8 @@ API names (registry names prefixed `tool.`):
 
 #### Subagent completion notices
 
-`spawn_wait` used to be the only channel back from a child, which forced a
-parent to block to learn anything. `hook.on_run_end.notify_parent` — a
+A parent learns that a child finished without blocking in `spawn_wait`.
+`hook.on_run_end.notify_parent` — a
 subscriber, so the no-op `hook.on_run_end` default and any user redefinition of
 it keep working — fires at the CHILD's run end and delivers one line to the
 parent through `fn.session_notify`.
@@ -2776,6 +2913,9 @@ table written to `vim.b` reads back as a list.
 - **Permissions.** Both tools remain in the `spawn` category for top-level confirmation. Readonly and allow-gated children may watch any agent, including with automatic wakes, and remove their own subscriptions without a grant. The shared child-permission check, applied in the gate and by `registry.call("hook.confirm")` for gated children, permits both tools for any target.
 - A parent that watches its own child gets both the watch notice and the
   completion notice; only the watch starts an idle parent.
+
+#### `transcript_excise` (layers/session.lua)
+
 - `transcript_excise {session?, blocks?, range?, note?}` — **context surgery**:
   the agent excising dead weight from its OWN transcript (or a child's) so it
   stops being replayed. Invariant 1 is what makes it possible — the buffer IS
@@ -2793,7 +2933,10 @@ table written to `vim.b` reads back as a list.
   - **Provenance is structural, not policy.** The tool cannot write text of the
     agent's choosing: the only thing it can put in the transcript is
     `[excised: was N bytes — <note>]` (`{"_excised": ...}` for a `tool_use`, so
-    the input stays decodable JSON and the note survives into the request). An
+    the input stays decodable JSON and the note survives into the request). A
+    parent's excision of a block other than `tool_use` in a child's transcript
+    reads `[excised by parent: was N bytes — <note>]`; the `_excised` form does
+    not name the parent. The tool cuts a note over 200 bytes to 197 bytes plus `...`. An
     unmarked fabricated observation is therefore not expressible — the property
     ROADMAP's "live surgery" entry makes non-negotiable.
   - **Locked:** the `system` block, every block the user wrote, each question
@@ -2832,13 +2975,21 @@ table written to `vim.b` reads back as a list.
 
 ### Layer manifests
 
-The split is organizational only — registration order (and with it the prompt-cache prefix) is preserved exactly, verified by tests/reorg_spec.lua's relative-order assertion. Each layer module under lua/straps/layers/ carries an empty fn.system_prompt_layer.<name> skeleton that returns ""; the composer skips empty fragments, reserving the slot for that layer's share of the core prompt. Moving the prose is deliberately deferred — the core prompt's interleaved guidance teaches tools by contrast and position, and carving it up has an unmeasured behavioral cost.
+The split is organizational only — the dispatcher keeps the registration order (and with it the prompt-cache prefix); tests/reorg_spec.lua asserts the relative order. After the eight layers' registrations and before the pipeline layer's, `tools.lua` registers an empty fn.system_prompt_layer.<name> skeleton that returns "" for each of eight layers (files, search, exec, selfext, net, agents, permissions, session); the pipeline layer has none, and `editor.lua` registers `fn.system_prompt_layer.editor`. The composer skips empty fragments, reserving the slot for that layer's share of the core prompt. The prose stays in the core prompt because its interleaved guidance teaches tools by contrast and position, and splitting it has an unmeasured behavioral cost.
+`tools.lua` registers every entry of the nine layer files except `fn.fanout_limit` and `tool.fanout`: `init.setup` calls
+`layers.agents.register_fanout()` after `editor.register()` (see `fanout` under "tools.lua + layers/").
 
-Default hooks registered here:
+### Default hooks and policy entries
+
+`layers/permissions.lua`, `layers/files.lua`, `layers/agents.lua`, `layers/selfext.lua` and `layers/session.lua`
+register these defaults:
 
 - `fn.capability(name, input) -> category` — the single classifier both
-  `fn.readonly_policy` and the grant checks consult. Categories: `read`
-  (everything the old readonly allowlist covered — file/search introspection,
+  `fn.readonly_policy` and the grant checks consult. It returns the tool
+  entry's declared `capability`, or the result of the entry's
+  `capability_resolver` for the input. A name with no tool entry classifies
+  as `agent_tool`. The stock declarations give these
+  categories: `read` (file/search introspection,
   registry/skill reads, editor-native LSP/tree-sitter/status lookups,
   presentation tools, ask_user — including the input-dependent arms:
   code_action/fix_diagnostic without an index, undo_edit with `history=true`,
@@ -2858,12 +3009,13 @@ Default hooks registered here:
   `hook.confirm`, `fn.capability`, `fn.readonly_policy`, `tool.registry_define`,
   `hook.guard` and `hook.guard.*`. Invoking a session shadow of
   `tool.registry_define` also remains `define`. With no arguments the classifier
-  returns the categories `spawn` accepts in `allow`: `{edit, delete, exec, lua, net, spawn}`.
+  returns the categories `spawn` accepts in `allow`: `{edit, delete, exec, lua, net, spawn}`, followed by each
+  category added through `registry.add_category`.
   Session grants add `agent_tool`. `read` needs no grant, including when
   `transcript_excise` lists blocks. No grant covers `define`.
   These exceptions govern dispatched direct requests, not arbitrary Lua,
   which retains process privileges.
-- `fn.readonly_policy(name, input) -> boolean` — now a thin wrapper:
+- `fn.readonly_policy(name, input) -> boolean` — it returns
   `capability(name, input) == "read"`. Both `hook.confirm` and spawn's child
   gate consult the shared classification, including session skill definitions.
 - `hook.confirm(name, input, ctx, call_id?) -> allowed, reason, source` — auto-allow the
@@ -2875,7 +3027,8 @@ Default hooks registered here:
   run with `permission_review = "deferred"` (the default) the request is listed
   in the corner float and decided in the review float with the keys of its
   `spec.choices` (see the permission review paragraphs under the dock section);
-  outside a run, or with `"modal"` outside the dock and session-buffer edits,
+  outside a run, or with `"modal"` outside the dock and session-buffer edits and
+  without an active relay,
   `vim.fn.confirm("straps: allow <name>?\n<preview of input>", ...)`
   — "Always this tool" adds `registry.tool_grant_key(name)` (`<name>@v<version>[@<bufnr>]`)
   to the grant set via `registry.grant(ctx.bufnr, key)`, and the lookup reads the
@@ -2903,7 +3056,8 @@ Default hooks registered here:
   `command` of bash, run_in_terminal and run_quickfix, the `code` of eval_lua
   and the `source` of registry_define are whole in the review float; the modal
   prompt shows the first and last 300 bytes of one longer than 600 bytes and
-  the number of bytes hidden between. A `browser`-category prompt calls
+  the number of bytes hidden between. straps-buff adds the `browser` category and defines
+  `fn.browser_targets`; core holds only the rendering. A `browser`-category prompt calls
   `fn.browser_targets(bufnr, input, name)` when a global entry has that name
   and starts with `current page: <address>` (at most 300 bytes) and one
   `element <handle> (page text): <role> "<name>"` line for each element it
@@ -2949,7 +3103,7 @@ Default hooks registered here:
   Grants do not cover it.`, shows no grant lines, and records no grant;
   `registry.child_permission` refuses the call for a gated child with
   `subagent: <tool> names a protected path (<path> is <reason>)`; and
-  `pipeline.may_prompt` returns true, so a pipe stage shows its full
+  `may_prompt` in `pipeline.lua` returns true, so a pipe or tee stage shows its full
   arguments. `match(path)` resolves with `state.path_key`, collects the
   location of each symlink on the way with `state.path_links`, and matches each
   of these places, so a protected file that is itself a symlink is named. A
@@ -2959,7 +3113,9 @@ Default hooks registered here:
   it is: equal to or under `stdpath("config")`; equal to or under
   `oauth.config_dir()`;
   `stdpath("data")/straps/trusted.json`;
-  `stdpath("state")/straps-org/trusted.json`; `stdpath("state")/trust`; equal to or under
+  `stdpath("state")/straps-org/trusted.json`;
+  `stdpath("state")/straps-org/approved.json`; equal to or under
+  `stdpath("state")/straps-org/schedule`; `stdpath("state")/trust`; equal to or under
   `stdpath("state")/straps/session-tools`; equal to or under
   `stdpath("data")/site`; a `.git` or `.jj` component in the
   path as given or in one of these places; a basename `.straps.lua`,
@@ -2975,7 +3131,9 @@ Default hooks registered here:
   the preview if it is still open. Synchronous callers get the decision prompt
   without an inspect action.
 
-**Tool-call guards (`hook.guard.*`)** — the user-installed policy chain in
+#### Tool-call guards (`hook.guard.*`)
+
+Guards are the user-installed policy chain in
 front of and behind every tool call and every entry mutation. No guard ships;
 with none installed behavior is identical to a build without the mechanism.
 
@@ -3026,6 +3184,8 @@ with none installed behavior is identical to a build without the mechanism.
   past this mechanism. Not hardened against. Their value: circumvention needs
   one of those signatures, and the before-guard sees the `eval_lua`/`bash`
   input that carries it. Scope guards by `op` and name.
+#### Other default hooks and the fns they call
+
 - `hook.after_write` requests document diagnostics from attached clients that support pull. `fn.write_diagnostics(records, ctx)` takes one `ctx.await` for the batch. An empty response completes its request. A stop or the `config.after_write_diagnostics_ms` deadline (default 800 ms) cancels outstanding requests. The function returns errors and warnings from completed full reports if the buffer still matches its saved revision and URI. It leaves Neovim's diagnostic cache alone. Push diagnostics and calls without `ctx.await` do not delay or add to the write result.
   Inside a batch segment the loop sets `ctx.defer_diagnostics(path)`. The default hook records the save and returns nil. The loop calls `fn.write_diagnostics` once with the saved buffers after the segment's last call (see the loop, step e). Writes
   made through `editor.lua`'s `after_writes` (format, fix_diagnostic,
@@ -3036,7 +3196,7 @@ with none installed behavior is identical to a build without the mechanism.
   buffer Neovim named by its target. No client / no diagnostics → nil.
   `config.after_write_diagnostics = false` makes it a no-op. Redefinable like
   everything (e.g. to shell out to an external linter instead).
-- `hook.on_run_start` — the multiplayer notice (see "Multiplayer AWARENESS"
+- `hook.on_run_start` — the multiplayer notice (see "Multiplayer awareness"
   below); a no-op whenever this session is the only agent running, and in a
   spawned session that holds no grants.
 - `hook.after_tool.skill_pointers` — builtin subscriber to the `hook.after_tool` fold. On the first tool call in
@@ -3049,11 +3209,11 @@ with none installed behavior is identical to a build without the mechanism.
   `# Skills` list alone drew a `running_checks` load in 39 of 716 sessions that ran
   checks.
 - `hook.on_turn_start` — no-op; the per-turn seam for budget checks and
-  telemetry. (Model awareness moved to `fn.model_note`, a per-request system
-  suffix — see "Model AWARENESS" below.)
+  telemetry. (Model awareness is `fn.model_note`, a per-request system
+  suffix — see "Model awareness" below.)
 - `hook.on_run_end` — the base entry is a no-op; `config.spawn_notify = false`
-  (or redefining the entry) silences the builtin subscriber
-  `hook.on_run_end.notify_parent`, which tells a parent its subagent finished
+  or a redefinition of `hook.on_run_end.notify_parent` silences that builtin
+  subscriber (a redefinition of the base `hook.on_run_end` does not), which tells a parent its subagent finished
   (see "Subagent completion notices"). A second builtin subscriber,
   `hook.on_run_end.reply_refs`, runs on reason "ok" for a session that has a
   window: it collects the readable `path:line` refs (the same Lua pattern as
@@ -3131,10 +3291,13 @@ of redefining `fn.system_prompt` wholesale) is documented under
   `fn.system_prompt_layer.<name>` returning a fully formatted section string
   (or nil/`""` to skip) and it joins in wherever its `seq` (registration order)
   places it — append-only, so a new layer registers after the existing ones
-  and the prompt-cache prefix stays stable. A layer fn that raises PROPAGATES
-  the error (a broken layer must fail loudly, same as before). Four layer
-  entries ship, registered in this order so default output is byte-identical
-  to the old fixed composition: `fn.system_prompt_layer.core` (delegates to
+  and the prompt-cache prefix stays stable. A layer fn that raises ends the
+  composition with its error. Thirteen layer entries ship (twelve with
+  `layers.editor = false`, which skips `editor.register()`).
+  Nine return `""`: the eight per-layer slots `tools.lua` registers (files,
+  search, exec, selfext, net, agents, permissions, session) and
+  `fn.system_prompt_layer.editor` from `editor.lua`. Four produce text, and
+  `provider.register()` defines them in this order: `fn.system_prompt_layer.core` (delegates to
   `fn.system_prompt_core` via `registry.call`, unwrapped), `.env` (delegates to
   `fn.system_prompt_env` via `registry.call`, wraps a non-empty result in
   `"# Environment\n\n"`, else nil), `.skills` (delegates to
@@ -3144,16 +3307,16 @@ of redefining `fn.system_prompt` wholesale) is documented under
   files, see "Skills discovered from SKILL.md files"), `.project` (delegates
   to `fn.system_prompt_project` via
   `registry.call`, wraps a non-empty result in a `"# Project instructions\n\n"`
-  preamble, else nil). CONTRACT: every layer fn is called as `(opts)`, not
-  `()` — a change from the old composition, where only the core layer received
-  `opts`. A user's own redefinition of `fn.system_prompt_env`/`_skills`/
+  preamble, else nil). CONTRACT: every layer fn receives `opts`. A user's own redefinition of `fn.system_prompt_env`/`_skills`/
   `_project` (the underlying, unwrapped entries) is UNAFFECTED: those keep
-  their original zero-arg signature, since only the new `fn.system_prompt_layer.*`
+  their zero-arg signature, since only the `fn.system_prompt_layer.*`
   wrappers receive `opts`. `opts` (from `state.new_session(opts)`, which
-  `tool.spawn` calls with `{ subagent = true, readonly?, tools? }`) is
+  `tool.spawn` calls with `{ subagent = true, can_spawn?, readonly?, tools? }`) is
   forwarded to every layer, but only the core layer's underlying
-  `fn.system_prompt_core` consumes it today — it adapts the prompt to a
-  spawned child's shape: the `# Subagents` section is dropped, a
+  `fn.system_prompt_core` consumes it — it adapts the prompt to a
+  spawned child's shape: it omits the `# Subagents` section unless
+  `opts.can_spawn` is true (a child below the depth limit that holds spawn
+  rights keeps it and gets a nesting note), a
   `# You are a subagent` section (the parent sees only the final reply;
   make it complete, follow the task's answer format) is appended, plus a
   READ-ONLY note and/or a tool-restriction list when set. A user's zero-arg
@@ -3161,7 +3324,7 @@ of redefining `fn.system_prompt` wholesale) is documented under
   ignores the extra argument (harmless in Lua) — children then get the full
   parent-shaped prompt.
 
-### Core prompt content (fn.system_prompt_core) — second pass
+### Core prompt content (fn.system_prompt_core)
 
 Written for agent-ability and ecosystem norms; concise, imperative:
 
@@ -3186,6 +3349,13 @@ Written for agent-ability and ecosystem norms; concise, imperative:
   show the cause. When searches for a file, symbol or setting the user refers
   to as existing, its plausible spellings and its likely locations find
   nothing, the agent reports what it searched and stops.
+- Tee and peek (`# Tool use`): the agent uses tee when it must read output and also
+  keep it or write it to a file, and peek to read part of a handle or of a long
+  result. The bullet says that neither replaces read_file or grep, and that the
+  rule against sending unread output to a field that runs or installs code covers
+  tee's destinations, because they run before the agent sees the data. To wait for
+  a condition, the agent runs a shell loop through tee with `timeout_ms`; a timeout
+  returns the output so far with `timed_out=true`.
 - Capture and pipe (`# Tool use`): when another tool needs a command's output,
   or the agent will reuse it, and the agent does not need to read it, the
   agent captures and pipes it, so the bytes stay out of the transcript. The
@@ -3286,9 +3456,10 @@ Written for agent-ability and ecosystem norms; concise, imperative:
   bullet says when to use `fanout` (many small, independent, exactly specified
   edits on a cheaper model) and how (one entry per edit with `set_findings`,
   then `fanout{model=...}`).
-- Subagent adaptation: with `opts.subagent` the `# Subagents` section
-  (spawn/spawn_wait/fanout guidance) is dropped and a `# You are a subagent`
-  section is appended — the parent sees only the final reply, so it must be
+- Subagent adaptation: with `opts.subagent`, `fn.system_prompt_core` omits
+  the `# Subagents` section (spawn/spawn_wait/fanout guidance) unless
+  `opts.can_spawn` is true, and appends a `# You are a subagent`
+  section — the parent sees only the final reply, so it must be
   complete and follow the task's answer format, and ambiguity goes into
   that reply (or `send_message{to="parent"}`) rather than to the user —
   plus a READ-ONLY note (`opts.readonly`) and a tool-restriction list
@@ -3296,7 +3467,7 @@ Written for agent-ability and ecosystem norms; concise, imperative:
   with `straps_parent` set is never offered `ask_user`, because the parent
   holds the conversation the child lacks and a picker from an unwatched
   child gives the user a question with no context.
-- Self-extension (kept, tightened): every tool/hook/fn is a registry entry;
+- Self-extension: every tool/hook/fn is a registry entry;
   registry_list/registry_get to inspect, registry_define to add or redefine;
   redefinitions are immediate, new tools callable next turn; sources are
   chunks returning `function(input, ctx)`; a first project test/build/lint run
@@ -3341,7 +3512,7 @@ Design intent (from the user): color is CATEGORICAL, not decorative — a small
 mark per block type for glance-level pattern recognition, never a wash or a
 background tint. Nothing hidden in grey-by-default; a collapsed tool keeps a
 colored one-line summary. All hues come from the active colorscheme via
-`hi default link`, so it is catppuccin now and any scheme later.
+`hi default link`, so the colors follow whichever scheme is active.
 
 ### Highlight groups (ui.setup defines; re-applied on ColorScheme)
 
@@ -3362,6 +3533,7 @@ schemes clear highlights on load.
 | StrapsCardBorder| Comment         | the expanded-tool box art |
 | StrapsWinbar    | WinBar          | session-window winbar |
 | StrapsWinbarNC  | WinBarNC        | that winbar in a non-current window |
+| StrapsPermit    | DiagnosticWarn  | the pending-approval text (`◆ waiting: …`) |
 | StrapsProgress  | Comment         | run-progress virtual text on the last transcript line, above trailing concealed evidence declaration lines |
 | StrapsFileRef   | Underlined      | path:line refs (treesitter engine) |
 | @straps.marker.system      | Title    | marker line, treesitter engine |
@@ -3385,8 +3557,8 @@ run, it starts at a later block (see "Trigger" below). Per block:
   raw marker text, plus a `virt_text` at col 0 drawing a turn rule
   (fixed ~52-col): light `─` rules for user and system (`──── you ─────…`,
   `──── system ─────…`), a heavy `━` rule for the assistant
-  (`━━━━ Cinch ━━━━━…`, labeled Cinch). Assistant rules are `overlay`; user,
-  system and notice rules are `inline`, because those markers can start a
+  (`━━━━ Cinch ━━━━━…`, labeled Cinch). Assistant rules are `overlay`, except on
+  a rollover handoff; user, system, notice and rollover handoff rules are `inline`, because those markers can start a
   closed fold and an overlay would paint over its foldtext. With the cursor on
   an inline-rule marker in Insert or Visual mode (`concealcursor=nc`), the raw
   marker shows after the rule.
@@ -3489,7 +3661,7 @@ Without header callbacks, the renderer writes the mark without taking a snapshot
 
 ### Collapse (folds + colored foldtext)
 
-Tool_use/tool_result pairs collapse to one summary line. The system block, harness notices, and agent messages also fold. Each notice has a separate fold whose summary shows `harness` or `agent N` and its first content line. Ordinary user and assistant turns remain open under `zM`. Default `foldlevel=0` closes these folds; `config.tools_expanded` raises it to 99 and opens them all. The `gO` location-list outline shows `<role>  <headline> · N tools`, with the block's first content line truncated with `…`; in an assistant block, evidence declaration lines are skipped. Text typed on the marker line takes precedence.
+Tool_use/tool_result pairs collapse to one summary line. The system block, harness notices, agent messages, and rollover handoffs also fold. A handoff is a block with the plain `assistant` marker, which rollover writes, whose next line equals `state.HANDOFF_HEADING`; its summary shows `handoff · N lines`. Each notice has a separate fold whose summary shows `harness` or `agent N` and its first content line. Other user and assistant turns remain open under `zM`. Default `foldlevel=0` closes these folds; `config.tools_expanded` raises it to 99 and opens them all. The `gO` location-list outline shows `<role>  <headline> · N tools`, with the block's first content line truncated with `…`; in an assistant block, evidence declaration lines are skipped. Text typed on the marker line takes precedence.
 
 `:StrapsOutline` opens a separate tab with the original transcript buffer. `straps.outline` creates native manual folds from each earlier user prompt to the line before the next prompt. Fold labels use the first nonblank prompt line and its ordinal. Harness and agent notices are not headings. The latest turn and any draft stay open. The reading window uses no nested tool folds, so `zo` reveals the whole turn. No run hook creates or closes outline folds. Closing the reading window returns to the original view with its native fold state intact.
 
@@ -3544,9 +3716,9 @@ from `state.list_blocks` (no new state, no new parse):
   line of tool-call JSON.
 - `ui.outline(bufnr)` — bound to `gO`, the outline key `:help`/`man.vim`
   already use. Loads every turn into the session's findings list via
-  `set_locations` (window-private loclist when on-screen, else quickfix) as
-  `<role>  <headline>  · N tools`, title `straps: outline`. Windowless buffers
-  (subagents) get `bufnr` items rather than a filename.
+  `set_locations` (window-private loclist when on-screen, else the session's private store) as
+  `<role>  <headline>  · N tools`, title `straps: outline`. An item carries `filename` when the
+  buffer has a name and `bufnr` when it has none.
 
 `ui.map_navigation(bufnr)` installs both, called from the same two sites as
 `map_file_refs` (present_session, used by open_session and show_session, and
@@ -3554,8 +3726,8 @@ the FileType autocmd).
 
 ### Command-style tool display (fn.tool_display)
 
-Tool calls currently render their input as pretty JSON (`{ "command": "echo hi" }`)
-— a data blob. Instead present each call the way it reads as an action: bash as
+The transcript stores a tool call's input as JSON (`{ "command": "echo hi" }`).
+The card header presents each call the way it reads as an action: bash as
 a shell line, reads/writes/greps as terse verbs.
 
 - `fn.tool_display(name, input) -> string` — registry entry (define_default in
@@ -3591,7 +3763,7 @@ for an agent-defined tool or change the style.
 - `fn.render` is a registry entry → `:StrapsEdit fn.render` + `:w` reshapes the
   whole presentation live, like every other entry.
 - Raw markers: `:setlocal conceallevel=0` (window) shows the real text under the
-  rules, or redefine `fn.render` to a no-op. Document both.
+  rules, or redefine `fn.render` to a no-op.
 - Never mutate buffer text or `modified`; extmarks/conceal are display-only, so
   parse, persist (buftype="" durable buffers), and `:w` are unaffected.
 
@@ -3606,7 +3778,7 @@ Build a session buffer with a scripted transcript (user, assistant, a
 tool_use+tool_result pair, system). Then, without a real window where
 possible, assert on `nvim_buf_get_extmarks(buf, ns, ..., {details=true})`:
 - marker lines carry a conceal extmark and a rule virt_text (`overlay` for the
-  assistant, `inline` for user, system and notices): a lead rule segment + role
+  assistant, `inline` for user, system, notices and rollover handoffs): a lead rule segment + role
   word in StrapsRoleUser/Agent/System, an optional stats segment on assistant
   rules, a dim StrapsRule trailing run as the last chunk, and per-role bar chars
   (light `─` for user/system, heavy `━` for the assistant) on lead and trailing
@@ -3627,7 +3799,6 @@ possible, assert on `nvim_buf_get_extmarks(buf, ns, ..., {details=true})`:
 - `config.render=false` → fn.render wiring is skipped / no extmarks placed.
 - rendering leaves buffer text and `modified` unchanged, and `state.parse`
   returns the same messages with or without a render pass.
-Existing suites must all still pass.
 
 ## ui.lua + plugin/straps.lua
 
@@ -3711,7 +3882,7 @@ Existing suites must all still pass.
 - The ratchet appears first in the right-aligned group of the stock Neovim statusline for session windows. Custom statuslines can use `ui.ratchet_status(bufnr)`. The ratchet holds still while running. A successful, non-cancelled run shortens the tail in four-cell steps, shows `done`, and returns to `idle`. A new run cancels the previous completion animation. Existing progress virtual text is unchanged.
 - `:StrapsAgents` opens the **agent dashboard** (`straps://agents`), an ordinary searchable, nomodifiable scratch buffer with session trees and a separate saved-transcript section. `ui.all_sessions()` retains its disjoint `{ running, loaded, saved }` classification API. Presentation combines running and loaded sessions into a stable forest ordered by buffer identity, retaining finished children under their parents. Parent links must reference valid session buffers; traversal guards against cycles. Saved files have no reconstructed ancestry.
   The presentation seams remain `fn.agents_render` → `ui._agents_render` and `fn.agents_winbar` → `ui._agents_winbar`. Implementations may delegate to the dashboard module. The winbar dispatcher respects `agents_winbar`; disabling it moves the legend into the buffer.
-  Rows, headers, and legends remain bounded: collapse whitespace, measure display cells, and truncate with an ellipsis. Fit the narrowest window showing the dashboard, with a 76-cell fallback when no window displays it. Titles and tasks precede metadata; omit metadata before consuming title space in narrow splits. This replaces the fixed-width policy while retaining its purpose of preventing transcript content from overflowing the layout. Resize triggers a debounced refresh.
+  Rows, headers, and legends remain bounded: collapse whitespace, measure display cells, and truncate with an ellipsis. Fit the narrowest window showing the dashboard, with a 76-cell fallback when no window displays it. Titles and tasks precede metadata; omit metadata before consuming title space in narrow splits. This bound prevents transcript content from overflowing the layout. Resize triggers a debounced refresh.
   Native section and subtree folds retain per-window state. Live trees start open; saved transcripts start collapsed. Refresh and reopening preserve selected session identity, cursor column, and viewport anchor. If the selected session disappears, select the nearest remaining actionable row. The module-owned line-to-entry table updates on every render, including same-text identity changes. Identical rendered lines and highlight descriptors cause no text or extmark writes. Highlight groups retain default links and user overrides.
   `<CR>` opens the transcript in the dashboard window through the existing `"none"` split sentinel, preserving jumplist navigation. `i` sends a targeted message through `fn.session_notify`: running sessions receive steering, idle sessions receive a user block without starting. `g<CR>` explicitly starts or continues an idle session; for a saved transcript it first calls `ui.load_registries()`, so guards and tools from the global and project files exist before the run freezes the guard chain. `r` changes the durable title, including during a run, without renaming the file. `x` stops a running session with explicit descendant-cancellation confirmation. `R` clears saved-summary caches and renders immediately. `<F1>` opens help; native search, Visual mode, and window commands remain available.
   `p` opens selected-agent details in an ordinary read-only scratch split without taking focus. `P` toggles follow-selection, disabled initially. Details separate task, model, context, parent, observed status, and a bounded latest-assistant preview. Buffer-derived preview data uses changedtick caching and bounded lookup rather than full transcript parsing on every progress update. No generated summaries or inferred input-wait states appear. Ending reasons distinguish finished, stopped, failed, cut off (`truncated`), refused, and other observed termination states; a new run clears stale termination metadata.
@@ -3821,8 +3992,8 @@ Existing suites must all still pass.
   `:StrapsLogout openai` deletes only the key file and names any ChatGPT or
   Codex login file left on disk.
 - Folding for the session buffer: foldexpr folds `tool_use`/`tool_result`
-  pairs, the system block, harness notices, and agent messages at level 1.
-  `foldlevel=0` closes those folds. Ordinary user and assistant turns remain open.
+  pairs, the system block, harness notices, agent messages, and rollover handoffs at level 1.
+  `foldlevel=0` closes those folds. Other user and assistant turns remain open.
   Lines below the transcript are level 0, including the separator when present.
   A marker line quoted or pasted into the draft opens no fold there.
   In Neovim's temporary autocmd window (`win_gettype() == "autocmd"`, the window `nvim_buf_call` uses for a buffer the current tabpage does not show) the fold expression returns 0 for every line and reads nothing from the buffer. That window keeps the fold options of the window that was current when Neovim first created it, so Neovim can evaluate the Straps expression on each line of a hidden file that a tool edits. The early return stops each of those calls from reading its line. It also stops the transcript-end lookup from attaching its `on_lines` callback to the file buffer and from scanning the file for a draft marker, which that lookup does on the first call for a buffer and on the first call after a reload.
@@ -3850,6 +4021,12 @@ Existing suites must all still pass.
 - plugin/straps.lua defines commands lazily (`require` inside callbacks),
   guards double-load with `vim.g.loaded_straps`.
 
+## Image attachments (`lua/straps/images.lua`)
+
+Invariant 1 states the rules for PNG attachments. `:help straps-desktop-capture` documents the optional capture command.
+
+**Capture command contract.** Trusted startup code can call `require('straps.images').register_command(command, source, capture)` before trusted setup closes. The no-argument human command calls `capture(buf, done, valid)`. Check `valid()` before starting delayed work and before retrieving a result. On the main loop, call `done(bytes, nil, guard, label)` once for success or `done(nil, reason)` for failure. `guard()` must return true while the selected target remains valid; the label appears only in the local confirmation. Return an optional cancellation function to stop a pending picker and remove temporary output. Registering a command grants no model tool permission.
+
 ## health.lua — `:checkhealth straps`
 
 `require("straps.health").check()` is the standard Neovim health entry point
@@ -3864,18 +4041,13 @@ Sections:
 
 - nvim version (>= 0.11) and dependencies (curl required, ripgrep optional).
   Straps uses `exepath()` at launch for programs on Neovim’s PATH. Explicit paths and child PATH overrides take precedence.
-- API key, one check driven by the active provider's slot. It shows the
-  redacted base URL. It reports problems with the stored key through a pcall of
-  `fn.api_key_store`: a raised mode, read or content error, a non-file at the
-  key path, or an empty first line. For OpenAI it reports the ChatGPT login
-  file's mode and client id, and an OK line with the minutes left on the access
-  token; for a Codex login file, a read error (mode, account id) or the same OK
-  line, plus a warning when the openai model is not in `oauth.CODEX_MODELS`. The verdict names the source `slot.key_fn` returned a key from,
-  without refreshing, and checks the key with `provider.clean_key`, so a key
-  every request refuses is an error. A missing key is an error when
-  `key_required`, else info. When the key fn raises the stored key error or
-  the base URL error already shown, health says so instead of printing it
-  again. Health does not restate the key fns' lookup order, so a change to that
+- provider (`check_provider_name`): the active provider's name. An unreadable provider preference file
+  or an unknown provider name is an error. `check_api_key` and `check_model` probe a known provider only.
+- API key (`check_api_key`), one check that reads the active provider's slot. It shows the
+  redacted base URL, reports problems with the stored key and with the ChatGPT or Codex login file, and names
+  the source `slot.key_fn` returned a key from, without refreshing a token. A key that `provider.clean_key`
+  refuses is an error. A missing key is an error when `key_required`, else info. Health does not restate the
+  key fns' lookup order, so a change to that
   order or a redefined key fn cannot make it describe the wrong source.
 - sessions (dir writable + transcript count).
 - tool migrations: registered steps, what the pass over saved sessions waits
@@ -3883,20 +4055,20 @@ Sections:
   skills and session tools that name an old tool, and the backups' size.
 - transcript rendering (tree-sitter `straps` parser + queries,
   `config.render`).
+- global corpus (`stdpath("config")/straps/init.lua`): absent, unreadable,
+  failing to compile, or present.
 - project registry (`.straps.lua` trust state against the sha256 store).
 - registry (entry counts, redefinitions, missing core entries, `fn.log`).
+- SKILL.md discovery: the skills `fn.discover_skills` finds from the working
+  directory, each one a registry `skill.*` entry shadows, malformed entries and
+  the fn's diagnostics.
 - layers (each `config.layers` flag's on/off state; on but sentinel entry
   missing is an error, off is info).
-- model: the ACTIVE provider's model, model list and base URL from its
-  `M.PROVIDERS` slot, and the model/effort pairing, the mismatch that 400s a
-  request. An effort other than "off" on a model whose list entry marks no
-  thinking style, or for OpenAI no `reasoning` flag or a level its
-  `supported_reasoning_levels` does not list, is reported as inert, and the
-  inert and effort-off lines state what the request carries instead
-  (`provider.unapplied_effort_note`: per login for an OpenAI `reasoning`
-  entry), and
-  an unset `llamacpp_model` warns with the `:StrapsModel` remedy.
-- active runs (a warning that quitting cancels in-flight sessions).
+- model (`check_model`): the active provider's model, model list and base URL from its
+  `M.PROVIDERS` slot, and whether the effort setting applies to that model. When the effort does not apply or is
+  off, health states what the request carries (`provider.unapplied_effort_note`). An unset `llamacpp_model`
+  warns with the `:StrapsModel` remedy.
+- active sessions (a warning that quitting cancels in-flight runs).
 
 Health is read-only and touches no windows.
 `tests/health_spec.lua` stubs `vim.health.*` to collect the report and asserts
@@ -3906,8 +4078,9 @@ without throwing.
 ## doc/straps.txt — vimdoc
 
 `:help straps` reference, tagged so `:help straps-hooks`, `:help hook.confirm`,
-`:help straps-config-model` etc. resolve. Tags are generated with
-`:helptags doc` (the committed `doc/tags` file). The doc is the user reference
+`:help straps-config-model` etc. resolve. `:helptags doc` generates
+`doc/tags`, which `.gitignore` excludes. `doc/straps-desktop-capture.txt`
+documents the optional desktop capture command. The doc is the user reference
 and mirrors this spec. Per AGENTS.md, a behavior change updates DESIGN.md and
 doc/straps.txt in the same change; README.md changes only when the pitch,
 requirements, install steps, quick start, headline features or data
@@ -3921,19 +4094,22 @@ require("straps").setup{
   -- setting it here makes global picks last for one Neovim only
   -- max_tokens defaults to nil = model's max_output else default_max_tokens
   default_max_tokens = 32000,
-  max_turns = 64,
+  max_turns = 128,
   max_tool_result_bytes = 100000,
 }
 ```
 
-`M.config` holds merged config. `setup()`: merge opts, then
-`provider.register()`, `tools.register()`, then `require("straps.editor").register()`
-gated on `(M.config.layers or {}).editor ~= false`, then `ui.setup()`.
-Idempotent (re-running setup must not clobber user redefinitions: `register()`
-fns must skip entries that already exist with version > 1... simpler rule:
-`register()` uses `registry.define_default(spec)` — a registry helper that
-defines ONLY if the name is absent. Add `define_default` to registry.lua.)
-Expose `M.registry`, `M.state`, `M.loop` for user config files.
+`M.config` holds merged config. `setup()` merges opts, then calls, in order:
+`attention.setup(M.config.terminal_status)`, `provider.register()`,
+`context_ui.setup()`, `tools.register()`, then
+`require("straps.editor").register()` and `layers.agents.register_fanout()`
+(both gated on `(M.config.layers or {}).editor ~= false`), then `ui.setup()`,
+`ratchet.setup()`, `since_you_left.setup(M.config.render)` and
+`migrations.schedule()`.
+Idempotent: re-running setup does not replace user redefinitions, because each
+`register()` uses `registry.define_default(spec)`, which defines ONLY if the
+name is absent.
+`M.registry`, `M.state` and `M.loop` are lazy accessors for user config files.
 
 `M.config.layers` (`{ editor = true, openai = true }`, both default on) gates
 which default registration groups `setup()` performs, at GROUP granularity:
@@ -3941,57 +4117,45 @@ which default registration groups `setup()` performs, at GROUP granularity:
 `register_fanout()` with it, since `fanout` works from the findings list;
 `openai = false` skips the openai-only entries registered inside
 `provider.lua`'s `register()` (`fn.openai_api_key`, the `fn.openai_oauth_*`
-login entries, `fn.openai_device_id`, `fn.provider_openai`; guarded in two
+and `fn.openai_codex_*` login entries, `fn.openai_device_id`,
+`fn.provider_openai`; guarded in two
 blocks since they are not adjacent in that function). This is a
 registration gate, not a kill switch — toggling a layer off in a LATER
 `setup()` call does not remove entries an earlier `setup()` already
 registered; toggling one back on registers its missing entries then. Not
 gateable, deliberately: `files`/`search`/`exec` are the product's identity;
 `permissions` (`hook.confirm`) must never be removable in a way that makes
-straps less restrictive by default; `agents`/`spawn` are entangled with
-state/loop plumbing and are a future seam, not a clean cut today.
+straps less restrictive by default; `agents`/`spawn` share code with
+the state and loop modules, so no switch exists for them.
 
-## Tests (busted specs under nlua, run with `busted tests/<f>_spec.lua`; plain `assert` bodies, one `it` per case)
+## Tests
 
-- `registry_state_spec.lua`: define/call; redefine changes behavior at existing
-  call sites (late binding); bad source rejected & old entry kept; render→
-  execute round-trip; dump/restore; transcript: new_session → append user/
-  assistant/tool_use/tool_result → parse produces correct Anthropic messages
-  (roles merged, ids intact); escaping round-trips a content line that starts
-  with `%%[straps:`; empty trailing user dropped.
-- `loop_spec.lua`: register a stub `fn.provider` (redefine it — this IS the
-  architecture test) that scripts two turns: (1) returns a tool_use for a stub
-  tool `ping`, (2) returns plain text "done". Stub `hook.confirm` to
-  auto-allow. Run `loop.start`, wait via `vim.wait` for completion, assert the
-  transcript contains the tool_result and final text, and assert that
-  redefining `tool.ping` between turn 1 and 2 (from inside the stub provider)
-  would be picked up... (simpler: redefine `tool.ping` BEFORE the run's second
-  ping call in a 3-turn script and assert both results differ). Also test
-  loop.stop mid-await. Continuing a stopped run and `state.heal_interrupted`
-  live here too, since both are about the loop's cancellation shape: a run
-  stopped mid-tool re-sends and advances its script once a user block is
-  appended (and fails loudly without one); heal pairs an orphaned tool_use with
-  an `is_error` result and restores the trailing user block; pairing is per-id
-  across a partly-finished batch and idempotent; heal declines while a run is
-  live; heal leaves a hand-mangled transcript and a well-formed one untouched.
-- `model_note_spec.lua`: `fn.model_note` — the note's shape (a `# Model`
-  section: label + id for a listed model, id alone for an unlisted one, effort
-  defaulting to "off", the subagent inheritance guidance and the pointer at
-  `tool.models`); nil for non-session/dead buffers and bad ctx; the loop
-  appending it to every request's system across a stubbed 3-turn run,
-  tracking a mid-run model switch on the very next request; the transcript
-  staying clean of `[straps] Model` lines and of the note text (the
-  impersonation regression guard); and a broken `fn.model_note` redefinition
-  degrading to a note-less request instead of a failed run.
+`tests/` holds one `*_spec.lua` file per area. Each is a busted spec that runs under `nlua`; the root `.busted` selects
+`nlua`, the `tests/` directory and the `_spec` pattern. Each spec assumes a fresh Neovim, so the specs run one busted
+process per file (`busted tests/<name>_spec.lua </dev/null`). `CONTRIBUTING.md` gives the commands, and the flake check
+runs the same loop over `tests/*_spec.lua`.
+
+Sections of this document name the spec that covers a feature. The other files under `tests/`:
+
+- `tests/helpers/` and `tests/fixtures/` hold code and data that specs load.
+- `tests/strict_observation.lua` is a shared case set that `tests/goal_lifecycle_spec.lua` loads with `dofile`.
+- `tests/context_quality_eval.lua` is a standalone runner for the legacy archive workflow (see `CONTRIBUTING.md`).
+- `tests/bench/` is the editor-freeze benchmark (see `CONTRIBUTING.md`).
+- `tests/terminal_status_pty.py` starts Neovim on a pseudo-terminal, drives `straps.attention` through a run with one
+  permission wait, and asserts the OSC 7501 status reports. No spec, flake check or `CONTRIBUTING.md` command runs it.
+
+Specs that exercise the loop replace `fn.provider` with a scripted stub through the registry and call `loop.start`, so
+such a spec exercises late binding as it tests its feature (82 of the 156 spec files name `fn.provider` or `route_stub`,
+by grep).
 
 ## Native Neovim integration
 
-Make the harness use the editor it lives in. Three workstreams, built in order.
+Make the harness use the editor that hosts it. Three areas follow.
 
 ### 1. Editor-native tools (lua/straps/editor.lua, M.register())
 
-New tools in a dedicated module (register() called from init.setup, mirroring
-tools/provider). LSP calls are async through ctx.await; tree-sitter tools are
+A dedicated module defines the tools (`init.setup` calls its `register()`, as
+it does for tools and provider). LSP calls are async through ctx.await; tree-sitter tools are
 synchronous and need no server, so they are the reliable core. A genuine
 failure (no such file, no LSP client for the filetype, no parser, invalid
 input, a refused or failed write) raises `error("<tool>: ...", 0)` so the loop
@@ -4057,20 +4221,26 @@ workspace_symbols.
   return its source text (targeted read instead of the whole file), capped at
   1000 lines with a truncation note. Ambiguous name → list the matches.
 
-All are read-only except none; `hook.confirm` auto-allows the read-only set
+All the tools listed above are read-only, except `fix_diagnostic` with an
+`index`, which applies a fix and is confirm-gated. `editor.lua` registers more
+tools than this list holds, including the write tools `rename_symbol`,
+`move_file`, `move_files`, `delete_file`, `delete_files`, `code_action`,
+`format` and `undo_edit`. `hook.confirm` auto-allows the read-only set
 via `fn.readonly_policy` (see below). Async LSP tools use ctx.await + a timeout
 so a wedged server can't hang the run.
 
 Presentation tools (also lua/straps/editor.lua) turn agent output into real
 Neovim views instead of transcript prose. They change no files: they open
 views or set the findings list and its diagnostics, so `hook.confirm` auto-allows them like
-show_user, and they never steal the user's focus. A shared PRELUDE helper
-(`new_split_win`, `scratch_buf`, `unified_diff`) implements the shared view operations.
+show_user, and they never steal the user's focus. Shared PRELUDE helpers
+(`scratch_buf`, `name_view`, `drop_unshown`, `unified_diff`) implement the shared view operations, and
+`fn.place_view` (exec layer) chooses their windows. The placements below are its defaults.
 
 - `show_diff {path, content}` (proposed vs current) or `{left, right,
   filetype?, left_label?, right_label?}` (two texts) — a native `:diffthis`
-  split (new_split_win for the left so the user's buffer is never replaced,
-  rightbelow vsplit for the right), winbar labels, hunk count in the result.
+  split (botright vsplit for the left so the user's buffer is never replaced,
+  rightbelow vsplit for the right), winbar labels, hunk count in the result. It
+  raises when the second window cannot open.
   Its windows carry `w:straps_view = "diff"`; a later call reuses them.
 - `show_buffer {content, filetype?, title?, split?}` — a filetype'd scratch
   split (`straps://buffer/<title>`) for generated/extracted content. Its window
@@ -4136,20 +4306,24 @@ Apply agent edits THROUGH the file's buffer so they enter its native undo tree
   `tests/file_save_spec.lua`.
 - write_file requires a string `content` and edit_file a string `new_string`.
 - edit_file: exact-match on the buffer's current lines (not a fresh disk read),
-  replace via set_text, write. Same 0/1/replace_all error semantics as today.
+  replace via set_text, write. Zero matches is an error, and so is more than
+  one match without `replace_all`.
 - write_file: mkdir parents, set all lines (undoable single step), write.
 - patch_file: validate non-overlapping line ranges and optional
   `expected_old_text`, apply hunks bottom-up with `nvim_buf_set_lines` as one
   undoable patch, write.
-- hook.after_write still fires; its return still appends to the result.
+- hook.after_write fires after the write; its return appends to the result.
 - Already-open buffer with unsaved user changes: the edit stacks on top and the
-  write persists the buffer — document this (the agent is editing the live
-  buffer, which is the point). A modified user buffer is matched against as-is.
+  write persists the buffer (the agent edits the live buffer). A modified
+  user buffer is matched against as-is.
 - Result string notes it's undoable (e.g. "wrote foo.lua (undo with u in the
   buffer)").
-- Tests: after edit_file, the buffer changedtick rose, an in-buffer `:undo`
-  restores the prior content, disk matches the buffer, and a not-yet-open file
-  is created + loaded + undoable.
+- Tests: `tests/edit_undo_spec.lua` checks that a `write_file` to a
+  not-yet-open path creates and loads the file and that its result names the
+  undo, and that after `edit_file` the buffer changedtick rose, disk matches the
+  buffer, and an in-buffer `:undo` restores the prior content.
+
+#### Concurrent-editor detection
 
 Concurrent-editor detection (fn.reconcile_buf, fn.check_writer, fn.mark_seen —
 layers/files.lua; call sites in write_file/edit_file/patch_file/read_file,
@@ -4208,8 +4382,10 @@ overwrite. Two topologies, no new files on disk:
   validation and everything up to the first change run without yielding.
 - Tests: `tests/reconcile_spec.lua`.
 
-Multiplayer AWARENESS (fn.peer_agents, tool.agents, hook.on_run_start,
-skill.multiplayer — layers/agents.lua, prose in provider.lua): detection above tells an
+#### Multiplayer awareness
+
+The entries are fn.peer_agents, tool.agents, hook.on_run_start and
+skill.multiplayer, in layers/agents.lua with prose in provider.lua. Detection above tells an
 agent about a neighbour at the moment they collide; this tells it they exist
 before that. Same-instance only, for the same reason — a session in another
 Neovim shares no buffer state to read.
@@ -4225,13 +4401,13 @@ Neovim shares no buffer state to read.
   Running peers sort first. Every `vim.b` read is pcall-wrapped (it throws on an
   invalid buffer) and the fn tolerates a dead caller.
 - `tool.agents` formats that for the agent, plus the cross-instance caveat and
-  a pointer to `skill.multiplayer`. Read-only: in `fn.readonly_policy`'s
-  allowlist (hence auto-allowed and permitted to readonly children) and in the
-  loop's `PARALLEL_READONLY` set. Defined last of the TOOLS in the dispatcher's
-  registration order (layers/agents.lua; the hooks and fns follow it) — tool seq
-  order is append-only for
-  cache stability.
-- `hook.on_run_start` stops being a no-op: with peers RUNNING it appends one
+  a pointer to `skill.multiplayer`. Read-only: the entry declares
+  `capability = "read"` (hence auto-allowed and permitted to readonly
+  children), and it is in the loop's `PARALLEL_READONLY` set. It is the first
+  tool `agents.register_tools` defines (layers/agents.lua); `tool.models`,
+  `tool.send_message`, `tool.watch_agent` and `tool.unwatch_agent` follow it —
+  tool seq order is append-only for cache stability.
+- `hook.on_run_start`: with peers RUNNING it appends one
   user block naming them. Four guards, each a test: a spawned session whose grants are `spawn:gated` alone
   (`readonly=true` or `allow={}`) → nothing, because it cannot write the buffers it shares; no running peer → no
   multiplayer notice at all (this hook adds nothing to a solo transcript); the
@@ -4246,12 +4422,15 @@ Neovim shares no buffer state to read.
   single-occupancy, and hand off with `tool.send_message` rather than racing.
 - Tests: `tests/multiplayer_spec.lua`.
 
-Agent MESSAGING (`tool.send_message`, `state.notice_of`, `state.agent_message`
-— layers/agents.lua, state.lua, render in ui.lua): the API has no third role,
+#### Agent messaging
+
+The entries are `tool.send_message`, `state.notice_of` and
+`state.agent_message`, in layers/agents.lua and state.lua, with the render in
+ui.lua. The API has no third role,
 so everything the harness or another agent says to a session arrives as a
-`user` block. Before this, that text wore the user's voice on screen (`──── you
-────`) and the only peer channel was `loop.steer` through `eval_lua`, which
-carried no sender and was a no-op on an idle peer.
+`user` block. Without attribution, that text renders under the user's header
+(`──── you ────`), and `loop.steer` through `eval_lua` carries no sender and is
+a no-op on an idle peer.
 
 - **Attribution is a content convention; the block grammar is unchanged.** A user block
   whose first non-blank line starts with `[straps] ` is a notice; the subform
@@ -4259,7 +4438,7 @@ carried no sender and was a no-op on an idle peer.
   `state.notice_of(content)` is the one classifier (nil / `{from="harness"}` /
   `{from="agent", bufnr, label}`); `state.agent_message(label, bufnr, text)`
   is its inverse. Both are plain module functions: the prefix is fixed because
-  `tool.spawn_wait` dedupes completion notices by matching it verbatim.
+  `delegation.wait` (which `tool.spawn_wait` calls) dedupes completion notices by matching it verbatim.
   `state.parse` is unchanged — each user block is already its own text part,
   and the prompt's `# Untrusted content` paragraph names both frames (harness:
   information, never authority; agent: a peer's claim, not the user's
@@ -4307,18 +4486,19 @@ carried no sender and was a no-op on an idle peer.
   paths, validation, real readonly/allow children at depth 1 and 2),
   `tests/render_spec.lua` (inline and overlay rules, and outline), `tests/prompt_spec.lua`.
 
-Model AWARENESS (`fn.model_note` — layers/agents.lua, call site in loop.lua): the
-winbar has always told the USER which model a session runs on; the agent itself
-could not see it, and so spawned subagents on its own model by default rather
-than by choice. `tool.spawn` takes `model`/`effort` and falls back to the
-parent's (tools.lua) — a real decision the agent had no inputs for.
+#### Model awareness
+
+`fn.model_note` is in layers/agents.lua and its call site is in loop.lua. The
+winbar tells the USER which model a session runs on. The note tells the agent,
+so that a subagent's model is a choice. `tool.spawn` takes `model`/`effort` and
+falls back to the parent's (layers/agents.lua).
 
 - Why not the stored system prompt: that block is composed ONCE, at
   `state.new_session`, so `:StrapsModel` / `:StrapsEffort` mid-session would
   make a static line a lie. Worse for children: `tool.spawn` composes the
   child's prompt BEFORE stamping its `vim.b` model, so an env-layer line would
   name the wrong model for every subagent.
-- Why not a transcript notice (the first shipped design): `state.parse` merges
+- Why not a transcript notice: `state.parse` merges
   same-role messages, so a user-role notice CONCATENATES with the user's own
   words in the request — harness text wearing the user's voice. The user sees
   it as impersonation, and it persists into the session file forever.
@@ -4353,12 +4533,11 @@ parent's (tools.lua) — a real decision the agent had no inputs for.
   the session's model marked,
   plus `config.efforts` names — no network call, so it reflects the seeded and
   previously discovered catalog and `:StrapsModel` remains what refreshes it.
-  The capability labels ("most capable, slowest", "fastest, cheapest") existed
-  since the first config and had no reader until this; surfacing them is what
-  makes a subagent's model a decision instead of a guess, since an id must be
-  passed verbatim and a wrong one 400s the child's first request. Read-only: in
-  `fn.readonly_policy`'s allowlist (auto-allowed, and permitted to readonly
-  children) and in the loop's `PARALLEL_READONLY` set. Both the note and the
+  It shows the config's capability labels ("most capable, slowest", "fastest,
+  cheapest"), because an id must be passed verbatim and a wrong one 400s the
+  child's first request. Read-only: the entry declares `capability = "read"`
+  (auto-allowed, and permitted to readonly children), and it is in the loop's
+  `PARALLEL_READONLY` set. Both the note and the
   prompt's `# Subagents` bullet point at it, as the multiplayer notice points at
   `tool.agents`.
 - Tests: `tests/model_note_spec.lua`.
@@ -4442,13 +4621,19 @@ skip a buffer whose name matches or whose `buftype` is not empty.
   bulk_replace and pipeline load sites. The LSP workspace-edit, locations_do and fanout
   sites have no quiet-load test.
 
-### 3. Quickfix + cdo (tools.lua grep + diagnostics + new bulk_replace)
+### 3. Findings lists (grep and bulk_replace in layers/search.lua, diagnostics in editor.lua, run_quickfix in layers/exec.lua)
 
-- `grep`: after searching, ALSO populate the quickfix list — parse rg/grep
-  `file:line:col:text` (or `file:line:text`) into `setqflist` entries with a
-  title (`straps: grep <pattern>`), and still return the text summary. Results
-  become `:cnext`/`:cprev` navigable; `hook.on_progress`-independent.
-- `diagnostics`: add `{ quickfix = true }` → also `vim.diagnostic.setqflist`.
+`grep`, `diagnostics` and `run_quickfix` write the session's findings list
+through `findings.set_locations`, and `bulk_replace` reads it through
+`findings.locations_do`. "Per-session findings-list isolation" below
+describes the store.
+
+- `grep`: after searching, it parses rg/grep `file:line:text` (or
+  `file:line:col:text`) into findings entries with the title
+  `straps: grep <pattern>`, and returns the text summary. The user steps
+  through the results with `:lnext`/`:lprev` when the session has a window.
+- `diagnostics` with `{ quickfix = true }` also writes the diagnostics to the
+  findings list.
 - `bulk_replace {pattern, replacement, flags?}` — write tool. Runs a guarded
   substitute on the line of every entry in the CURRENT findings list (the set
   grep just made) through `findings.locations_do`, so it's a native multi-file
@@ -4476,21 +4661,25 @@ skip a buffer whose name matches or whose `buftype` is not empty.
   without substituting) are rejected. Return the count of files changed.
   Gated by hook.confirm (it writes). Optional `{ dry_run = true }` → report
   targets without editing.
-- Tests: grep populates a non-empty quickfix list with correct file/lnum;
-  bulk_replace over a seeded qf list edits the files (undoably) and reports the
-  count; empty-qf and dry_run paths. `tests/bulk_replace_guard_spec.lua` covers the
-  refused patterns and replacements and the search-register restore;
-  `tests/quickfix_spec.lua` covers refused flags.
+- Tests: `tests/quickfix_spec.lua` covers grep filling the findings list,
+  bulk_replace over a seeded list, the empty-list and dry_run paths and the
+  refused flags. `tests/bulk_replace_guard_spec.lua` covers the
+  refused patterns and replacements and the search-register restore.
+
+#### `run_quickfix`
+
 - `run_quickfix {command, errorformat?, title?, timeout_ms?, open?}` — run a
-  build/test/lint command and parse its output into the quickfix list through
+  build/test/lint command and parse its output through
   Vim's NATIVE errorformat (`getqflist({lines, efm})` — the efm given, else the
-  global 'errorformat'), keeping only `valid==1` entries, then `botright
-  copen`. The command runs in Neovim's global working directory; a first line
+  global 'errorformat'), keeping only `valid==1` entries. It writes them to the
+  session's findings list through `findings.set_locations` and, when the list has entries,
+  opens the list window unless `open = false`. The command runs in Neovim's global working directory; a first line
   naming that directory and a `%D` entry ahead of the errorformat make relative
   paths to existing files resolve there, not in the current window's directory.
   A run killed by its timeout or by a signal ends the exit-code line with a
-  "(killed ...)" note. A failing build lands as `:cnext`/`:cprev` navigable file:line entries
-  instead of a wall of transcript text; the result the agent sees is a COMPACT
+  "(killed ...)" note. A failing build's errors become file:line entries. The user steps them with `:lnext`/`:lprev` when the
+  session has a window; a windowless session keeps them in its private store, and a call without a session buffer or window uses
+  the quickfix list (`:cnext`/`:cprev`). The entries replace a long block of transcript text; the result the agent sees is a COMPACT
   summary (exit code + parsed `file:line:col: message`, capped at 100), far
   smaller than raw output. A clean run empties the list (a passing build clears
   a prior failure). Both stdout and stderr are fed to the parser (compilers use
@@ -4500,11 +4689,14 @@ skip a buffer whose name matches or whose `buftype` is not empty.
   parsing + open, clean-run clears, prose-hint, stderr capture, open=false,
   empty-command error, the summary cap keeping the full list, the signal and
   timeout notes, and relative paths under a tab-local directory.
+
+#### `capture` and `pipe`
+
 - `capture {command|buffer|tool+args, name?, timeout_ms?, allow_failure?, release?}` and
   `pipe {from|buffer|command, command?, to, field?, args?, timeout_ms?}` —
   `lua/straps/pipeline.lua`, registered by `lua/straps/layers/pipeline.lua` after the
   layer skeleton pass so the earlier registry order is unchanged. capture keeps one
-  source's bytes in a per-session store (keyed by the session bufnr, dropped on
+  source's bytes in a per-session store (`handles.lua`, keyed by the session bufnr, dropped on
   BufUnload/BufWipeout/BufDelete) and returns a receipt of handle, exit code and byte
   counts; pipe feeds a handle, a buffer snapshot or command output, optionally through
   a stdin transform, into the named tool. Both are `read` in fn.capability because
@@ -4524,7 +4716,7 @@ skip a buffer whose name matches or whose `buftype` is not empty.
   hook.after_tool does not run on pipeline stages, so presentation hooks cannot
   change captured bytes. A destination or tool source must be offered to the
   session as fn.build_tools offers it (rules duplicated in pipeline's `advertised`): straps_tool_filter, the spawn depth and gating
-  rules, ask_user hidden from subagents, and the tools `registry.child_can_call` refuses a gated child. Because pipeline runs its own process
+  rules, and the tools `registry.child_can_call` refuses a gated child. Because pipeline runs its own process
   and buffer reader, command and buffer refuse unless the session resolves the
   default tool.bash and tool.read_file, and their after-guards see raw stdout,
   stderr and content rather than the direct tools' formatted results. A refused
@@ -4536,15 +4728,108 @@ skip a buffer whose name matches or whose `buftype` is not empty.
   annotations ignored; an empty JSON object is an object only when decoded from
   `{}`); any other keyword or a malformed schema refuses. A destination's refusal
   text, error and result go to an ephemeral `pipe:N` handle (one kept at a time,
-  replaced only after the replacement fits the limits) rather than the receipt, so
+  replaced only after the replacement fits the limits; tee's destination results and the
+  failure diagnostics of capture, tee and peek use the same handle) rather than the receipt, so
   the source bytes never enter the transcript unless the destination itself writes
   them somewhere. The review split that shows clipped input is an unnamed scratch
-  buffer, so other sessions cannot open it by name. Tests in `tests/capture_pipe_spec.lua`.
+  buffer, so other sessions cannot open it by name. A call reserves its quota before its
+  source runs (`handles.reserve`) and returns it when the source ends. `ctx.on_cancel` also
+  returns the quota and closes the review split, because a call inside `ctx.run_parallel`
+  never resumes after a cancel. Tests in `tests/capture_pipe_spec.lua`.
+
+  `handles {}` (`handles.lua`) lists the session's handles without their data: id, bytes per
+  stream, whether it is the ephemeral `pipe:N`, and `source`, which each `publish` call sets
+  to the first 200 bytes of the command, to the buffer path, or to the tool that made the data.
+  A failure diagnostic gets `<pipeline tool> diagnostics`, tee's results get
+  `tee destination results`, and a diff gets `diff <a> <b>`.
+  It can therefore show the start of a command that an excision or a compaction removed from
+  the transcript. It is `read`, and no pipeline tool accepts it as a source or destination.
+  Tests in `tests/handles_spec.lua`.
 
   Lua tools that need the exit status and both streams call `pipeline.observe_command(input, ctx)`.
   It uses the same command stage without stdin or a capture handle. A normal nonzero exit returns
   both streams after guards. A signal raises an error even when the process reports exit code zero.
   The capture byte limit applies before and after guards.
+  An optional third argument `on_confirm` is a function that Straps calls with `true` right
+  before the confirmation step for the command and with `false` right after it, before the
+  `hook.before_tool` hooks. Straps ignores its return values. Straps makes neither call when
+  the command is refused before that step. When `hook.confirm` raises, Straps makes the `false`
+  call, drops an error that this call raises, and refuses the command with the error of
+  `hook.confirm`. No `false` call follows when the `true` call raises. An error that
+  `on_confirm` raises refuses the command, except the dropped error of that `false` call.
+  `pipeline.observe_command_on_confirm` is `true` where these calls exist.
+
+#### `tee` and `peek`
+
+- `tee {from|buffer|command|tool+args, command?, to?, show?, name?, timeout_ms?}` returns
+  the data and copies it to the destinations in `to`. `peek {from|buffer|command|tool+args,
+  command?, head?, tail?, lines?, match?, name?, timeout_ms?}` returns selected lines. Both
+  live in `pipeline.lua`, use capture's store and pipe's stages, and are `read` in
+  fn.capability for the same reason. `release`, given alone, frees handles as in capture.
+- Order: static checks of every parameter, including the `from` lookup; then conversion of
+  a `pipe:N` source; then the source. A refusal in the static checks changes nothing.
+- Conversion: tee outputs and failure diagnostics evict `pipe:N`. tee always, and peek with
+  `command`, therefore moves a `pipe:N` source with all its streams to a new id that is not
+  ephemeral. The move takes no bytes and no slot. The result or the error names the id as
+  the source.
+- `tool` is refused with `command`, because `produce` returns from its tool branch before
+  it reads `command`. bash is refused as a source because its refusals and nonzero exits
+  are only text there. capture, pipe, tee and peek refuse context_retrieve, ask_user and
+  ask_app as a source and as a destination (`direct_only`). The loop marks context_retrieve's
+  text and releases its protection only for a direct call. transcript_excise, compaction and
+  rollover recognize a user's answer by the name of the tool that returned it, so an answer
+  read from a handle would lose their protection.
+- A nonzero exit and a signal do not stop the call. Overflow, a refusal, a withheld result
+  and a cancellation before the source finishes deliver and keep nothing. A later
+  cancellation skips the remaining destinations.
+- On a timeout, both streams pass the after guards of `bash`, and the call then keeps and
+  returns them with `timed_out = true` and without `exit` or `signal`, because a command that
+  traps SIGTERM can exit 0 after its timeout. No destination runs, because the data can be
+  cut anywhere. tee and peek ask `produce` for this with `partial`; capture, pipe and
+  `observe_command` raise an error on a timeout. A shell loop in `tee` is the way to wait for
+  a condition: a tool that repeated the command itself would have to detect a changed
+  directory, revoked grants and guard decisions between runs.
+- tee publishes the handle before any destination runs. When the publish fails, `handle` is null,
+  `unkept` gives the reason, and destinations still run. With `show=false` the data is then
+  lost unless a destination received it.
+- Destinations run in order, each through its own gate. A string is a path for
+  `write_file`. Input is built and validated against the schema resolved at that moment,
+  because an earlier destination can redefine a later one. Each runs under its own
+  `pcall`; a failure is an entry with `delivered = false`. Results and refusal details go
+  to one `pipe:N` handle with streams `1`, `2`, ... in list order; when it cannot be kept,
+  `outputs_unkept` gives the reason.
+- tee clips its text to `max_tool_result_bytes` minus `excerpt.diagnostics_reserve`, and to
+  at least half the limit, because the loop appends deferred diagnostics and then
+  keeps only the start of an oversized result. The start and the end of the data remain.
+- peek scans each stream with `string.find`, and stderr a second time when the selected
+  stdout text takes at most half the budget.
+  It retains only lines that fit the same budget: a list from the start and a ring for the
+  end. It formats retained lines only. It keeps the
+  data under a handle except for a `buffer` without `command`, which can be read again.
+- `hook.after_tool` runs for the outer tee or peek, never under the source tool's name, so
+  a hook that redacts one tool's output does not see it here. Redaction belongs in a guard.
+  Tests in `tests/tee_peek_spec.lua`.
+
+#### `diff`
+
+- `diff {a, b, context?, name?}` compares two handles or `{buffer = path}` operands and
+  returns a JSON line and the unified diff from a to b, clipped as tee output is. The whole
+  diff is kept under a `diff:N` handle. It lives in `pipeline.lua` and is `read`, because a
+  buffer passes the gate and the after guards of `read_file` through `produce`.
+- Operands are held as strings, so the eviction of a `pipe:N` during the call changes nothing.
+  Equal data returns `identical = true` without a worker or a handle, also at the handle
+  limit; the size limits still apply.
+- The diff runs in a `vim.uv.new_work` thread. On the main thread, two 16 MiB inputs with every
+  line changed blocked Neovim for 24 s. The worker also counts the lines and hunks.
+- `limits.diff_bytes` (4 MiB) and `limits.diff_lines` (200000) apply to each operand. The line
+  limit exists because two 4 MiB inputs of 2.8 million short lines did not finish in 25 s.
+- A worker cannot be stopped, and waiting workers delay libuv file operations. One therefore
+  runs at a time per Neovim, and a second diff is refused. A cancelled call returns at once and
+  drops the result; the refusal lasts until the abandoned worker ends. Quitting Neovim waits
+  for a running worker.
+- The handle slot is checked and quota reserved before the worker starts. A diff that does not
+  fit is still returned, with `handle` null and the reason in `unkept`. Tests in
+  `tests/diff_spec.lua`.
 
 #### Per-session findings-list isolation (quickfix is global!)
 
@@ -4561,7 +4846,7 @@ window-local lists never replace the stored findings. Callers without a
 session use the global quickfix list, except a supplied displayed non-session
 buffer retains its window-local list for compatibility.
 Opening a list window (`lopen`/`copen`) restores the previously current
-window. `locations_do` no longer runs `:ldo`/`:cdo`: it marks each entry's
+window. `locations_do` does not run `:ldo`/`:cdo`: it marks each entry's
 line with an extmark and runs `<line><body>` inside `nvim_buf_call` with
 `keepjumps keeppatterns`, restoring each window view, so no window changes
 buffer and the jumplist and search register stay unchanged. Shared helpers
@@ -4613,11 +4898,99 @@ undo restoring both replacements in one buffer. `bulk_replace` rejects `c`,
 `n`, and `&` flags, including after an earlier substitute seeded inherited
 flags. `grep` takes `open` (default false).
 
+## Decision records
+
+This section holds ideas the project shelved or rejected, with the reasons, and the delivered parts of entries that
+remain in ROADMAP.md.
+
+### Delivered from "Forkable minds" (ROADMAP.md)
+
+`tool.transcript_excise` (lua/straps/layers/session.lua, tests/excise_spec.lua) delivers the reclaim part of the entry.
+An agent excises a named dead end from its own transcript, or a parent excises one from a child's transcript. Each
+excised block keeps a visible receipt, and the tool refuses the system block and the turn in flight. The tool does not
+fork: the transcript keeps one timeline, and the buffer's undo tree (`undo_edit`) reverses an excision.
+
+straps-divergent delivers the fork as a new session: its `fork` tool and `:StrapsFork` start a session whose transcript
+copies the source session's.
+
+### Shelved: offer_command, agent-written Ex commands with live preview
+
+The author prototyped this design, reviewed it four times and shelved it on 2026-12-25 because the
+change it handles is rare. It extends ROADMAP.md's "the macro as the artifact" entry with
+arguments the user controls. When one change repeats at several places and
+holds a choice for the user, the agent writes a Lua transform with named
+parameters and offers it as an Ex command:
+
+    :WrapRetry attempts=5 backoff=fixed
+
+Every visible site changes as the user types (`preview` in
+`nvim_create_user_command`). Enter saves each file as one undo block and
+returns the chosen values to the agent. Esc keeps the offer open and `!`
+declines it.
+
+**Why shelved.** A count over 3,564 saved sessions (2026-07-18 to 2026-12-25,
+8,425 `edit_file` calls) found 77 cases where one request led to edits at 3 or
+more places that added the same words. 44 of them kept the line count, which
+the design requires. Those hold 202 edits, 2.4% of the total. The count does
+not show how many held a choice for the user. It leaves out `patch_file` and
+sites whose added words differ. No one measured whether a model writes correct transforms.
+
+**What the prototype showed:**
+- The wait, preview, apply, decline and stop cycle works in the real loop with
+  a scripted provider. The preview callback took 16 to 22 ms for 12,200 lines
+  in 3 files.
+- `preview` restores only buffers shown in the current tab. Editing any other
+  buffer inside it leaves the change behind after Esc.
+- `'inccommand'` set in `CmdlineEnter` is restored by Neovim. Setting it while
+  a preview is active raises E474.
+- Files that change while the offer waits caused defects in every review
+  round. End the offer when any listed file differs from what the agent read.
+- Straps must not record text the agent filled into the command line as the
+  user's words.
+
+**Open defect.** If another agent writes a file inside the offer's own save and
+a formatter then runs, that agent can overwrite the applied change without a
+refusal. Stamping session 0 as the last writer fixed it in a probe.
+
+**Revisit if** edits with a real choice at 3 or more places become common.
+Count them again first, then measure transform accuracy on past edits. The
+module was about 600 lines, plus edits in core, straps-classifier,
+straps-eyecandy and straps-divergent.
+
+### Rejected: quit guard for running agents
+
+The author considered this guard and dropped it. A QuitPre/ExitPre hook can veto only a `:qa` without `!`
+(by modifying a buffer, or by raising an error in the handler; both verified). `:qa!`,
+`kill -9` and crashes skip the hook, so the guard protects no run in those cases.
+Persistence protects the conversation: the session buffer
+is file-backed and `state.persist` writes it at every block boundary
+(state.append / ensure_trailing_user), so an abrupt exit loses at most the
+assistant text streamed since the last block.
+`:checkhealth straps` reports runs in flight.
+
+## Measurement records
+
+Each record gives a measurement that a passage above cites, with its date where the source recorded one. A record
+describes the system on its date and makes no claim about the present.
+
+- **gzip request bodies** (`fn.provider_anthropic`; measurement date not recorded; the text entered the repository on
+  2026-10-04, commit `cdbe67d`). On live sessions, request bodies of 350-546KB of JSON compressed to 115-145KB.
+- **Codex catalog and `client_version`** (measurement date not recorded; the text entered the repository on 2026-11-04,
+  commit `62bdb0b`). At `client_version` `0.99.0` the catalog held only the hidden `codex-auto-review`, so every listing
+  fell back to `oauth.CODEX_MODELS`.
+- **Codex catalog cutoffs** (2026-11-04). gpt-6.1-sol and gpt-6.1-terra reported `minimal_client_version` `0.153.0` and
+  first appeared at `0.159.0`; gpt-6-sol and gpt-6-luna reported and appeared at `0.155.0`.
+- **Codex catalog at `1.180.0`** (2026-12-14). An authenticated catalog request returned HTTP 200 and visible
+  gpt-6.3-astra, gpt-6.2-sol and gpt-6.2-astra entries. The request did not verify inference support and did not
+  identify a published Codex release.
+- **Reasoning level `none`** (measurement date not recorded; the text entered the repository on 2026-11-04, commit
+  `62bdb0b`). No catalog entry listed `none`. gpt-6.1-sol rejected `none` with HTTP 400; the error named `low` through
+  `max` and omitted the `ultra` that the catalog lists for that model.
+
 ## Style
 
-- Plain Lua, no OO ceremony. Small functions. LuaJIT-safe (no goto needed,
-  5.1 stdlib + vim.*). Every module header: 2-4 comment lines saying what it
-  owns. Keep total core (registry+state+loop) under ~600 lines if possible.
-  `vim.json.encode/decode` everywhere; never build JSON by string concat.
+- Plain Lua, no OO ceremony. Small functions. LuaJIT-safe (5.1 stdlib +
+  vim.*). `vim.json.encode/decode` everywhere; never build JSON by string
+  concat.
 - All buffer mutations from async contexts must go through `vim.schedule` /
   scheduled awaits. Buffers may be mutated only on the main loop.

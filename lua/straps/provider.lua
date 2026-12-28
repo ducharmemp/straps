@@ -1437,7 +1437,7 @@ return function(req, ctx, image)
 
   local base_url, url_err = require("straps.provider").base_url("openai", config)
   if not base_url then error("straps provider (openai): " .. url_err, 0) end
-  local api_key, key_source, account_id = registry.call(require("straps.provider").provider_slot("openai").key_fn,
+  local api_key, key_source, account_id, login = registry.call(require("straps.provider").provider_slot("openai").key_fn,
     { ctx = ctx, base_url = base_url, refresh = not image })
   if ctx.cancelled() or (api_key == nil and key_source == "cancelled") then
     return { content = {}, stop_reason = "cancelled", complete = false }
@@ -1617,15 +1617,15 @@ return function(req, ctx, image)
   local calibration = not image and require("straps.context_management").enabled(ctx and ctx.bufnr)
     and not (ctx and ctx.context_isolated) and require("straps.context_calibration") or nil
   local function calibration_identity()
-    return calibration and calibration.identity(prepared, request_url, account_id or api_key)
+    return calibration and calibration.identity(prepared, request_url, account_id or login or api_key)
   end
   prepared.calibration_identity = calibration_identity()
   local function route_identity()
-    return vim.fn.sha256(vim.json.encode({ request_url, account_id or api_key, key_source }))
+    return vim.fn.sha256(vim.json.encode({ request_url, account_id or login or api_key, key_source }))
   end
   prepared.route_identity = route_identity()
   local function replay_route()
-    local auth = require("straps.provider").auth_headers("openai", api_key)
+    local auth = login or require("straps.provider").auth_headers("openai", api_key)
     return { provider = "openai", model = body.model, endpoint = request_url, source = key_source,
       instructions = vim.fn.sha256(vim.json.encode(body.instructions)),
       credential = vim.fn.sha256(vim.json.encode({ auth, extra_headers, account_id })) }
@@ -1987,6 +1987,7 @@ return function(req, ctx, image)
         error("straps provider (" .. label .. "): HTTP 401 and " .. (redact and "refresh failed" or tostring(rerr)), 0)
       end
       api_key = cred.access
+      login = login and require("straps.oauth").login_identity(cred)
       if codex then
         account_id = cred.account_id
         for i = 1, #extra_headers - 1 do
@@ -2341,7 +2342,7 @@ return function(opts)
         .. " to store an API key (it replaces the ChatGPT login and wins over $OPENAI_API_KEY).", 0)
     end
     if opts.refresh == false or oauth.now_ms() + oauth.REFRESH_WINDOW_MS < (tonumber(cred.expires) or 0) then
-      return cred.access, "oauth"
+      return cred.access, "oauth", nil, oauth.login_identity(cred)
     end
     local ctx = opts.ctx
     local got, err
@@ -2361,7 +2362,7 @@ return function(opts)
       end
     end
     if not got then error("straps: " .. tostring(err), 0) end
-    return got.access, "oauth"
+    return got.access, "oauth", nil, oauth.login_identity(got)
   end
 
   local codex = registry.get("fn.openai_codex_credential") and registry.call("fn.openai_codex_credential") or nil
@@ -2381,7 +2382,7 @@ return function(opts)
         .. " to store an API key (it replaces the Codex login and wins over $OPENAI_API_KEY).", 0)
     end
     if opts.refresh == false or oauth.now_ms() + oauth.REFRESH_WINDOW_MS < (tonumber(codex.expires) or 0) then
-      return codex.access, "codex", codex.account_id
+      return codex.access, "codex", codex.account_id, oauth.login_identity(codex)
     end
     local ctx = opts.ctx
     local got, err
@@ -2401,7 +2402,7 @@ return function(opts)
       end
     end
     if not got then error("straps: " .. tostring(err), 0) end
-    return got.access, "codex", got.account_id
+    return got.access, "codex", got.account_id, oauth.login_identity(got)
   end
 
   local key, path = registry.call("fn.api_key_store", "openai")
@@ -2663,6 +2664,7 @@ return function(opts, done)
       local ok, err = pcall(function()
         if not token then return finish("ChatGPT token refresh failed: " .. tostring(perr) .. relogin) end
         local fresh = oauth.credential_from_token(token, cred.client_id, false)
+        fresh.login = oauth.login_identity(cred)
         if not registry.call("fn.openai_oauth_credential") then
           return finish("logged out of ChatGPT" .. relogin)
         end
@@ -2955,6 +2957,7 @@ return function(opts, done)
       local ok, err = pcall(function()
         if not token then return finish("Codex token refresh failed: " .. tostring(perr) .. relogin) end
         local fresh = oauth.codex_credential_from_token(token)
+        fresh.login = oauth.login_identity(cred)
         if not registry.call("fn.openai_codex_credential") then
           return finish("logged out of Codex" .. relogin)
         end
@@ -3401,6 +3404,15 @@ your tool calls and streamed text live as you work.
   file, .straps.lua or a SKILL.md. A pipe receipt with delivered=true
   means the tool raised no error; check its effect (read the file it
   wrote, run the test) before you rely on it.
+- When you need to read a command's output and also keep it or write it
+  to a file, use tee. To read part of a handle, or part of a long
+  command output or tool result, use peek. Neither replaces read_file or
+  grep for files. Tee delivers before you see the data, so the rule on
+  output you have not read applies to its destinations, file paths
+  included.
+- To wait for a condition, run a loop through tee with a timeout_ms, such
+  as until make check; do sleep 5; done. When the time runs out, tee
+  returns the output so far with timed_out=true.
 - When you are looking for one specific, named thing, prefer the
   editor-native tools over broad search: workspace_symbols finds a symbol
   project-wide by name, symbols outlines a file, read_symbol returns one
@@ -4511,7 +4523,7 @@ function M.register()
     define({
       name = "fn.openai_api_key",
       kind = "fn",
-      doc = "(opts?) -> key, source, account_id?. The OpenAI key: a stored ChatGPT login (:StrapsLogin openai) wins and is refreshed; else a stored Codex login (:StrapsLogin openai codex), refreshed, with its ChatGPT account id; else fn.api_key_store('openai') (:StrapsLogin openai key), then $OPENAI_API_KEY. source is oauth/codex/stored/env; nil, \"cancelled\" when opts.ctx is cancelled during a refresh. Either login raises when the base URL is not https://api.openai.com.",
+      doc = "(opts?) -> key, source, account_id?, login?. The OpenAI key: a stored ChatGPT login (:StrapsLogin openai) wins and is refreshed; else a stored Codex login (:StrapsLogin openai codex), refreshed, with its ChatGPT account id; else fn.api_key_store('openai') (:StrapsLogin openai key), then $OPENAI_API_KEY. source is oauth/codex/stored/env; login identifies either login and stays the same when its token refreshes; nil, \"cancelled\" when opts.ctx is cancelled during a refresh. Either login raises when the base URL is not https://api.openai.com.",
       source = OPENAI_API_KEY_SRC,
     })
     define({
@@ -4559,7 +4571,7 @@ function M.register()
     define({
       name = "fn.openai_codex_credential",
       kind = "fn",
-      doc = "Read (no arg), write (table) or delete (false) the Codex login { access, refresh, expires, account_id } at $XDG_CONFIG_HOME/straps/openai_codex.json (mode 600).",
+      doc = "Read (no arg), write (table) or delete (false) the Codex login { access, refresh, expires, account_id, login? } at $XDG_CONFIG_HOME/straps/openai_codex.json (mode 600).",
       source = OPENAI_CODEX_CREDENTIAL_SRC,
     })
     define({

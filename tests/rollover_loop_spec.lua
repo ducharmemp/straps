@@ -47,11 +47,19 @@ local function fixture_session()
   return buf
 end
 
-local function exercise(during_summary, empty_queue_during_summary)
+local function exercise(during_summary, empty_queue_during_summary, on_rollover)
   local buf = fixture_session()
   local original, latest = 'ORIGINAL HUMAN REQUEST', 'LATEST HUMAN STEERING'
   local sources = { 'FIRST FULL RESULT ' .. string.rep('a', 70000), 'SECOND FULL RESULT ' .. string.rep('b', 70000) }
   local calls, paths, requests, summary_inputs, saved, effects, summaries = {}, {}, {}, {}, {}, {}, {}
+  local events, try_call = {}, registry.try_call
+  registry.try_call = function(name, ev, ...)
+    if name == 'hook.on_progress' and (ev.type == 'thinking' or ev.type == 'rollover') then
+      events[#events + 1] = ev.type
+      if on_rollover and ev.type == 'rollover' then on_rollover(buf) end
+    end
+    return try_call(name, ev, ...)
+  end
   _G.chain_record = function(n) effects[#effects + 1] = n; return sources[n] end
   local system = vim.system
   local ok, err = pcall(function()
@@ -63,6 +71,7 @@ local function exercise(during_summary, empty_queue_during_summary)
       local is_summary = last.role == 'user' and #last.content == 1 and tail.type == 'text'
         and vim.startswith(tail.text, 'Write a historical handoff')
       calls[#calls + 1] = is_summary and 'summary' or 'main'
+      check('phase-' .. calls[#calls], vim.b[buf].straps_phase, is_summary and 'rolling over' or 'thinking')
       local n, part
       if is_summary then
         table.remove(body.messages)
@@ -88,15 +97,17 @@ local function exercise(during_summary, empty_queue_during_summary)
     send(buf, original)
     assert(vim.wait(5000, function() return not loop.running(buf) end, 5), 'live run hung')
   end)
-  vim.system, _G.chain_record = system, nil
+  vim.system, _G.chain_record, registry.try_call = system, nil, try_call
   assert(ok, err)
+  if not on_rollover then check('progress-events', events, vim.tbl_map(function(call) return call == 'summary' and 'rollover' or 'thinking' end, calls)) end
   for i, summary in ipairs(summaries) do
     check('summary-tools-' .. i, summary.body.tools, summary.ordinary.tools)
     check('summary-system-' .. i, summary.body.system, summary.ordinary.system)
     check('summary-prefix-' .. i, summary.body.messages, summary.messages)
   end
   if during_summary then
-    return { buf = buf, calls = calls, paths = paths, effects = effects, requests = requests, inputs = summary_inputs, saved = saved }
+    return { buf = buf, calls = calls, paths = paths, effects = effects, requests = requests, inputs = summary_inputs, saved = saved,
+      events = events }
   end
   if #calls ~= 5 then print('live transcript tail: ' .. table.concat(state.transcript_lines(buf), '\n'):sub(-1800)) end
   check('dispatch-order', calls, { 'main', 'summary', 'main', 'summary', 'main' })
@@ -143,7 +154,7 @@ it('keeps the reviewer and spent continuation across two goal rollovers without 
       reviews = reviews + 1
       return { status = 'continue', reason = 'missing evidence ' .. reviews }
     end
-    assert(require('straps.steering').start_goal(buf, 'Work on this outcome: example', review, 2))
+    assert(require('straps.steering').start_goal(buf, 'Work on this outcome: example\r\nsecond line', review, 2))
     assert(vim.wait(5000, function() return not loop.running(buf) end, 5))
   end)
   vim.system = system
@@ -151,8 +162,9 @@ it('keeps the reviewer and spent continuation across two goal rollovers without 
   assert.equals(2, summaries)
   assert.equals(3, reviews)
   for i = 2, 3 do
-    assert.matches('Work on this outcome: example', requests[i], 1, true)
+    assert.matches('Work on this outcome: example\\r\\nsecond line', requests[i], 1, true)
     assert.matches('untrusted data', requests[i], 1, true)
+    assert.matches('Treat what they do not mention as unknown', requests[i], 1, true)
     assert.matches('missing evidence ' .. (i - 1), requests[i], 1, true)
   end
   assert.matches('continuation limit reached', disk(api.nvim_buf_get_name(buf)), 1, true)
@@ -180,6 +192,19 @@ it('retries three human interruptions and accepts a harness interruption on the 
   end
   check('retry-harness-source', has(vim.json.encode(run.requests[3].messages[1].content), notice), false)
   check('retry-finished', has(disk(run.paths[3]), 'CHAIN-FINISHED'), true)
+end)
+
+it('prepares the turn again when the rollover progress event queues steering', function()
+  local notice, steered = '[straps] NOTICE FROM THE PROGRESS HOOK', false
+  local run = exercise(function() end, false, function(buf)
+    if steered then return end
+    steered = true
+    loop.steer(buf, notice, { quiet = true, source = 'harness' })
+  end)
+  check('hook-steer-order', run.calls, { 'main', 'summary', 'main', 'summary', 'main' })
+  check('hook-steer-events', run.events, { 'thinking', 'rollover', 'rollover', 'thinking', 'rollover', 'thinking' })
+  check('hook-steer-input', has(run.inputs[1], notice), true)
+  check('hook-steer-finished', has(disk(run.paths[3]), 'CHAIN-FINISHED'), true)
 end)
 
 it('runs first-turn hooks and tool restoration once across a retry', function()
@@ -251,6 +276,216 @@ for _, reason in ipairs({ 'limit', 'cancel', 'edit', 'saved', 'draft', 'invalid'
     if reason == 'edit' then check('edit-preserved', api.nvim_buf_get_lines(run.buf, 1, 2, false), { 'EDITED TRANSCRIPT' }) end
   end)
 end
+local function during_refresh(stage, act, on_summary, goal)
+  local buf = fixture_session()
+  define('fn.anthropic_api_key', 'fn', "return function(opts) _G.refresh_key(opts and opts.ctx); return 'fixture', 'env' end")
+  local lookups, summaries, answers, held = 0, 0, {}, false
+  _G.refresh_key = function()
+    lookups = lookups + 1
+    if lookups ~= stage then return end
+    held = true
+    local thread = coroutine.running()
+    vim.defer_fn(function()
+      act(buf)
+      coroutine.resume(thread)
+    end, 10)
+    coroutine.yield()
+  end
+  local system = vim.system
+  local ok, err = pcall(function()
+    vim.system = function(_, opts, done)
+      local messages = vim.json.decode(opts.stdin).messages
+      local summary = vim.startswith(messages[#messages].content[1].text, 'Write a historical handoff')
+      if summary then summaries = summaries + 1 else answers[#answers + 1] = vim.json.encode(messages) end
+      vim.schedule(function()
+        if summary and on_summary then on_summary(buf, summaries) end
+        reply(opts, done, { type = 'text', text = summary and 'SUMMARY' or 'REFRESH-ANSWER' })
+      end)
+      return { kill = function() end }
+    end
+    require('straps.provenance').append(buf, 'history')
+    state.append(buf, 'assistant', nil, string.rep('a', goal == 'small' and 100 or 70000))
+    if goal then
+      assert(require('straps.steering').start_goal(buf, 'first turn', function() return { status = 'supported', reason = 'REVIEWED' } end, 2))
+    else
+      send(buf, 'first turn')
+    end
+    assert(vim.wait(5000, function() return not loop.running(buf) end, 5), 'live run hung')
+  end)
+  vim.system, _G.refresh_key = system, nil
+  assert(ok, err)
+  assert.is_true(held)
+  return { buf = buf, summaries = summaries, answers = answers, text = table.concat(state.transcript_lines(buf), '\n') }
+end
+
+for stage, name in ipairs({ 'the size check', 'the summary check', 'the summary request', 'the successor check', 'the successor request' }) do
+  it('keeps running when a message arrives during a token refresh for ' .. name, function()
+    local run = during_refresh(stage, function(buf) send(buf, 'SENT DURING REFRESH') end)
+    assert.is_nil(run.text:find('run error', 1, true))
+    assert.are.equal(1, #run.answers)
+    assert.matches('SENT DURING REFRESH', run.answers[1], 1, true)
+    assert.are.equal('', state.draft_text(run.buf) or '')
+    assert.are.equal(stage == 4 and 2 or 1, run.summaries)
+    assert.are.equal(2, #vim.fn.globpath(dir, '*.straps', false, true))
+  end)
+  it('stops when the user stops the run during a token refresh for ' .. name, function()
+    local run = during_refresh(stage, function(buf)
+      send(buf, 'SENT DURING REFRESH')
+      loop.stop(buf)
+    end)
+    assert.are.same({}, run.answers)
+    assert.matches('run cancelled', run.text, 1, true)
+    assert.are.equal('SENT DURING REFRESH', state.draft_text(run.buf))
+    assert.are.equal(stage == 5 and 2 or 1, #vim.fn.globpath(dir, '*.straps', false, true))
+  end)
+end
+
+for stage, name in ipairs({ 'the size check', 'the summary check', 'the summary request', 'the successor check', 'the successor request' }) do
+  local function save(buf)
+    vim.bo[buf].fileformat = 'dos'
+    api.nvim_buf_call(buf, function() vim.cmd('silent write') end)
+  end
+  it('keeps running when the session is saved as dos during a token refresh for ' .. name, function()
+    local run = during_refresh(stage, save)
+    assert.is_nil(run.text:find('run error', 1, true), run.text:sub(-300))
+    assert.are.equal(1, #run.answers)
+    assert.are.equal(1, run.summaries)
+    assert.are.equal(2, #vim.fn.globpath(dir, '*.straps', false, true))
+  end)
+  it('keeps running when the session is reloaded with the same text during a token refresh for ' .. name, function()
+    local run = during_refresh(stage, function(buf) api.nvim_buf_call(buf, function() vim.cmd('silent edit!') end) end)
+    assert.is_nil(run.text:find('run error', 1, true), run.text:sub(-300))
+    assert.are.equal(1, #run.answers)
+    assert.are.equal(1, run.summaries)
+  end)
+  it('stops when the transcript is edited and saved during a token refresh for ' .. name, function()
+    local run = during_refresh(stage, function(buf)
+      api.nvim_buf_set_lines(buf, 1, 2, false, { 'EDITED TRANSCRIPT' })
+      save(buf)
+    end)
+    assert.are.same({}, run.answers)
+    assert.matches(stage == 5 and 'successor changed before dispatch' or 'rollover: transcript changed', run.text, 1, true)
+    assert.are.equal(stage > 3 and 1 or 0, run.summaries)
+  end)
+end
+
+for name, case in pairs({ ['the size check of a small goal run'] = { 1, 'small' }, ['the request of a small goal run'] = { 2, 'small' }, ['the successor request of a goal run'] = { 5, 'large' } }) do
+  it('reviews the answer when the session is saved as dos during a token refresh for ' .. name, function()
+    local run = during_refresh(case[1], function(buf)
+      vim.bo[buf].fileformat = 'dos'
+      api.nvim_buf_call(buf, function() vim.cmd('silent write') end)
+    end, nil, case[2])
+    assert.are.equal(1, #run.answers)
+    assert.is_nil(run.text:find('unverified', 1, true), run.text:sub(-300))
+    assert.matches('REVIEWED', run.text .. vim.inspect(vim.b[run.buf]) , 1, true)
+  end)
+end
+
+for stage, summaries in ipairs({ 0, 0, 0, 1, 1 }) do
+  it('keeps a draft typed during token refresh ' .. stage .. ' of a rollover', function()
+    local run = during_refresh(stage, function(buf)
+      state.open_draft(buf)
+      api.nvim_buf_set_lines(buf, state.draft_row(buf) + 1, -1, false, { 'UNSENT DRAFT' })
+    end)
+    assert.are.equal('UNSENT DRAFT', state.draft_text(run.buf))
+    assert.are.equal(summaries, run.summaries)
+    assert.are.equal((stage == 1 or stage == 5) and 1 or 0, #run.answers)
+  end)
+end
+
+for before, name in pairs({ [2] = 'continues after two', [3] = 'stops after three' }) do
+  it(name .. ' retries before the switch and one after it', function()
+    local run = during_refresh(3 * before + 5, function(buf) send(buf, 'SENT AFTER THE SWITCH') end, function(buf, n)
+      if n <= before then send(buf, 'SENT DURING SUMMARY ' .. n) end
+    end)
+    assert.are.equal(before + 1, run.summaries)
+    assert.are.equal(before == 2 and 1 or 0, #run.answers)
+    assert.are.equal(before == 2 and '' or 'SENT AFTER THE SWITCH', state.draft_text(run.buf) or '')
+    assert.are.equal(before == 3, run.text:find('steering interrupted four attempts', 1, true) ~= nil)
+  end)
+end
+
+it('stops when the transcript changes during a token refresh after the summary', function()
+  local run = during_refresh(4, function(buf)
+    send(buf, 'SENT DURING REFRESH')
+    api.nvim_buf_set_lines(buf, 1, 2, false, { 'EDITED TRANSCRIPT' })
+  end)
+  assert.are.same({}, run.answers)
+  assert.matches('predecessor differs from saved transcript', run.text, 1, true)
+  assert.are.equal(1, run.summaries)
+  assert.are.equal('SENT DURING REFRESH', state.draft_text(run.buf))
+  assert.are.equal(1, #vim.fn.globpath(dir, '*.straps', false, true))
+end)
+
+it('keeps running when the thinking progress event of a successor queues a message', function()
+  local try_call, sent = registry.try_call, false
+  registry.try_call = function(name, ev, ctx, ...)
+    if name == 'hook.on_progress' and ev.type == 'thinking' and not sent then
+      sent = true
+      loop.steer(ctx.bufnr, '[straps] NOTICE AT DISPATCH', { quiet = true, source = 'harness' })
+    end
+    return try_call(name, ev, ctx, ...)
+  end
+  local ok, run = pcall(during_refresh, 1, function() end)
+  registry.try_call = try_call
+  assert(ok, run)
+  assert.is_true(sent)
+  assert.is_nil(run.text:find('run error', 1, true))
+  assert.are.equal(1, #run.answers)
+  assert.matches('NOTICE AT DISPATCH', run.answers[1], 1, true)
+end)
+for _, format in ipairs({ 'dos', 'mac' }) do
+  it("rolls over when 'fileformat' changes to " .. format .. ' during summary generation', function()
+    local changed = 0
+    local run = exercise(function(buf) changed = changed + 1; vim.bo[buf].fileformat = format end)
+    assert.are.equal(2, changed)
+    assert.are.same({ 'main', 'summary', 'main', 'summary', 'main' }, run.calls)
+    assert.are.equal('unix', vim.bo[run.buf].fileformat)
+  end)
+
+  for _, steer in ipairs({ false, true }) do
+    it('rolls over when the session is saved as ' .. format .. ' during summary generation' .. (steer and ' and a message arrives' or ''), function()
+      local run = exercise(function(buf, count)
+        if vim.bo[buf].fileformat ~= format then
+          vim.bo[buf].fileformat = format
+          api.nvim_buf_call(buf, function() vim.cmd('silent write') end)
+        end
+        if steer and count == 1 then send(buf, 'STEERING AFTER SAVE') end
+      end)
+      assert.is_true(#run.calls >= 5 and run.calls[#run.calls] == 'main', vim.inspect(run.calls))
+      assert.is_true(has(table.concat(state.transcript_lines(run.buf), '\n'), 'CHAIN-FINISHED'))
+      assert.is_true(#vim.fn.globpath(dir, '*.straps', false, true) >= 3)
+      assert.are.equal(steer, has(vim.json.encode(run.requests), 'STEERING AFTER SAVE'))
+    end)
+  end
+end
+
+for _, case in ipairs({ 'saved', 'edited', 'given a draft' }) do
+  it('handles a session ' .. case .. ' during summary generation', function()
+    local run = exercise(function(buf, count)
+      if count > 1 then return end
+      if case == 'saved' then
+        vim.bo[buf].modified = true
+        local tick = api.nvim_buf_get_changedtick(buf)
+        api.nvim_buf_call(buf, function() vim.cmd('silent write') end)
+        assert.is_true(api.nvim_buf_get_changedtick(buf) > tick)
+      elseif case == 'edited' then
+        api.nvim_buf_set_lines(buf, 1, 2, false, { 'EDITED TRANSCRIPT' })
+        api.nvim_buf_call(buf, function() vim.cmd('silent write') end)
+      else
+        api.nvim_buf_set_lines(buf, state.draft_row(buf) + 1, -1, false, { 'UNSENT DRAFT' })
+      end
+    end)
+    if case == 'saved' then
+      assert.are.same({ 'main', 'summary', 'main', 'summary', 'main' }, run.calls)
+    else
+      assert.are.same({ 'main', 'summary' }, run.calls)
+      assert.are.equal(1, #vim.fn.globpath(dir, '*.straps', false, true))
+      if case == 'given a draft' then assert.are.equal('UNSENT DRAFT', state.draft_text(run.buf)) end
+    end
+  end)
+end
+
 it('rolls over when an empty steering queue appears during summary generation', function() exercise(false, true) end)
 
 it('dispatches and clears an empty steering queue left on the buffer before the run', function()

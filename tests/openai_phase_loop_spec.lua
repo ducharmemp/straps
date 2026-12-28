@@ -291,6 +291,41 @@ it("withholds the continuation when the streamed text differs from the content",
   assert.is_nil(turn_text():find("Snapshot", 1, true), turn_text())
 end)
 
+it("saves the progress text before the continuation goes out", function()
+  local saved
+  handler = function(_, ctx, n)
+    if n == 1 then
+      ctx.emit({ type = "text_delta", output_index = 0, text = "Checking.", phase = "commentary" })
+      ctx.await(function(resolve) vim.schedule(resolve) end)
+      return response({ text("Checking.", "commentary") }, true)
+    end
+    saved = table.concat(vim.fn.readfile(vim.api.nvim_buf_get_name(buf)), "\n")
+    return response({ text("Done.", "final_answer") })
+  end
+  assert.are.equal("ok", run())
+  assert.matches("Checking.", saved, 1, true)
+end)
+
+for _, change in ipairs({ { "keeps", "saved", 2 }, { "drops", "edited", 1 } }) do
+  it(change[1] .. " the continuation when the session is " .. change[2] .. " before it goes out", function()
+    handler = function(_, _, n)
+      if n == 1 then return response({ text("Checking.", "commentary") }, true) end
+      return response({ text("Done.", "final_answer") })
+    end
+    local provider = registry.call
+    registry.call = function(name, ...)
+      if name == "fn.build_tools" and #calls == 1 then
+        if change[2] == "edited" then vim.api.nvim_buf_set_lines(buf, 1, 2, false, { "EDITED" }) end
+        vim.bo[buf].modified = true
+        vim.api.nvim_buf_call(buf, function() vim.cmd("silent write") end)
+      end
+      return provider(name, ...)
+    end
+    assert.are.equal("ok", run())
+    assert.are.equal(change[3], #calls)
+  end)
+end
+
 it("stops if the selected model changes", function()
   handler = function()
     vim.b[buf].straps_openai_model = "changed"

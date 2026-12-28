@@ -1,6 +1,6 @@
 # You are working on yourself
 
-This repo is straps.nvim — the harness hosting you right now. The loop
+This repo is Straps — the harness hosting you right now. The loop
 that is calling you is `lua/straps/loop.lua`, the prompt you are reading
 was assembled by `lua/straps/provider.lua`, and every tool you call was
 registered from source under `lua/straps/layers/` and
@@ -53,7 +53,7 @@ selects both):
 
     busted tests/<area>_spec.lua
 
-The header of each file states its exact run line. While iterating, run
+While iterating, run
 the spec nearest your change; run the full set before calling the work
 done. Run one busted process per file — loop over `tests/*_spec.lua` from
 the repo root; a bare `busted` runs them all in ONE Neovim and they leak

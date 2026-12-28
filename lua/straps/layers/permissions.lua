@@ -1,6 +1,6 @@
 -- straps/layers/permissions.lua — the PERMISSIONS layer: the capability
 -- classifier, the read-only policy, and the default confirmation gate.
--- Future prompt-fragment slot: fn.system_prompt_layer.permissions.
+-- tools.lua registers the layer's prompt-fragment slot, fn.system_prompt_layer.permissions, which returns ''.
 
 local M = {}
 
@@ -93,7 +93,7 @@ end
       .. " diagnostic_next, lsp_status, declaration, definition, type_definition, implementation,"
       .. " references, symbols, read_symbol, tree_sitter_status, node_at, read_node, read_findings, hover,"
       .. " workspace_symbols, context, show_user, help_search, agents, models, show_diff,"
-      .. " show_buffer, show_terminal, set_findings, ask_user, capture and pipe (each of their stages is gated as"
+      .. " show_buffer, show_terminal, set_findings, ask_user, handles, diff, capture, pipe, tee and peek (each of their stages is gated as"
       .. " its own call), code_action/fix_diagnostic in list mode i.e. without"
       .. " index, undo_edit in history mode, and transcript_excise in list mode"
       .. " i.e. without blocks/range); skip ordinary confirmation for stock spawn, spawn_wait,"
@@ -140,7 +140,9 @@ end
       .. " A protected path is the exception to every grant above. straps.protected_paths.match names a path as protected"
       .. " when, after state.path_key resolves it, or at the location of a symlink on the way (state.path_links), it is under stdpath(\"config\") (the global corpus file included), under the"
       .. " straps credential directory (oauth.config_dir()), the trust store stdpath(\"data\")/straps/trusted.json, the"
-      .. " straps-org trust store stdpath(\"state\")/straps-org/trusted.json, the Neovim trust store stdpath(\"state\")/trust, or under"
+      .. " straps-org trust store stdpath(\"state\")/straps-org/trusted.json, the straps-org approval store"
+      .. " stdpath(\"state\")/straps-org/approved.json, the Neovim trust store stdpath(\"state\")/trust, or under"
+      .. " stdpath(\"state\")/straps-org/schedule,"
       .. " stdpath(\"state\")/straps/session-tools, or stdpath(\"data\")/site, or when the path as given or one of these places has a .git or .jj component or the"
       .. " basename .straps.lua, .nvim.lua, .nvimrc, .exrc or .envrc, and when the path cannot be resolved"
       .. " (more than 40 links, a link loop). The checked arguments are path of write_file, edit_file,"

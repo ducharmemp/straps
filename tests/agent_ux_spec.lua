@@ -1785,3 +1785,199 @@ it(":StrapsHelp command opens a straps help tag", function()
     "StrapsHelp did not open straps.txt")
   vim.cmd("quit")
 end)
+
+local function with_place_view(place, fn)
+  local source = registry.get("fn.place_view").source
+  _G.place_view_probe = place
+  registry.define({ name = "fn.place_view", kind = "fn", doc = "test placement",
+    source = "return function(view, ctx) return _G.place_view_probe(view, ctx) end" }, { scope = "global" })
+  local ok, err = pcall(fn)
+  registry.define({ name = "fn.place_view", kind = "fn", doc = "default placement", source = source }, { scope = "global" })
+  _G.place_view_probe = nil
+  assert(ok, err)
+end
+
+local function show_calls(sb)
+  local path = vim.fn.tempname() .. ".txt"
+  write_file(path, "one\ntwo\nthree\n")
+  local term = term_buf_of(drive(function(ctx)
+    return registry.call("tool.run_in_terminal", { command = "echo place" }, ctx)
+  end, 15000, { bufnr = sb }))
+  return {
+    { "show_user", { path = path, line = 2 }, "file", 1 },
+    { "show_buffer", { content = "text", title = "report", split = "horizontal" }, "buffer", 1 },
+    { "show_diff", { left = "a", right = "b" }, "diff", 2 },
+    { "show_diff", { left = "same", right = "same" }, "diff", 2 },
+    { "show_terminal", { buffer = term }, "terminal", 1 },
+  }
+end
+
+describe("fn.place_view", function()
+  local sb
+  before_each(function() vim.cmd("only"); sb = session_buf() end)
+  after_each(function()
+    vim.cmd("only")
+    vim.api.nvim_buf_delete(sb, { force = true })
+  end)
+
+  it("gets every kind of view and a nil return is reported as not on screen", function()
+    local calls = show_calls(sb)
+    local seen, session = {}, {}
+    with_place_view(function(view, ctx)
+      seen[#seen + 1], session[#session + 1] = view, ctx.bufnr
+    end, function()
+      local wins = #vim.api.nvim_list_wins()
+      for i, call in ipairs(calls) do
+        local out = drive(function(ctx) return registry.call("tool." .. call[1], call[2], ctx) end, 5000, { bufnr = sb })
+        assert.are.equal(call[3], seen[i].kind)
+        assert.are.equal(call[4], #seen[i].bufs)
+        assert.are.equal(sb, session[i])
+        assert(seen[i].title ~= "", call[1] .. " passed no title")
+        assert(out:find("not on screen", 1, true), call[1] .. " did not report the stored view: " .. out)
+      end
+      assert.are.equal("horizontal", seen[2].split)
+      assert.are.equal(wins, #vim.api.nvim_list_wins())
+    end)
+  end)
+
+  it("raises a placement error with the tool's own prefix", function()
+    local calls = show_calls(sb)
+    local before = #vim.api.nvim_list_bufs()
+    with_place_view(function() error("no room", 0) end, function()
+      for _, call in ipairs(calls) do
+        local err = drive_err(function(ctx) return registry.call("tool." .. call[1], call[2], ctx) end, 5000, { bufnr = sb })
+        assert.are.equal(call[1] .. ": no room", tostring(err))
+      end
+    end)
+    assert.are.equal(before + 1, #vim.api.nvim_list_bufs())
+  end)
+
+  it("reports a stored run_in_terminal view without pointing back at show_terminal", function()
+    with_place_view(function() end, function()
+      local out = drive(function(ctx)
+        return registry.call("tool.run_in_terminal", { command = "echo kept", show = true }, ctx)
+      end, 15000, { bufnr = sb })
+      assert(out:find("is stored for the user; it is not on screen", 1, true), out)
+      assert(not out:find("show_terminal {", 1, true), out)
+    end)
+  end)
+
+  it("lets present run again on replacement buffers", function()
+    local calls = show_calls(sb)
+    for _, call in ipairs(calls) do
+      local view
+      with_place_view(function(v) view = v end, function()
+        drive(function(ctx) return registry.call("tool." .. call[1], call[2], ctx) end, 5000, { bufnr = sb })
+      end)
+      local wins, copies = {}, {}
+      for i, buf in ipairs(view.bufs) do
+        copies[i] = vim.api.nvim_create_buf(false, true)
+        vim.api.nvim_buf_set_lines(copies[i], 0, -1, false, { "one", "two", "three" })
+        wins[i] = vim.api.nvim_open_win(copies[i], false, { split = "right", win = -1 })
+        if call[3] ~= "file" then vim.api.nvim_buf_delete(buf, { force = true }) end
+      end
+      for _ = 1, 2 do
+        for _, win in ipairs(wins) do
+          vim.api.nvim_win_set_cursor(win, { 1, 0 })
+          vim.wo[win].winbar = ""
+          vim.wo[win].diff = false
+        end
+        view.present(wins)
+        for i, win in ipairs(wins) do
+          assert.are.equal(copies[i], vim.api.nvim_win_get_buf(win))
+          assert.are.equal(({ file = 2, terminal = 3 })[call[3]] or 1, vim.api.nvim_win_get_cursor(win)[1])
+          assert.are.equal(call[3] == "diff", vim.wo[win].diff)
+          assert.are.equal(call[3] == "file", vim.wo[win].winbar == "")
+          local named = vim.api.nvim_buf_get_name(copies[i]):find("straps://" .. call[3], 1, true) ~= nil
+          assert.are.equal(call[3] == "diff" or call[3] == "buffer", named)
+        end
+      end
+      vim.cmd("only")
+      for _, buf in ipairs(copies) do vim.api.nvim_buf_delete(buf, { force = true }) end
+    end
+  end)
+
+  it("names the second of two views that share a title", function()
+    for _ = 1, 2 do registry.call("tool.show_buffer", { content = "x", title = "shared" }, { bufnr = sb }) end
+    local named = 0
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)):find("straps://buffer/shared", 1, true) then named = named + 1 end
+    end
+    assert.are.equal(1, named)
+    assert.are.equal(2, #vim.api.nvim_list_wins())
+  end)
+
+  it("raises and closes its first window when a diff has no room for the second", function()
+    local cmd = vim.cmd
+    vim.cmd = function(command)
+      if command == "rightbelow vsplit" then error("E36: Not enough room", 0) end
+      return cmd(command)
+    end
+    local ok, err = pcall(registry.call, "tool.show_diff", { left = "a", right = "b" }, { bufnr = sb })
+    vim.cmd = cmd
+    local wins = #vim.api.nvim_list_wins()
+    assert(not ok and tostring(err):find("^show_diff: "), tostring(err))
+    assert.are.equal(1, wins)
+  end)
+
+  it("leaves the shown diff alone when its reopened second window has no room", function()
+    registry.call("tool.show_diff", { left = "old", right = "b" }, { bufnr = sb })
+    local left
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local first = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), 0, 1, false)[1]
+      if vim.w[win].straps_view == "diff" and first == "b" then vim.api.nvim_win_close(win, true)
+      elseif vim.w[win].straps_view == "diff" then left = win end
+    end
+    local cmd, before = vim.cmd, #vim.api.nvim_list_bufs()
+    vim.cmd = function(command)
+      if command == "rightbelow vsplit" then error("E36: Not enough room", 0) end
+      return cmd(command)
+    end
+    local ok = pcall(registry.call, "tool.show_diff", { left = "new", right = "c" }, { bufnr = sb })
+    vim.cmd = cmd
+    assert.is_false(ok)
+    assert.are.same({ "old" }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(left), 0, -1, false))
+    assert.are.equal(before, #vim.api.nvim_list_bufs())
+  end)
+
+  it("closes the window it opened when a WinNew autocommand raises", function()
+    local id = vim.api.nvim_create_autocmd("WinNew", { callback = function() error("boom") end })
+    local ok = pcall(registry.call, "tool.show_buffer", { content = "x" }, { bufnr = sb })
+    vim.api.nvim_del_autocmd(id)
+    assert.is_false(ok)
+    assert.are.equal(1, #vim.api.nvim_list_wins())
+  end)
+
+  it("opens another window when the earlier view's window has a fixed buffer", function()
+    registry.call("tool.show_buffer", { content = "kept" }, { bufnr = sb })
+    local first
+    for _, win in ipairs(vim.api.nvim_list_wins()) do if vim.w[win].straps_view == "buffer" then first = win end end
+    vim.wo[first].winfixbuf = true
+    registry.call("tool.show_buffer", { content = "new" }, { bufnr = sb })
+    assert.are.equal(3, #vim.api.nvim_list_wins())
+    assert.are.same({ "kept" }, vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(first), 0, -1, false))
+  end)
+
+  it("keeps the spawn handle and reports a stored or failed transcript view", function()
+    local loop = require("straps.loop")
+    local start = loop.start
+    loop.start = function() end
+    local cases = {
+      { function(view) assert.are.same({ "session", "look" }, { view.kind, view.title }) end, "the transcript is stored for the user; it is not on screen" },
+      { function() error("no room", 0) end, "show=true failed: no room" },
+    }
+    local ok, err = pcall(function()
+      for _, case in ipairs(cases) do
+        with_place_view(case[1], function()
+          local out = drive(function(ctx)
+            return registry.call("tool.spawn", { task = "look", show = true }, ctx)
+          end, 5000, { bufnr = sb })
+          assert(out:find("subagent started", 1, true), out)
+          assert(out:find(case[2], 1, true), out)
+        end)
+      end
+    end)
+    loop.start = start
+    assert(ok, err)
+  end)
+end)

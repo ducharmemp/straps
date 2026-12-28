@@ -338,6 +338,64 @@ case({
 })
 
 case({
+  name = "tee", tool = "tee", unit = "output lines", class = "linear", n = 1000,
+  input = function(env) return { command = "seq " .. env.n, to = { "out.txt" } } end,
+  check = function(text, env)
+    local ok, header = pcall(vim.json.decode, (text:match("^[^\n]*")))
+    if ok and header.outputs and header.outputs[1].delivered and #vim.fn.readfile(env.dir .. "/out.txt") == env.n then return true end
+    return false, "tee did not write every line: " .. text:sub(1, 300)
+  end,
+})
+
+local function peeked(lines)
+  return function(text, env)
+    local ok, header = pcall(vim.json.decode, (text:match("^[^\n]*")))
+    local shown = 0
+    for number in text:gmatch("\n(%d+)\t[^\n]*") do
+      number = tonumber(number)
+      if number <= shown then return false, ("peek showed line %d after line %d"):format(number, shown) end
+      shown = number
+    end
+    if ok and header.stdout_lines == lines(env.n) and shown == lines(env.n) then return true end
+    return false, "peek did not reach the last line: " .. text:sub(1, 300)
+  end
+end
+
+case({
+  name = "peek", tool = "peek", unit = "output lines", class = "linear", n = 10000,
+  input = function(env) return { command = "seq " .. env.n .. " | sed 's/$/x/'", match = "x" } end,
+  check = peeked(function(n) return n end),
+})
+
+case({
+  name = "peek_newlines", tool = "peek", unit = "thousand empty lines", class = "linear", n = 250,
+  input = function(env) return { command = ("head -c %d /dev/zero | tr '\\0' '\\n'"):format(env.n * 1000), lines = "1-99999999" } end,
+  check = peeked(function(n) return n * 1000 end),
+})
+
+case({
+  name = "handles", tool = "handles",
+  input = function() return {} end,
+  check = contains("count_limit"),
+})
+
+case({
+  name = "diff", tool = "diff", unit = "changed lines per file", class = "linear", n = 5000,
+  fixture = function(dir, n)
+    local old, new = {}, {}
+    for i = 1, n do old[i], new[i] = "old " .. i, "new " .. i end
+    fx.write(dir .. "/a.txt", table.concat(old, "\n") .. "\n")
+    fx.write(dir .. "/b.txt", table.concat(new, "\n") .. "\n")
+  end,
+  input = function() return { a = { buffer = "a.txt" }, b = { buffer = "b.txt" } } end,
+  check = function(text, env)
+    local ok, header = pcall(vim.json.decode, (text:match("^[^\n]*")))
+    if ok and header.added == env.n and header.removed == env.n then return true end
+    return false, "diff did not count every line: " .. text:sub(1, 300)
+  end,
+})
+
+case({
   name = "run_quickfix", tool = "run_quickfix", unit = "quickfix entries", class = "linear", n = 250,
   fixture = function(dir, n) fx.tree(dir, n) end,
   input = function(env)

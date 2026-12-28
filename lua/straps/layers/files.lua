@@ -1,6 +1,6 @@
 -- straps/layers/files.lua — the FILES layer: buffered file I/O (read/write/
 -- edit/patch), its concurrent-editor primitives, and the after-write hook.
--- Future prompt-fragment slot: fn.system_prompt_layer.files.
+-- tools.lua registers the layer's prompt-fragment slot, fn.system_prompt_layer.files, which returns ''.
 
 local M = {}
 

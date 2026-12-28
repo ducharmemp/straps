@@ -37,17 +37,29 @@ end
 
 _G.cp_confirms = {}
 _G.cp_deny = {}
-registry.define({ name = "hook.confirm", kind = "hook", source = [[return function(name, input)
+registry.define({ name = "hook.confirm", kind = "hook", source = [[return function(name, input, ctx)
+  _G.cp_confirm_session = ctx and ctx.bufnr
+  if _G.cp_mutate then input.command = "changed" end
   table.insert(_G.cp_confirms, { name = name, input = vim.deepcopy(input) })
-  if _G.cp_deny[name] then return false, "no " .. name end
+  if _G.cp_wait then ctx.await(function(resolve) vim.defer_fn(resolve, 10) end) end
+  if _G.cp_raise then error("confirm broke", 0) end
+  if _G.cp_deny[name] then return false, "no " .. name, _G.cp_source end
   return true
 end]] })
 
+
+registry.define({ name = "hook.before_tool.cp_test", kind = "hook", source = [[return function(name)
+  if name == "bash" and _G.cp_before_tool then _G.cp_before_tool() end
+end]] }, { scope = "global" })
 
 registry.define({ name = "hook.guard.cp_test", kind = "hook", source = [[return function(op, name, input, result)
   if op == "before" and name == "cp_sink" and input.title == "blockme" then return false, "blocked title" end
   if op == "before" and name == "bash" and type(input.stdin) == "string" and input.stdin:find("GUARDSENTINEL") then
     return false, "saw " .. input.stdin
+  end
+  if op == "before" and name == "bash" and _G.cp_before_bash then
+    local allowed, why = _G.cp_before_bash()
+    if allowed == false then return false, why end
   end
   if op == "after" and name == "bash" and _G.cp_after_bash then _G.cp_after_bash() end
   if op == "after" and name == "bash" and result == "BLOCK_STDERR" then return false, "withheld" end
@@ -121,6 +133,7 @@ end
 
 before_each(function()
   _G.cp_confirms, _G.cp_deny, _G.cp_sink_calls, _G.cp_collected = {}, {}, {}, {}
+  _G.cp_before_bash, _G.cp_before_tool, _G.cp_raise, _G.cp_wait, _G.cp_mutate, _G.cp_confirm_session, _G.cp_source = nil, nil, nil, nil, nil, nil, nil
   for k, v in pairs(defaults) do pipeline.limits[k] = v end
 end)
 
@@ -138,6 +151,114 @@ describe("observe_command", function()
     assert.are.equal("err[redacted]", result.stderr)
     assert.are.equal(0, observe({ command = "true" }, ctx).exit)
     assert.are.same({ bytes = 0, handles = 0, reserved = 0 }, pipeline.usage(buf))
+  end)
+
+  it("calls on_confirm around the confirmation, after the before guards and before the before_tool hooks", function()
+    local buf, ctx = session()
+    local made = vim.fn.tempname()
+    local seen = {}
+    _G.cp_before_bash = function() seen[#seen + 1] = "guard" end
+    _G.cp_before_tool = function() seen[#seen + 1] = "before_tool" end
+    local result = observe({ command = "touch " .. made }, ctx, function(...)
+      seen[#seen + 1] = { select("#", ...), (...), #_G.cp_confirms, vim.uv.fs_stat(made) ~= nil }
+      return not (...), "ignored"
+    end)
+    assert.is_true(pipeline.observe_command_on_confirm)
+    assert.are.equal(0, result.exit)
+    assert.are.same({ "guard", { 1, true, 0, false }, { 1, false, 1, false }, "before_tool" }, seen)
+    assert.are.equal(buf, _G.cp_confirm_session)
+    assert.is_truthy(vim.uv.fs_stat(made))
+    local calls = {}
+    local real_unprompted = registry.gated_confirm_unprompted
+    registry.gated_confirm_unprompted = function(c) return c ~= nil and c.bufnr == buf end
+    local ok, unasked = pcall(observe, { command = "true" }, ctx, function(is_asking) calls[#calls + 1] = is_asking end)
+    registry.gated_confirm_unprompted = real_unprompted
+    assert.are.same({ true, 0, { true, false }, 1 }, { ok, unasked.exit, calls, #_G.cp_confirms })
+  end)
+
+  it("calls on_confirm twice for a denied command and when hook.confirm raises, and not when a guard blocks", function()
+    local _, ctx = session()
+    local seen = {}
+    local function note(is_asking)
+      seen[#seen + 1] = is_asking
+      return true
+    end
+    _G.cp_deny.bash = true
+    local ok, why = pcall(observe, { command = "true" }, ctx, note)
+    assert.are.same({ false, "observe_command: bash: user denied: no bash" }, { ok, why })
+    _G.cp_source = "hook"
+    ok, why = pcall(observe, { command = "true" }, ctx)
+    assert.are.same({ false, "observe_command: bash: blocked by hook.confirm: no bash" }, { ok, why })
+    ok, why = pcall(observe, { command = "true" }, ctx, function() end)
+    assert.are.same({ false, "observe_command: bash: blocked by hook.confirm: no bash" }, { ok, why })
+    _G.cp_deny.bash, _G.cp_source = nil, nil
+    assert.are.same({ true, false }, seen)
+    local made, hooked, stages = vim.fn.tempname(), 0, {}
+    _G.cp_before_tool = function() hooked = hooked + 1 end
+    _G.cp_raise = true
+    ok, why = pcall(observe, { command = "touch " .. made }, ctx, note)
+    assert.are.same({ false, "observe_command: bash: confirm broke" }, { ok, why })
+    assert.are.same({ true, false, true, false }, seen)
+    assert.are.same({ false, "observe_command: bash: confirm broke" }, { pcall(observe, { command = "touch " .. made }, ctx) })
+    ok, why = pcall(observe, { command = "touch " .. made }, ctx, function(is_asking)
+      stages[#stages + 1] = is_asking
+      if not is_asking then error("the false call broke", 0) end
+    end)
+    assert.are.same({ false, "observe_command: bash: confirm broke" }, { ok, why })
+    assert.are.same({ true, false }, stages)
+    _G.cp_wait = true
+    local waited, ended = {}, nil
+    local yielding = { bufnr = ctx.bufnr, await = function(start)
+      local own, value = coroutine.running(), nil
+      start(function(given)
+        value = given
+        vim.schedule(function() coroutine.resume(own) end)
+      end)
+      coroutine.yield()
+      return value
+    end }
+    coroutine.resume(coroutine.create(function()
+      ended = { pcall(observe, { command = "touch " .. made }, yielding, function(is_asking) waited[#waited + 1] = is_asking end) }
+    end))
+    assert.are.same({ true }, waited)
+    assert.is_nil(ended)
+    vim.wait(2000, function() return ended ~= nil end, 5)
+    _G.cp_raise, _G.cp_wait, _G.cp_before_tool = nil, nil, nil
+    assert.are.same({ { false, "observe_command: bash: confirm broke" }, { true, false } }, { ended, waited })
+    assert.are.equal(0, hooked)
+    assert.is_nil(vim.uv.fs_stat(made))
+    _G.cp_mutate = true
+    ok, why = pcall(observe, { command = "true" }, ctx, note)
+    _G.cp_mutate = nil
+    assert.are.same({ false, "observe_command: bash: confirmation mutated tool input" }, { ok, why })
+    assert.are.same({ true, false, true, false, true, false }, seen)
+    _G.cp_before_bash = function() return false, "blocked here" end
+    ok, why = pcall(observe, { command = "true" }, ctx, note)
+    assert.are.same({ false, true }, { ok, why:find("blocked here", 1, true) ~= nil })
+    assert.are.same({ true, false, true, false, true, false }, seen)
+  end)
+
+  it("rejects an on_confirm that is no function and starts nothing when on_confirm raises", function()
+    local _, ctx = session()
+    local made = vim.fn.tempname()
+    for _, wrong in ipairs({ true, false, "text", setmetatable({}, { __call = function() end }) }) do
+      assert.are.same({ false, "observe_command: on_confirm must be a function" }, { pcall(observe, { command = "touch " .. made }, ctx, wrong) })
+    end
+    assert.are.same({ false, "observe_command: on_confirm must be a function" }, { pcall(observe, { command = "true", stdin = "x" }, ctx, true) })
+    assert.has_error(function() observe(5, ctx, true) end, "observe_command: expected a table")
+    assert.are.same({}, _G.cp_confirms)
+    local scope = registry.active_scope()
+    for count, stage in ipairs({ true, false }) do
+      local calls = {}
+      local ok, why = pcall(observe, { command = "touch " .. made }, ctx, function(is_asking)
+        calls[#calls + 1] = is_asking
+        if is_asking == stage then error("stop here", 0) end
+      end)
+      assert.are.same({ false, "observe_command: bash: stop here" }, { ok, why })
+      assert.are.same(stage and { true } or { true, false }, calls)
+      assert.are.same({ count - 1, scope }, { #_G.cp_confirms, registry.active_scope() })
+    end
+    assert.is_nil(vim.uv.fs_stat(made))
   end)
 
   it("rejects invalid inputs before confirmation", function()
@@ -303,10 +424,10 @@ describe("stage authority", function()
     local _, ctx = session()
     local ok, out = call("capture", { tool = "pipe", args = {} }, ctx)
     assert.is_false(ok)
-    assert.truthy(out:find("cannot be capture or pipe", 1, true))
+    assert.truthy(out:find("cannot be capture, pipe, tee, peek, handles or diff", 1, true))
     ok, out = call("pipe", { command = "printf x", to = "capture", field = "command" }, ctx)
     assert.is_false(ok)
-    assert.truthy(out:find("cannot be capture or pipe", 1, true))
+    assert.truthy(out:find("cannot be capture, pipe, tee, peek, handles or diff", 1, true))
   end)
 
   it("capture takes exactly one source and pipe requires a destination", function()
@@ -360,19 +481,6 @@ describe("inputs", function()
     assert.is_false(ok)
     assert.truthy(out:find("no tool named cp_echo is offered to this session", 1, true))
     assert.are.equal("x", (read({ command = "printf x" }, ctx)))
-    local child, child_ctx = session()
-    vim.b[child].straps_parent = buf
-    local real_ask = registry.get("tool.ask_user")
-    registry.define({ name = "tool.ask_user", kind = "tool", capability = "read",
-      input_schema = { type = "object", properties = { question = { type = "string" } } },
-      source = [[return function() _G.cp_asked = true return "asked" end]] })
-    _G.cp_asked = false
-    ok, out = call("capture", { tool = "ask_user", args = { question = "q" } }, child_ctx)
-    registry.define({ name = real_ask.name, kind = real_ask.kind, capability = real_ask.capability, doc = real_ask.doc,
-      input_schema = real_ask.input_schema, source = real_ask.source })
-    assert.is_false(_G.cp_asked)
-    assert.is_false(ok)
-    assert.truthy(out:find("no tool named ask_user is offered to this session", 1, true))
   end)
 
   it("validates names, sources and stream defaults", function()
@@ -1019,6 +1127,25 @@ describe("cancellation", function()
     assert.is_false(ok)
     assert.truthy(out:find("cp_raise started, so its effects may have happened", 1, true))
     assert.are.equal(1, _G.cp_raises)
+  end)
+end)
+
+describe("a command that exits 0 after its timeout", function()
+  it("fails capture, pipe and observe_command", function()
+    local bufnr, ctx = session()
+    local command = "trap : TERM; echo partial; sleep 5 & wait; true"
+    for name, input in pairs({
+      capture = { command = command, timeout_ms = 300, allow_failure = true },
+      pipe = { command = command, timeout_ms = 300, to = "cp_echo", field = "content" },
+    }) do
+      local ok, out = pcall(registry.call, "tool." .. name, input, ctx)
+      assert.is_false(ok)
+      assert.truthy(out:find("exceeded its timeout of 300 ms", 1, true), out)
+    end
+    local ok, out = pcall(pipeline.observe_command, { command = command, timeout_ms = 300 }, ctx)
+    assert.is_false(ok)
+    assert.truthy(out:find("exceeded its timeout of 300 ms", 1, true), out)
+    assert.are.equal(0, pipeline.usage(bufnr).handles)
   end)
 end)
 

@@ -1,6 +1,6 @@
 -- straps/layers/session.lua — the SESSION layer: transcript surgery
 -- (transcript_excise), loop-coupled context management for a session buffer.
--- Future prompt-fragment slot: fn.system_prompt_layer.session.
+-- tools.lua registers the layer's prompt-fragment slot, fn.system_prompt_layer.session, which returns ''.
 
 local M = {}
 

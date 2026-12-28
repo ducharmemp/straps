@@ -67,6 +67,153 @@ it("persists escaped pending evidence and reconstructs protection after reopen w
   management.consumed(b)
   assert.is_true(management.has_pending(b))
 end)
+local function mac(text) return (text:gsub("[\r\n]", { ["\r"] = "\n", ["\n"] = "\r" })) end
+local formats = {
+  dos = { options = "fileformat=dos", encode = function(text) return (text:gsub("\n", "\r\n")) end },
+  mac = { options = "fileformat=mac", encode = mac },
+  ["byte order mark"] = { options = "bomb", encode = function(text) return "\239\187\191" .. text end },
+  ["binary dos"] = { options = "fileformat=dos binary", encode = function(text) return text end },
+  ["binary mac"] = { options = "fileformat=mac binary", encode = function(text) return text end },
+  ["binary byte order mark"] = { options = "bomb binary", encode = function(text) return text end },
+  ["dos with a byte order mark"] = { options = "fileformat=dos bomb",
+    encode = function(text) return "\239\187\191" .. text:gsub("\n", "\r\n") end },
+}
+for name, format in pairs(formats) do
+  local function saved_fixture()
+    local b = fixture(true)
+    vim.api.nvim_buf_call(b, function() vim.cmd("setlocal " .. format.options) end)
+    state.append(b, "tool_use", { id = "later", name = "context_retrieve" }, "{}")
+    return b, vim.api.nvim_buf_get_name(b)
+  end
+  local function saved_text(b) return format.encode(table.concat(content(b), "\n") .. "\n") end
+
+  it("appends, consumes and reopens a retrieval in a " .. name .. " session", function()
+    local b, path = saved_fixture()
+    local result = append(b, "one\rtwo\nthree\r")
+    assert.are.same({ "committed_live", "durable" }, { result.status, result.persistence }, result.error)
+    assert.are.equal(saved_text(b), bytes(path))
+    local capture = assert(management.snapshot_pending(b))
+    state.append(b, "assistant", nil, "streamed response")
+    assert.are_not.equal(capture.disk, bytes(path))
+    result = management.consume_pending(capture)
+    assert.are.equal("committed_live", result.status, result.error)
+    assert.is_false(management.has_pending(b))
+    assert.are.equal(saved_text(b), bytes(path))
+    local expected = content(b)
+    local formats_before = vim.go.fileformats
+    vim.go.fileformats = "unix,dos,mac"
+    if not vim.bo[b].binary then
+      b = reopen(b)
+      assert.are.same(expected, content(b))
+    end
+    vim.go.fileformats = formats_before
+  end)
+
+  it("compares the saved text of a " .. name .. " session when Neovim missed the outside change", function()
+    local b, path = saved_fixture()
+    append(b)
+    local capture = assert(management.snapshot_pending(b))
+    local before, command = content(b), vim.cmd
+    local file = assert(io.open(path, "ab"))
+    file:write(format.encode("external\n"))
+    file:close()
+    vim.cmd = setmetatable({}, { __index = command, __call = function(_, value)
+      if type(value) == "string" and value:find("checktime", 1, true) then return end
+      return command(value)
+    end })
+    local ok, result = pcall(management.consume_pending, capture)
+    vim.cmd = command
+    assert(ok, result)
+    assert.are.equal("conflict", result.status)
+    assert.matches("diverged during response", result.error, 1, true)
+    assert.are.same(before, content(b))
+  end)
+
+  it("still refuses a " .. name .. " session that another program changed", function()
+    local b, path = saved_fixture()
+    append(b)
+    local capture = assert(management.snapshot_pending(b))
+    local before = content(b)
+    local file = assert(io.open(path, "ab"))
+    file:write(format.encode("external\n"))
+    file:close()
+    local result = management.consume_pending(capture)
+    assert.are.equal("conflict", result.status)
+    assert.are.same(before, content(b))
+    assert.is_true(bytes(path):find("external", 1, true) ~= nil)
+  end)
+
+  it("still reports a " .. name .. " session whose file has the wrong line endings or mark", function()
+    local b, path = saved_fixture()
+    local write = state.write_transcript
+    state.write_transcript = function(buf)
+      local ending = vim.bo[buf].binary and "\r" or ""
+      vim.fn.writefile(vim.tbl_map(function(line) return line .. ending end, content(buf)), path)
+    end
+    local result = append(b)
+    state.write_transcript = write
+    assert.are.equal("ambiguous", result.status)
+    assert.matches("transcript write verification failed", result.error, 1, true)
+  end)
+end
+
+local changes = {
+  { "unix", "fileformat=dos" }, { "unix", "bomb" }, { "fileformat=dos", "fileformat=unix" }, { "fileformat=dos", "fileformat=mac" },
+  { "fileformat=mac", "fileformat=unix" }, { "fileformat=mac", "fileformat=dos" }, { "bomb", "nobomb" }, { "bomb", "binary" },
+  { "fileformat=dos bomb", "fileformat=unix nobomb" }, { "fileformat=dos", "binary" }, { "fileformat=mac", "binary" },
+  { "fileformat=dos binary", "nobinary" }, { "fileformat=mac binary", "nobinary" }, { "bomb binary", "nobinary" },
+}
+for _, change in ipairs(changes) do
+  for _, source in ipairs({ "written", "touched", "reopened", "unseen", "touched later" }) do
+    it(("consumes a retrieval when a %s session set to %s changes to %s during the response"):format(source, change[1], change[2]), function()
+      local b = fixture(true)
+      local function set(options)
+        if options ~= "unix" then vim.api.nvim_buf_call(b, function() vim.cmd("setlocal " .. options) end) end
+      end
+      vim.b[b].straps_session, vim.bo[b].autoread = true, false
+      set(change[1])
+      local function save_block(text)
+        state.append(b, "assistant", nil, text)
+      end
+      save_block("before\rthe request")
+      assert.are.equal("committed_live", append(b).status)
+      local path = vim.api.nvim_buf_get_name(b)
+      local capture = assert(management.snapshot_pending(b))
+      save_block("streamed\rresponse")
+      local function touch()
+        vim.uv.fs_utime(path, 1000, 1000)
+        assert.is_nil(state.save_conflict(b))
+        local keep = vim.api.nvim_create_autocmd("FileChangedShell", { buffer = b, callback = function() vim.v.fcs_choice = "" end })
+        vim.cmd("silent checktime " .. b)
+        vim.api.nvim_del_autocmd(keep)
+      end
+      if source == "touched" then
+        touch()
+      elseif source == "unseen" then
+        vim.api.nvim_buf_set_lines(b, -1, -1, false, { "written by hand" })
+        vim.api.nvim_buf_call(b, function() vim.cmd("silent noautocmd write!") end)
+        state.ensure_loaded(b)
+      elseif source == "reopened" then
+        local binary, formats_before = vim.bo[b].binary, vim.go.fileformats
+        vim.go.fileformats = "unix,dos,mac"
+        vim.api.nvim_buf_call(b, function()
+          vim.cmd("edit! " .. (binary and "++bin" or "++ff=" .. vim.bo[b].fileformat))
+        end)
+        vim.go.fileformats = formats_before
+      end
+      set(change[2])
+      if source == "touched later" then touch() end
+      local result = management.consume_pending(capture)
+      assert.are.equal("committed_live", result.status, result.error)
+      assert.is_false(management.has_pending(b))
+      assert.are.equal(state.written_bytes(b), bytes(path))
+      save_block("next turn")
+      assert.is_nil(vim.b[b].straps_save_error)
+      assert.are.equal(state.written_bytes(b), bytes(path))
+    end)
+  end
+end
+
 it("consumes only captured attributes after a streamed response and persists removal", function()
   local b = fixture(true)
   append(b)

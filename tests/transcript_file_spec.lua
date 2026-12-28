@@ -383,6 +383,17 @@ it("records exactly what it wrote after any edit", function()
   vim.cmd("bwipeout! " .. buf)
 end)
 
+it("saves a mac transcript with carriage returns in its text after another program touched the file", function()
+  local buf, path = session()
+  vim.bo[buf].fileformat = "mac"
+  state.append(buf, "assistant", nil, "one\rtwo")
+  vim.uv.fs_utime(path, 1000, 1000)
+  state.append(buf, "assistant", nil, "later")
+  assert.is_nil(vim.b[buf].straps_save_error)
+  assert.matches("one\ntwo\r", read(path), 1, true)
+  assert.matches("later", read(path), 1, true)
+end)
+
 it("saves again after an undo emptied the transcript", function()
   local buf, path = session()
   vim.api.nvim_buf_call(buf, function() vim.cmd("silent undo") end)

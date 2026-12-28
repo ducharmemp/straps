@@ -26,7 +26,7 @@ mkdir -p parser
 cc -shared -fPIC -O2 -I tree-sitter-straps/src tree-sitter-straps/src/parser.c -o parser/straps.so
 ```
 
-`.gitignore` does not list `parser/`, so Git and jj treat the built `parser/straps.so` as a new file; delete it, or run `jj file untrack parser`, before you commit. `tree-sitter-straps/src/parser.c` is generated and committed, so the build needs no tree-sitter CLI. `nix build .#tree-sitter-straps` builds the same parser with Nix.
+`.gitignore` lists `/parser/`, so Git and jj ignore the built `parser/straps.so`. The repository tracks the generated `tree-sitter-straps/src/parser.c`, so the build needs no tree-sitter CLI. `nix build .#tree-sitter-straps` builds the same parser with Nix.
 
 ## Run the tests
 
@@ -50,7 +50,7 @@ nix develop --no-write-lock-file -c bash -c 'fail=0; for spec in tests/*_spec.lu
 
 The command exits 0 when every spec passes and 1 when any spec fails; it runs every spec either way and leaves your shell open.
 
-Redirect stdin from `/dev/null` as shown. With stdin attached to a socket, `tests/provider_spec.lua` ran for 20 minutes without finishing; with the redirect, it passed in 44 seconds. `tests/agent_ux_spec.lua` runs `helptags` on `doc/` and rewrites the tracked `doc/tags`; include that change in your commit.
+Redirect stdin from `/dev/null` as shown. With stdin attached to a socket, `tests/provider_spec.lua` ran for 20 minutes without finishing; with the redirect, it passed in 44 seconds. `tests/agent_ux_spec.lua` runs `helptags` on `doc/` and rewrites `doc/tags`. `.gitignore` lists `/doc/tags`, so the run leaves nothing to commit.
 
 Each spec assumes a fresh Neovim (buffers, autocmds, `PATH`, the registry
 singleton), so do not run them in one process. The root `.busted` selects

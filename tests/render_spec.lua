@@ -153,6 +153,27 @@ it("marker lines carry a conceal extmark and a role rule, inline where a fold ca
   end
 end)
 
+it("only the plain assistant marker above the exact handoff heading takes an inline rule and a fold", function()
+  for _, case in ipairs({
+    { "%%[straps:assistant]%%", "Historical handoff:", "inline", ">1" },
+    { "%%[straps:assistant]%%", "Historical handoff: notes", "overlay", 0 },
+    { "%%[straps:assistant_message]%%", "Historical handoff:", "overlay", 0 },
+  }) do
+    local b = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, { case[1], case[2], "work" })
+    registry.call("fn.render", b)
+    local positions = {}
+    for _, m in ipairs(marks_on_row(b, 1)) do positions[#positions + 1] = m[4].virt_text_pos end
+    assert.are.same({ case[3] }, positions)
+    local shown = vim.api.nvim_get_current_buf()
+    vim.api.nvim_set_current_buf(b)
+    local level = require("straps.ui").foldexpr(1)
+    vim.api.nvim_set_current_buf(shown)
+    vim.api.nvim_buf_delete(b, { force = true })
+    assert.are.equal(case[4], level)
+  end
+end)
+
 it("role rules read apart: per-role bar char + role-colored lead", function()
   local function rule_chunks(lnum, pos)
     for _, m in ipairs(marks_on_row(buf, lnum)) do

@@ -1,6 +1,7 @@
 -- straps/layers/agents.lua — the AGENTS layer: peer awareness, spawning
 -- subagents (spawn/spawn_wait/fanout), the agents/models tools, and the run/turn
--- lifecycle hooks. Future prompt-fragment slot: fn.system_prompt_layer.agents.
+-- lifecycle hooks. tools.lua registers the
+-- layer's prompt-fragment slot, fn.system_prompt_layer.agents, which returns ''.
 
 local M = {}
 
@@ -388,13 +389,14 @@ local function spawn(input, ctx, prepare_route)
       end)
     end)
   end
+  local show_note = ""
   if input.show then
-    pcall(function()
-      local prev = vim.api.nvim_get_current_win()
-      vim.cmd("botright vsplit")
-      vim.api.nvim_win_set_buf(vim.api.nvim_get_current_win(), child)
-      pcall(vim.api.nvim_set_current_win, prev)
+    local placed, wins = pcall(function()
+      return require("straps.registry").call("fn.place_view",
+        { kind = "session", bufs = { child }, title = vim.b[child].straps_task }, ctx or {})
     end)
+    if not placed then show_note = "\n[show=true failed: " .. tostring(wins) .. "]"
+    elseif not wins then show_note = "\n[the transcript is stored for the user; it is not on screen]" end
   end
 
   -- Fire-and-return: the child is now running on its own coroutine. Report its
@@ -409,7 +411,7 @@ local function spawn(input, ctx, prepare_route)
     out = out .. "\nthis session is permission-gated, so the child was made read-only;"
       .. " pass allow={...} within your own grants to delegate writes"
   end
-  return out
+  return out .. show_note
 end
 return function(input, ctx, prepare_route)
   if input.max_turns ~= nil then

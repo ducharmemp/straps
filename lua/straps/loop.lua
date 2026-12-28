@@ -210,6 +210,8 @@ end
 
 local evidence = require("straps.evidence")
 
+local text_version = require("straps.text_version")
+
 local function append_assistant(bufnr, phase, text)
   local state = require("straps.state")
   state.append(bufnr, "assistant", { phase = phase }, "")
@@ -246,7 +248,7 @@ end
 
 local function write_delta(bufnr, stream, ev)
   local state = require("straps.state")
-  if stream.tick ~= vim.api.nvim_buf_get_changedtick(bufnr) then stream.differs = true end
+  if stream.tick ~= text_version(bufnr) then stream.differs = true end
   local newest = not stream.differs
   local item = stream.items[ev.output_index]
   if not item then
@@ -277,7 +279,7 @@ local function write_delta(bufnr, stream, ev)
     item.order = #stream.written
     open_item(bufnr, item, item.text)
   end
-  stream.tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  stream.tick = text_version(bufnr)
 end
 
 local function finish_item(bufnr, stream, item)
@@ -551,7 +553,23 @@ end
 
 local command_tools = { bash = true, run_in_terminal = true, run_quickfix = true }
 
+local handle_tools = { tee = true, peek = true }
+
+local function is_finite_integer(value)
+  return type(value) == "number" and value % 1 == 0
+end
+
+local function reported_exit(result)
+  local decoded, header = pcall(vim.json.decode, result:match("^[^\n]*"))
+  if not decoded or type(header) ~= "table" then return end
+  if header.timed_out == true then return 124 end
+  if not is_finite_integer(header.exit) then return end
+  if header.exit ~= 0 then return header.exit end
+  if is_finite_integer(header.signal) and header.signal ~= 0 then return 128 + header.signal end
+end
+
 local function exit_code(name, result)
+  if handle_tools[name] and registry.is_default("tool." .. name) then return reported_exit(result) end
   if not command_tools[name] or not registry.is_default("tool." .. name) then return end
   local first = result:match("^exit code: [^\n]*")
   if not first or first == "exit code: 0" then return end
@@ -1030,7 +1048,7 @@ local function review_goal(bufnr, ctx, run, tick, content, last_turn)
     if run.cancelled then return false, "run cancelled" end
     if run.done or runs[bufnr] ~= run or not vim.api.nvim_buf_is_loaded(bufnr) then return false, "run ended" end
     if steering_pending(bufnr) then return false, "steering pending" end
-    if vim.api.nvim_buf_get_changedtick(bufnr) ~= tick then return false, "transcript changed" end
+    if text_version(bufnr) ~= tick then return false, "transcript changed" end
     return true
   end
   local claim = {}
@@ -1083,8 +1101,10 @@ local function run_turns(bufnr, ctx, run)
       require("straps.buffer_reasoning").clear(bufnr)
       run.reasoning = nil
     end
-    if ctx.rollover_guard then ctx.rollover_guard() end
-    local ok, result = pcall(registry.call, "fn.provider", request, ctx)
+    local ok, result = pcall(function()
+      if ctx.rollover_guard then ctx.rollover_guard() end
+      return registry.call("fn.provider", request, ctx)
+    end)
     reasoning.release(request)
     return ok, result
   end
@@ -1142,16 +1162,22 @@ local function run_turns(bufnr, ctx, run)
     registry.call_hooks("hook.on_turn_start", ctx, turn)
     if continuation and drain_steering(bufnr) then continuation = nil end
     local rollover_retries = 0
+    local function retry_with_steering()
+      assert(rollover_retries < 3, "rollover: steering interrupted four attempts")
+      rollover_retries = rollover_retries + 1
+      drain_steering(bufnr)
+      continuation = nil
+    end
     ::prepare_request::
     state.ensure_loaded(bufnr)
-    local parsed_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+    local parsed_tick = text_version(bufnr)
     local parsed = read_transcript(bufnr)
     -- Newer models (including the default) reject a request that ends on an
     -- assistant message — assistant prefill is unsupported — so fail here,
     -- not with an opaque HTTP 400 after a round trip.
     local function can_continue()
       return continuation and not run.cancelled and runs[bufnr] == run and route_current(continuation.route)
-        and continuation.tick == vim.api.nvim_buf_get_changedtick(bufnr) and not steering_pending(bufnr)
+        and continuation.tick == text_version(bufnr) and not steering_pending(bufnr)
     end
     if continuation and not can_continue() then return invalid_continuation() end
     if not continuation and (#parsed.messages == 0 or parsed.messages[#parsed.messages].role ~= "user") then
@@ -1167,7 +1193,7 @@ local function run_turns(bufnr, ctx, run)
     if turn == 1 and rollover_retries == 0 then
       require("straps.session_tools").restore(bufnr, ctx, confirm_then_before_tool)
       if run.cancelled then return cancelled_note() end
-      if vim.api.nvim_buf_get_changedtick(bufnr) ~= parsed_tick then
+      if text_version(bufnr) ~= parsed_tick then
         local current = read_transcript(bufnr)
         assert(parsed.system == current.system and vim.deep_equal(parsed.messages, current.messages),
           "Transcript changed during session tool review. Submit again.")
@@ -1187,19 +1213,22 @@ local function run_turns(bufnr, ctx, run)
     local system = evidence.system(parsed.system, ok_note and note)
     local request = { system = system, messages = parsed.messages, tools = tools }
     local final_guard, observe_rollover
+    local function same_transcript()
+      local live = read_transcript(bufnr)
+      return live.system == parsed.system and vim.deep_equal(live.messages, parsed.messages)
+    end
     if continuation and not can_continue() then return invalid_continuation() end
     if run.image then
       assert(not require("straps.context_management").has_pending(bufnr), "PNG submission cannot use pending retrieval")
       run.image.check(request)
     elseif not management.rollover_protected(bufnr) then
-      local function validate(after_summary)
+      local function validate()
         assert(not run.cancelled and runs[bufnr] == run, "rollover: run cancelled")
         assert(not management.rollover_protected(bufnr), "rollover: transcript protection changed")
-        if steering_pending(bufnr) then
-          assert(after_summary, "rollover: steering pending")
-          return false
-        end
-        assert(vim.api.nvim_buf_get_changedtick(bufnr) == parsed_tick, "rollover: transcript changed")
+        if steering_pending(bufnr) then return false end
+        local tick = text_version(bufnr)
+        assert(tick == parsed_tick or same_transcript(), "rollover: transcript changed")
+        parsed_tick = tick
         assert(not continuation or can_continue(), "rollover: continuation changed")
         return true
       end
@@ -1217,13 +1246,11 @@ local function run_turns(bufnr, ctx, run)
         assert(live.system == parsed.system and vim.deep_equal(live.messages, request.messages), 'rollover: history changed')
         return reasoning.snapshot(bufnr, run.reasoning, route, parsed.messages, parsed.system, guard)
       end
-      rolled, final_guard, retry = require('straps.rollover').prepare(bufnr, ctx, request, validate, replay_bytes, run.goal, snapshot)
+      rolled, final_guard, retry = require('straps.rollover').prepare(bufnr, ctx, request, validate, replay_bytes, run.goal, snapshot,
+        function() progress(bufnr, ctx, { type = "rollover" }, "rolling over") end)
       observe_rollover = true
       if retry then
-        assert(rollover_retries < 3, "rollover: steering interrupted four summaries")
-        rollover_retries = rollover_retries + 1
-        drain_steering(bufnr)
-        continuation = nil
+        retry_with_steering()
         goto prepare_request
       end
       if rolled then
@@ -1231,7 +1258,7 @@ local function run_turns(bufnr, ctx, run)
         require("straps.buffer_reasoning").clear(bufnr)
         run.reasoning = nil
         parsed = read_transcript(bufnr)
-        parsed_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+        parsed_tick = text_version(bufnr)
         request = { system = system, messages = parsed.messages, tools = tools }
       end
     end
@@ -1247,9 +1274,9 @@ local function run_turns(bufnr, ctx, run)
       error(capture_status.error or "could not capture pending retrieval", 0)
     end
     if continuation and not can_continue() then return invalid_continuation() end
-    local original_history = parsed_tick == vim.api.nvim_buf_get_changedtick(bufnr)
+    local original_history = parsed_tick == text_version(bufnr)
     local render_start = state.transcript_end(bufnr)
-    local turn_tick, sources = vim.api.nvim_buf_get_changedtick(bufnr), evidence.sources(request)
+    local turn_tick, sources = text_version(bufnr), evidence.sources(request)
     local stream = { items = {}, written = {}, tick = turn_tick }
     run.stream = stream
     if continuation then continuation.tick = turn_tick end
@@ -1262,6 +1289,7 @@ local function run_turns(bufnr, ctx, run)
       ctx.continue_guard = function(route) return can_continue() == true and vim.deep_equal(route, continuation.route) end
     end
     local dispatched, resp, observation
+    local steered = false
     local rollover = require("straps.rollover")
     rollover.clear(bufnr)
     if run.image then
@@ -1273,8 +1301,11 @@ local function run_turns(bufnr, ctx, run)
     else
       if final_guard then
         ctx.rollover_guard = function(prepared)
-          assert(not run.cancelled and runs[bufnr] == run and not steering_pending(bufnr)
-            and vim.api.nvim_buf_get_changedtick(bufnr) == turn_tick, "rollover: successor changed before dispatch")
+          assert(not run.cancelled and runs[bufnr] == run, "rollover: run cancelled")
+          steered = steering_pending(bufnr)
+          local tick = text_version(bufnr)
+          assert(not steered and (tick == turn_tick or same_transcript()), "rollover: successor changed before dispatch")
+          turn_tick, stream.tick = tick, tick
           if not vim.deep_equal(registry.call("fn.build_tools"), tools) then error("rollover: tools changed before dispatch") end
           final_guard(prepared)
         end
@@ -1294,6 +1325,10 @@ local function run_turns(bufnr, ctx, run)
       or (type(resp.content) == "table" and vim.iter(resp.content):all(function(b) return type(b) == "table" end)))
     local cancelled = run.cancelled or (well_formed and resp.stop_reason == "cancelled")
     if cancelled or not well_formed then finish_stream(bufnr, stream) end
+    if steered then
+      retry_with_steering()
+      goto prepare_request
+    end
     if not dispatched then error(resp, 0) end
     if cancelled then
       return cancelled_note()
@@ -1344,7 +1379,7 @@ local function run_turns(bufnr, ctx, run)
     end
     local rendered_tick, declaration_count = nil, 0
     local has_text = false
-    if stream.tick ~= vim.api.nvim_buf_get_changedtick(bufnr) then stream.differs = true end
+    if stream.tick ~= text_version(bufnr) then stream.differs = true end
     run.turn_blocks, run.turn_items, run.turn_appended = tool_blocks, {}, {}
     local first = vim.iter(resp.content or {}):find(function(b)
       return b.type == "tool_use" or (b.type == "text" and state.has_visible_text(b.text))
@@ -1379,7 +1414,7 @@ local function run_turns(bufnr, ctx, run)
           finish_item(bufnr, stream, item)
           text, row = item.text, item_row(bufnr, item)
         end
-        rendered_tick = vim.api.nvim_buf_get_changedtick(bufnr)
+        rendered_tick = text_version(bufnr)
         if not evidence.declaration_only(vim.split(text, "\n", { plain = true })) then has_text = true end
         local finished = resp.complete ~= false and (resp.stop_reason == "end_turn" or resp.stop_reason == "tool_use")
         if finished and row then declaration_count = evidence.bind(bufnr, sources, row + 1, declaration_count) end
@@ -1600,12 +1635,13 @@ local function run_turns(bufnr, ctx, run)
           return "truncated"
         end
         if not stream.differs and resp.complete == true and resp.stop_reason == "end_turn" and resp.progress_only == true
-          and original_history and rendered_tick == vim.api.nvim_buf_get_changedtick(bufnr)
+          and original_history and rendered_tick == text_version(bufnr)
           and n_calls == 0 and not image_request and route_current(resp.continue_route) then
-          continuation = { tick = vim.api.nvim_buf_get_changedtick(bufnr), route = resp.continue_route }
+          state.persist(bufnr)
+          continuation = { tick = rendered_tick, route = resp.continue_route }
         elseif run.goal then
           if resp.progress_only then return "unverified", "invalid progress continuation" end
-          if stream.differs or not original_history or rendered_tick ~= vim.api.nvim_buf_get_changedtick(bufnr) then
+          if stream.differs or not original_history or rendered_tick ~= text_version(bufnr) then
             return "unverified", "the transcript differs from the proposed answer"
           end
           local outcome, reason = review_goal(bufnr, ctx, run, rendered_tick, resp.content, turn == max_turns)

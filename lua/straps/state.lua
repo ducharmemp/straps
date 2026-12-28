@@ -38,6 +38,8 @@ function M.marker_kind(kind, attrs)
   end
   return "assistant_message"
 end
+M.HANDOFF_HEADING = "Historical handoff:"
+M.PREDECESSOR_LABEL = "[straps] Predecessor session path: "
 local DRAFT_MARKER = "%%[straps:draft]%%"
 local drafts = {}
 local watched = {}
@@ -284,16 +286,54 @@ end
 local line_ends = { unix = "\n", dos = "\r\n", mac = "\r" }
 local UTF8_BOM = "\239\187\191"
 
+function M.unix_text(text, fileformat)
+  if fileformat == "mac" then return (text:gsub("[\r\n]", { ["\r"] = "\n", ["\n"] = "\r" })) end
+  if fileformat == "dos" then return (text:gsub("\r\n", "\n")) end
+  return text
+end
+
 local function file_ends(bufnr, written)
   local bo = vim.bo[bufnr]
-  local line_end = line_ends[bo.fileformat]
+  local line_end = bo.binary and "\n" or line_ends[bo.fileformat]
   local ended = bo.endofline or (written and bo.fixendofline and not bo.binary)
-  return bo.bomb and UTF8_BOM or "", line_end, ended and line_end or ""
+  return bo.bomb and not bo.binary and UTF8_BOM or "", line_end, ended and line_end or ""
+end
+
+local function joined_lines(bufnr, first, last, line_end)
+  local text = table.concat(vim.api.nvim_buf_get_lines(bufnr, first, last, false), line_end == "\r" and "\n" or line_end)
+  if line_end == "\r" then return M.unix_text(text, "mac") end
+  return text
 end
 
 local function buffer_bytes(bufnr, written)
   local head, line_end, tail = file_ends(bufnr, written)
-  return head .. table.concat(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false), line_end) .. tail
+  return head .. joined_lines(bufnr, 0, -1, line_end) .. tail
+end
+
+function M.written_bytes(bufnr)
+  return buffer_bytes(bufnr, true)
+end
+
+local function saved_ends(bufnr)
+  local known = saved_files[bufnr]
+  if known and known.path == vim.api.nvim_buf_get_name(bufnr) then return known.head, known.line_end end
+  return file_ends(bufnr)
+end
+
+function M.saved_fileformat(bufnr)
+  local _, line_end = saved_ends(bufnr)
+  return line_end == "\r\n" and "dos" or line_end == "\r" and "mac" or "unix"
+end
+
+function M.saved_byte_order_mark(bufnr)
+  return (saved_ends(bufnr)) ~= ""
+end
+
+function M.saved_transcript_text(bufnr, bytes)
+  if type(bytes) ~= "string" then return nil end
+  local head = saved_ends(bufnr)
+  if vim.startswith(bytes, head) then bytes = bytes:sub(#head + 1) end
+  return M.unix_text(bytes, M.saved_fileformat(bufnr))
 end
 
 local CHUNK_LINES = 256
@@ -315,7 +355,7 @@ local function written_chunks(bufnr, line_end)
   first_changed_row[bufnr] = math.huge
   local count = vim.api.nvim_buf_line_count(bufnr)
   for row = math.floor(changed / CHUNK_LINES) * CHUNK_LINES, count - 1, CHUNK_LINES do
-    chunks[row / CHUNK_LINES + 1] = table.concat(vim.api.nvim_buf_get_lines(bufnr, row, row + CHUNK_LINES, false), line_end)
+    chunks[row / CHUNK_LINES + 1] = joined_lines(bufnr, row, row + CHUNK_LINES, line_end)
   end
   for i = #chunks, math.ceil(count / CHUNK_LINES) + 1, -1 do chunks[i] = nil end
   return chunks
@@ -363,6 +403,69 @@ end
 
 M.fitting_notice = fitting_notice
 
+local function predecessor_line(lines)
+  for i, line in ipairs(lines) do
+    if vim.startswith(line, M.PREDECESSOR_LABEL) and lines[i - 1] == "%%[straps:user]%%" then return line end
+  end
+end
+
+local function loaded_undofile(path)
+  local undodir = vim.go.undodir
+  for entry in (undodir:gsub("\\,", "\0") .. ","):gmatch(" *([^,]*),") do
+    if vim.fn.isdirectory((entry:gsub("%z", ","))) == 1 then
+      vim.go.undodir = entry:gsub("%z", "\\,")
+      local ok, undofile = pcall(vim.fn.undofile, path)
+      vim.go.undodir = undodir
+      assert(ok, undofile)
+      if vim.fn.filereadable(undofile) == 1 then return undofile end
+    end
+  end
+end
+
+local function oldest_saved_lines(lines, undofile, entries)
+  local scratch = vim.api.nvim_create_buf(false, true)
+  vim.bo[scratch].modifiable = true
+  local ok, oldest = pcall(vim.api.nvim_buf_call, scratch, function()
+    vim.api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
+    vim.cmd("silent rundo " .. vim.fn.fnameescape(undofile))
+    if not vim.deep_equal(vim.fn.undotree().entries, entries) then return end
+    vim.cmd("silent undo 0")
+    return vim.api.nvim_buf_get_lines(scratch, 0, -1, false)
+  end)
+  vim.api.nvim_buf_delete(scratch, { force = true })
+  return ok and oldest or nil
+end
+
+local function clear_undo(bufnr)
+  local bo = vim.bo[bufnr]
+  local undolevels, modifiable, readonly, modified = bo.undolevels, bo.modifiable, bo.readonly, bo.modified
+  bo.undolevels, bo.modifiable, bo.readonly = -1, true, false
+  local ok, err = pcall(vim.cmd, ("lockmarks lua vim.api.nvim_buf_set_text(%d, 0, 0, 0, 0, { '' })"):format(bufnr))
+  bo.undolevels, bo.modifiable, bo.readonly, bo.modified = undolevels, modifiable, readonly, modified
+  assert(ok, err)
+end
+
+local drop_predecessor_undo
+function drop_predecessor_undo(bufnr)
+  if not vim.bo[bufnr].undofile then return end
+  local entries = vim.fn.undotree(bufnr).entries
+  if #entries == 0 then return end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local line = predecessor_line(lines)
+  local undofile = line and loaded_undofile(vim.api.nvim_buf_get_name(bufnr))
+  if not undofile then return end
+  if vim.fn.getcmdwintype() ~= "" then
+    vim.api.nvim_create_autocmd("CmdwinLeave", { once = true, callback = vim.schedule_wrap(function()
+      if vim.api.nvim_buf_is_loaded(bufnr) then pcall(drop_predecessor_undo, bufnr) end
+    end) })
+    return
+  end
+  local oldest = oldest_saved_lines(lines, undofile, entries)
+  if not oldest or vim.tbl_contains(oldest, line) then return end
+  clear_undo(bufnr)
+  M.reset_draft(bufnr)
+end
+
 function M.note_loaded(bufnr)
   bufnr = buffer_number(bufnr)
   local bo, path = vim.bo[bufnr], vim.api.nvim_buf_get_name(bufnr)
@@ -370,11 +473,13 @@ function M.note_loaded(bufnr)
     if bo.fileencoding ~= "utf-8" then bo.fileencoding = "utf-8" end
     return
   end
+  pcall(drop_predecessor_undo, bufnr)
   local stamp, bytes = file_stamp(path), read_bytes(path)
+  stamp.head, stamp.line_end = file_ends(bufnr)
   local modified = false
   if bytes and not (bo.fileencoding:match("^ucs") or bo.fileencoding:match("^utf%-[13]")) then
     local text = vim.startswith(bytes, UTF8_BOM) and bytes:sub(#UTF8_BOM + 1) or bytes
-    if bo.fileformat ~= "unix" then text = text:gsub(line_ends[bo.fileformat], "\n") end
+    text = M.unix_text(text, bo.fileformat)
     local valid = M.utf8_decode(text)
     local lines = vim.split((valid:gsub("\n$", "")), "\n", { plain = true })
     if not vim.deep_equal(lines, vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) then
@@ -431,6 +536,7 @@ local function file_differs(bufnr)
   elseif bytes ~= "" and bytes ~= buffer_bytes(bufnr, true) then
     return true
   end
+  now.head, now.line_end = saved_ends(bufnr)
   record_bytes(bufnr, now, bytes)
   return false
 end
@@ -447,7 +553,10 @@ local function note_unseen_write(bufnr)
   local now = file_stamp(vim.api.nvim_buf_get_name(bufnr))
   if now.size == nil or same_stamp(saved_files[bufnr], now) then return end
   local bytes = read_bytes(now.path)
-  if bytes and bytes == buffer_bytes(bufnr) then record_bytes(bufnr, now, bytes) end
+  if bytes and bytes == buffer_bytes(bufnr) then
+    now.head, now.line_end = file_ends(bufnr)
+    record_bytes(bufnr, now, bytes)
+  end
 end
 
 local function holds_transcript(bufnr)
@@ -1460,10 +1569,11 @@ function M.write_transcript(bufnr)
 end
 
 function M.with_transcript_options(load)
-  local modelines, encodings = vim.o.modelines, vim.go.fileencodings
+  local modelines, encodings, formats = vim.o.modelines, vim.go.fileencodings, vim.go.fileformats
   vim.o.modelines, vim.go.fileencodings = 0, "utf-8"
+  vim.go.fileformats = formats:find("mac", 1, true) and "unix,dos,mac" or "unix,dos"
   local ok, err = pcall(load)
-  vim.o.modelines, vim.go.fileencodings = modelines, encodings
+  vim.o.modelines, vim.go.fileencodings, vim.go.fileformats = modelines, encodings, formats
   assert(ok, err)
 end
 

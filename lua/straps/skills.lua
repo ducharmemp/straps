@@ -52,7 +52,7 @@ Hook catalog
 - hook.on_file_result(name, files, ctx). Fan-out. Observes successful read_file and glob results; return values have
   no effect. No default.
 - hook.on_progress(ev, ctx). Single-entry. Progress display; ev.type is start, thinking, tool, tool_done, gate,
-  steer_queued or done. The default draws the indicator on the session buffer.
+  rollover, steer_queued or done. The default draws the indicator on the session buffer.
 - hook.on_define(entry). Single-entry. Straps calls it after each registry definition except guard definitions. No
   default.
 - hook.confirm(name, input, ctx, call_id) -> allowed, reason, source. Single-entry. The permission gate for the model's
@@ -121,7 +121,7 @@ hand edit.
 
 local MANAGING_CONTEXT_SRC = [==[
 This skill covers what happens to earlier transcript content and how to get exact output back. The transcript_excise
-tool doc covers excising, and the core prompt's "# Tool use" covers small reads and capture/pipe.
+tool doc covers excising, and the core prompt's "# Tool use" covers small reads and capture, pipe, tee and peek.
 
 Rollover
 
@@ -131,6 +131,15 @@ allowance is unknown, or when fn.provider, the route's provider function or its 
 predecessor keeps the full transcript at its original path. The new file names that path in a user block:
 
   [straps] Predecessor session path: "<path>"
+
+The summary can leave out or misstate facts. Straps asks for a last section, "Not in this handoff", that names the
+gaps the previous session knew about. The section can be missing or incomplete. Straps copies the original and the
+latest marked user message and the newest ask_user answers. The user block after the summary counts the user messages,
+messages from other agents and answers that Straps did not copy, and the tool outputs that it removed before the
+summary was written. It does not count Straps notices or data piped into a copied message. The counts cover one
+rollover, and the block says when the predecessor continues an earlier file. Treat what the new file does not mention
+as unknown. After several rollovers, a fact can be in an earlier session file; each file that continues another one
+names it.
 
 The summary does not keep exact tool output. When you need an exact earlier result (a command's output, a file's
 former content, a line number), read the predecessor with read_file and offset/limit, or grep it.
@@ -218,7 +227,7 @@ complete filter:
         and input.command is a git push with --force, -f or a +refspec:
       return false, "force push is blocked by the user's guard"
 
-Commands reach the gate as bash (capture and pipe commands too), run_in_terminal and run_quickfix, all with
+Commands reach the gate as bash (capture, pipe, tee and peek commands too), run_in_terminal and run_quickfix, all with
 input.command; a session tool that runs a shell command reaches the gate under its own name. Write the real guard with
 require("straps.registry").define({ name = "hook.guard.<name>", kind = "hook", doc = ..., source = <Lua returning the
 function> }). Matching shell text misses commands that quoting, aliases, scripts or subshells hide: tell the user so,

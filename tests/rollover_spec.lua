@@ -2,7 +2,7 @@ local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h")
 vim.opt.rtp:prepend(root)
 package.path = root .. "/lua/?.lua;" .. root .. "/lua/?/init.lua;" .. package.path
 vim.env.XDG_CONFIG_HOME = vim.fn.tempname()
-local cfg = require("straps").setup({ model = "example", models = { { id = "example", context = 5000 } } }).config
+local cfg = require("straps").setup({ model = "example", models = { { id = "example", context = 9000 } } }).config
 local rollover = require("straps.rollover")
 local provenance = require("straps.provenance")
 local state = require("straps.state")
@@ -29,7 +29,7 @@ describe("whole transcript rollover", function()
     vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. ".straps")
     local lines = { "%%[straps:system]%% instructions" }
     vim.list_extend(lines, provenance.user_lines(human, true))
-    vim.list_extend(lines, { "%%[straps:assistant]%%", string.rep("a", 8900), "%%[straps:tool_use]%% {\"id\":\"1\",\"name\":\"tool\"}", "{}",
+    vim.list_extend(lines, { "%%[straps:assistant]%%", string.rep("a", 17100), "%%[straps:tool_use]%% {\"id\":\"1\",\"name\":\"tool\"}", "{}",
       "%%[straps:tool_result]%% {\"id\":\"1\"}", "evidence" })
     vim.list_extend(lines, provenance.user_lines(human, false))
     vim.list_extend(lines, { "%%[straps:draft]%%", "" })
@@ -60,7 +60,7 @@ describe("whole transcript rollover", function()
   after_each(function()
     store.capture, store.commit, registry.call = capture, commit, call
     vim.api.nvim_buf_delete(buf, { force = true })
-    cfg.models[1].context = 5000
+    cfg.models[1].context = 9000
   end)
   it("appends one handoff request to the ordinary prefix and activates a literal successor", function()
     local ordinary = vim.deepcopy(req)
@@ -77,6 +77,10 @@ describe("whole transcript rollover", function()
     assert.same(1, #last.content)
     assert.same("text", last.content[1].type)
     assert.matches("^Write a historical handoff", last.content[1].text)
+    assert.matches("in at most 12000 bytes", last.content[1].text, 1, true)
+    assert.matches("the user did not write it", last.content[1].text, 1, true)
+    assert.matches('End with a section headed "Not in this handoff", and keep room for it', last.content[1].text, 1, true)
+    assert.matches("Carry over the paths of earlier session files", last.content[1].text, 1, true)
     guard()
     vim.b[buf].straps_model = "other-model"
     assert.has_error(function() guard() end, "rollover: successor provider changed")
@@ -158,17 +162,67 @@ describe("whole transcript rollover", function()
     assert.equals(1, #vim.tbl_filter(function(name) return name == "tool_use:q1" end, blocks))
     assert.truthy(vim.tbl_contains(candidate, "user answered: new"))
     assert.is_false(vim.tbl_contains(candidate, "user answered: old"))
+    assert.matches("Not copied from the predecessor session file: 1 user answer.", candidate[#candidate], 1, true)
   end)
   it("copies the newest answers when all of them pass the size limit", function()
     local stop = state.transcript_end(buf)
-    vim.api.nvim_buf_set_lines(buf, stop, stop, false, with_answers({ "ask_user", "user answered: " .. ("a"):rep(5000) },
-      { "ask_user", "user answered: " .. ("b"):rep(20000) }, { "ask_user", "user answered: " .. ("c"):rep(11000) }))
+    vim.api.nvim_buf_set_lines(buf, stop, stop, false, vim.list_extend(with_answers({ "ask_user", "user answered: " .. ("a"):rep(5000) },
+      { "ask_user", "user answered: " .. ("b"):rep(20000) }, { "ask_user", "user answered: old" }),
+      { '%%[straps:tool_result]%% {"id":"q3"}', "user answered: " .. ("c"):rep(11000) }))
     req.messages = state.parse(buf).messages
     fill_context()
     run()
     local blocks, answers = copied()
     assert.equals(2, answers)
     assert.is_false(vim.tbl_contains(blocks, "tool_use:q1"))
+    assert.matches("Not copied from the predecessor session file: 2 user answers.", candidate[#candidate], 1, true)
+  end)
+  it("tells the agent how many user messages were not copied, and nothing when all were", function()
+    run()
+    assert.is_nil(candidate[#candidate]:find("Not copied", 1, true))
+    assert.is_nil(candidate[#candidate]:find("Removed before", 1, true))
+    local at = #state.transcript_lines(buf) - #provenance.user_lines(human, false)
+    for _, text in ipairs({ "second", "third" }) do vim.api.nvim_buf_set_lines(buf, at, at, false, provenance.user_lines(text, false)) end
+    req.messages = state.parse(buf).messages
+    run()
+    local counted = "Not copied from the predecessor session file: 2 user messages."
+    assert.matches(counted, candidate[#candidate], 1, true)
+    rollover.prepare(buf, ctx, req, function() return true end, nil, { text = "Work on this outcome: example" })
+    assert.equals("Work on this outcome: example", candidate[#candidate])
+    assert.matches(counted, candidate[#candidate - 1], 1, true)
+  end)
+  it("tells the agent about messages without a sender and an earlier session file", function()
+    run()
+    assert.is_nil(candidate[#candidate]:find("without a recorded sender", 1, true))
+    assert.is_nil(candidate[#candidate]:find("continues an earlier session file", 1, true))
+    vim.api.nvim_buf_set_lines(buf, 1, 1, false, { "%%[straps:user]%%", '[straps] Predecessor session path: "/tmp/first.straps"' })
+    local at = #state.transcript_lines(buf) - #provenance.user_lines(human, false)
+    vim.api.nvim_buf_set_lines(buf, at, at, false, { "%%[straps:user]%%", "typed by hand", "%%[straps:user]%%", "[straps] a notice" })
+    req.messages = state.parse(buf).messages
+    run()
+    assert.matches("Not copied from the predecessor session file: 1 user-role message without a recorded sender.", candidate[#candidate], 1, true)
+    assert.matches("The predecessor session file continues an earlier session file", candidate[#candidate], 1, true)
+  end)
+  it("tells the agent about messages from other agents", function()
+    local at = #state.transcript_lines(buf) - #provenance.user_lines(human, false)
+    local message = vim.split("%%[straps:user]%%\n" .. state.agent_message("lead", 7, "port the parser"), "\n", { plain = true })
+    vim.api.nvim_buf_set_lines(buf, at, at, false, message)
+    req.messages = state.parse(buf).messages
+    run()
+    assert.matches("Not copied from the predecessor session file: 1 message from other agents.", candidate[#candidate], 1, true)
+    assert.is_nil(candidate[#candidate]:find("without a recorded sender", 1, true))
+  end)
+  it("counts a goal that ended and does not count the active goal", function()
+    local at = #state.transcript_lines(buf) - #provenance.user_lines(human, false)
+    vim.api.nvim_buf_set_lines(buf, at, at, false, { "%%[straps:user]%%", "Work on this outcome: example", "%%[straps:user]%%",
+      "[straps] Continue the active goal using the historical handoff above.", "", "  Work on this outcome: example" })
+    req.messages = state.parse(buf).messages
+    rollover.prepare(buf, ctx, req, function() return true end, nil, { text = "\n  Work on this outcome: example\n" })
+    assert.is_nil(table.concat(candidate, "\n"):find("without a recorded sender", 1, true))
+    rollover.prepare(buf, ctx, req, function() return true end, nil, { text = "example" })
+    assert.matches("2 user-role messages without a recorded sender.", candidate[#candidate - 1], 1, true)
+    run()
+    assert.matches("2 user-role messages without a recorded sender.", candidate[#candidate], 1, true)
   end)
   it("leaves below-pressure and unknown models alone", function()
     cfg.models[1].context = 100000
@@ -201,9 +255,12 @@ describe("whole transcript rollover", function()
     req.messages = state.parse(buf).messages
     run()
     assert.matches("Continue the current work", table.concat(candidate, "\n"), 1, true)
+    assert.matches("Treat what they do not mention as unknown", candidate[#candidate], 1, true)
+    assert.matches("messages and answers copied above can also be incomplete", candidate[#candidate], 1, true)
+    assert.matches("any earlier session file that it names", candidate[#candidate], 1, true)
   end)
   it("subtracts the actual output allowance from combined context", function()
-    cfg.models[1].context_limit = 4080
+    cfg.models[1].context_limit = 8800
     local ok, err = pcall(run)
     cfg.models[1].context_limit = nil
     assert.is_false(ok)
@@ -225,18 +282,19 @@ describe("whole transcript rollover", function()
       local id = tostring(i)
       req.messages[#req.messages + 1] = { role = 'assistant', content = { { type = 'tool_use', id = id, name = name, input = {} } } }
       req.messages[#req.messages + 1] = { role = 'user', content = {
-        { type = 'tool_result', tool_use_id = id, content = name:rep(({ 1500, 600, 100, 100 })[i]) } } }
+        { type = 'tool_result', tool_use_id = id, content = name:rep(({ 2800, 1050, 100, 100 })[i]) } } }
     end
     local original = vim.deepcopy(req.messages)
     run()
     check('sent', calls, 1)
     check('source', req.messages, original)
     check('omitted', ask.messages[5].content[1].content, '[straps] Tool output omitted for rollover.')
+    check('reported', candidate[#candidate]:match('Removed before the handoff was written: (.*)$'), '1 tool output. Look for the removed text in the predecessor session file.')
     original[5].content[1].content = ask.messages[5].content[1].content
     check('preserved', vim.list_slice(ask.messages, 1, #original), original)
   end)
   it('checks the original reasoning snapshot even after reducing the summary', function()
-    cfg.models[1].context = 6000
+    cfg.models[1].context = 9000
     req.messages[3].content[1].content = ('x'):rep(12000)
     local version = 0
     local _, err = pcall(rollover.prepare, buf, ctx, req, function() return true end, nil, nil, function(r)
@@ -253,7 +311,7 @@ describe("whole transcript rollover", function()
       table.insert(req.messages[2].content, { type = 'tool_use', id = id, name = 'grep', input = {} })
       table.insert(results, tonumber(id), { type = 'tool_result', tool_use_id = id, content = id == '3' and ('x'):rep(12000) or notice .. 'xx' })
     end
-    cfg.models[1].context = 6000
+    cfg.models[1].context = 9400
     run()
     local bytes = #vim.json.encode(ask) - 2
     while math.ceil(bytes * 1.3 / 3) == math.ceil((bytes + 2) * 1.3 / 3) do
@@ -272,7 +330,7 @@ describe("whole transcript rollover", function()
   end)
   it("accepts a successor one token below 90% and rejects it at 90%", function()
     local _, guard = run()
-    local target = math.floor((4499 - 64) * 3 / 1.3)
+    local target = math.floor((8099 - 64) * 3 / 1.3)
     response.content[1].text = summary .. string.rep("x", target - #vim.json.encode(prepared.body))
     _, guard = run()
     assert.is_true(pcall(guard, prepared))
@@ -281,7 +339,7 @@ describe("whole transcript rollover", function()
     refuse("successor remains", 1)
   end)
   it("refuses an oversized successor without retrying", function()
-    response.content[1].text = string.rep("x", 10000)
+    response.content[1].text = string.rep("x", 18000)
     refuse("successor remains", 1)
   end)
   it("checks cancellation after generation", function()

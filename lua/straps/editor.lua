@@ -615,17 +615,6 @@ local function get_parser(buf, ft)
   return nil
 end
 
--- A window for BRAND-NEW content (a generated buffer, a diff side): always a
--- fresh split so it never replaces the file the user is reading. Focus is not
--- moved. Returns the new window id.
-local function new_split_win(cmd)
-  local cur = vim.api.nvim_get_current_win()
-  vim.cmd(cmd or "botright vsplit")
-  local w = vim.api.nvim_get_current_win()
-  pcall(vim.api.nvim_set_current_win, cur)
-  return w
-end
-
 -- A throwaway scratch buffer with content + filetype, named for legibility.
 local function scratch_buf(lines, ft, name)
   local b = vim.api.nvim_create_buf(false, true)
@@ -638,6 +627,16 @@ local function scratch_buf(lines, ft, name)
     pcall(vim.api.nvim_buf_set_name, b, name)
   end
   return b
+end
+
+local function name_view(buf, name)
+  if vim.api.nvim_buf_get_name(buf) == "" then pcall(vim.api.nvim_buf_set_name, buf, name) end
+end
+
+local function drop_unshown(bufs)
+  for _, buf in ipairs(bufs) do
+    if vim.api.nvim_buf_is_valid(buf) and #vim.fn.win_findbuf(buf) == 0 then pcall(vim.api.nvim_buf_delete, buf, { force = true }) end
+  end
 end
 
 -- Unified diff between two strings, via vim.text.diff (0.11+) or vim.diff.
@@ -2919,51 +2918,34 @@ return function(input, ctx)
   if not pcall(vim.fn.bufload, buf) then
     error("show_user: could not load " .. path, 0)
   end
-  local user_win = vim.api.nvim_get_current_win()
-  local target
-  if vim.api.nvim_win_get_buf(user_win) == buf then target = user_win end
-  if not target then
-    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-      if vim.api.nvim_win_get_buf(win) == buf then target = win break end
-    end
-  end
-  local ok, err = pcall(function()
-    if not target then
-      local anchor = user_win
-      if is_session(vim.api.nvim_win_get_buf(user_win)) then
-        for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-          if not is_session(vim.api.nvim_win_get_buf(win))
-            and vim.api.nvim_win_get_config(win).relative == "" then
-            anchor = win
-            break
-          end
-        end
-      end
-      vim.api.nvim_set_current_win(anchor)
-      vim.cmd(anchor == user_win and "botright vsplit" or "aboveleft split")
-      target = vim.api.nvim_get_current_win()
-      vim.api.nvim_win_set_buf(target, buf)
-    end
-    local line = math.max(1, math.min(tonumber(input.line) or 1, vim.api.nvim_buf_line_count(buf)))
-    local col = math.max(0, (tonumber(input.col) or 1) - 1)
-    vim.api.nvim_win_call(target, function()
-      vim.cmd("normal! m'")
-      vim.api.nvim_win_set_cursor(target, { line, col })
-      vim.cmd("normal! zz")
-    end)
-    local ns = vim.api.nvim_create_namespace("straps_show_user")
-    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    vim.api.nvim_buf_set_extmark(buf, ns, line - 1, 0, {
-      end_row = line, hl_group = "Visual", hl_eol = true,
-    })
-    vim.defer_fn(function()
-      pcall(vim.api.nvim_buf_clear_namespace, buf, ns, 0, -1)
-    end, 1500)
-  end)
-  if vim.api.nvim_win_is_valid(user_win) then pcall(vim.api.nvim_set_current_win, user_win) end
-  if not ok then error("show_user: " .. tostring(err), 0) end
-  return string.format("showing %s:%d to the user",
-    vim.fn.fnamemodify(full, ":~:."), tonumber(input.line) or 1)
+  local shown = ("%s:%d"):format(vim.fn.fnamemodify(full, ":~:."), tonumber(input.line) or 1)
+  local ok, wins = pcall(require("straps.registry").call, "fn.place_view", {
+    kind = "file",
+    bufs = { buf },
+    title = shown,
+    present = function(placed)
+      local target = placed[1]
+      local at = vim.api.nvim_win_get_buf(target)
+      local line = math.max(1, math.min(tonumber(input.line) or 1, vim.api.nvim_buf_line_count(at)))
+      local col = math.max(0, (tonumber(input.col) or 1) - 1)
+      vim.api.nvim_win_call(target, function()
+        vim.cmd("normal! m'")
+        vim.api.nvim_win_set_cursor(target, { line, col })
+        vim.cmd("normal! zz")
+      end)
+      local ns = vim.api.nvim_create_namespace("straps_show_user")
+      vim.api.nvim_buf_clear_namespace(at, ns, 0, -1)
+      vim.api.nvim_buf_set_extmark(at, ns, line - 1, 0, {
+        end_row = line, hl_group = "Visual", hl_eol = true,
+      })
+      vim.defer_fn(function()
+        pcall(vim.api.nvim_buf_clear_namespace, at, ns, 0, -1)
+      end, 1500)
+    end,
+  }, ctx or {})
+  if not ok then error("show_user: " .. tostring(wins), 0) end
+  if not wins then return "show_user: stored " .. shown .. " for the user; it is not on screen" end
+  return "showing " .. shown .. " to the user"
 end
 ]==]),
   })
@@ -3485,60 +3467,43 @@ return function(input, ctx)
     error("show_diff: pass {path, content} or {left, right}", 0)
   end
 
-  local hunks = 0
-  local ok, err = pcall(function()
-    local lb = scratch_buf(vim.split(left, "\n", { plain = true }), ft)
-    local rb = scratch_buf(vim.split(right, "\n", { plain = true }), ft)
-    vim.b[lb].straps_view = "diff"
-    vim.b[rb].straps_view = "diff"
-    local cur = vim.api.nvim_get_current_win()
-    local views = {}
-    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-      if vim.w[w].straps_view == "diff" and vim.b[vim.api.nvim_win_get_buf(w)].straps_view == "diff" then
-        views[#views + 1] = w
-      end
+  local hunks, bufs = 0, {}
+  local ok, wins = pcall(function()
+    for i, text in ipairs({ left, right }) do
+      bufs[i] = scratch_buf(vim.split(text, "\n", { plain = true }), ft)
+      vim.b[bufs[i]].straps_view = "diff"
     end
-    table.sort(views, function(a, b)
-      local pa, pb = vim.api.nvim_win_get_position(a), vim.api.nvim_win_get_position(b)
-      if pa[2] ~= pb[2] then return pa[2] < pb[2] end
-      return pa[1] < pb[1]
-    end)
-    local lw, rw = views[1], views[2]
-    for i = 3, #views do pcall(vim.api.nvim_win_close, views[i], true) end
-    if not lw then
-      lw = new_split_win()
-    end
-    vim.api.nvim_win_set_buf(lw, lb)
-    pcall(function()
-      vim.api.nvim_set_current_win(lw)
-      if not rw then
-        vim.cmd("rightbelow vsplit")
-        rw = vim.api.nvim_get_current_win()
-      end
-      vim.api.nvim_win_set_buf(rw, rb)
-      vim.w[lw].straps_view = "diff"
-      vim.w[rw].straps_view = "diff"
-      for _, w in ipairs({ lw, rw }) do
-        vim.api.nvim_win_call(w, function() vim.cmd("diffthis") end)
-      end
-      pcall(vim.api.nvim_buf_set_name, lb, "straps://diff/" .. lname)
-      pcall(vim.api.nvim_buf_set_name, rb, "straps://diff/" .. rname)
-      pcall(function() vim.wo[lw].winbar = (lname:gsub("%%", "%%%%")) end)
-      pcall(function() vim.wo[rw].winbar = (rname:gsub("%%", "%%%%")) end)
-    end)
-    pcall(vim.api.nvim_set_current_win, cur)
+    return require("straps.registry").call("fn.place_view", {
+      kind = "diff",
+      bufs = bufs,
+      title = lname .. " vs " .. rname,
+      present = function(shown)
+        for _, win in ipairs(shown) do
+          pcall(vim.api.nvim_win_call, win, function() vim.cmd("diffthis") end)
+        end
+        for i, label in ipairs({ lname, rname }) do
+          name_view(vim.api.nvim_win_get_buf(shown[i]), "straps://diff/" .. label)
+          pcall(function() vim.wo[shown[i]][0].winbar = (label:gsub("%%", "%%%%")) end)
+        end
+      end,
+    }, ctx or {})
   end)
-  if not ok then error("show_diff: " .. tostring(err), 0) end
+  if not ok then
+    drop_unshown(bufs)
+    error("show_diff: " .. tostring(wins), 0)
+  end
+  local stored = wins and "" or "; stored for the user, not on screen"
 
   if left == right then
-    return "show_diff: the two versions are identical (no differences)"
+    return "show_diff: the two versions are identical (no differences)" .. stored
   end
   -- Count hunks from the unified diff (for the agent's confirmation line).
   local diff = unified_diff(left, right, 0)
   for _ in diff:gmatch("\n@@") do hunks = hunks + 1 end
   if diff:match("^@@") then hunks = hunks + 1 end
-  return ("show_diff: opened a diff split (%d hunk%s) — %s vs %s")
-    :format(hunks, hunks == 1 and "" or "s", lname, rname)
+  return ("show_diff: %s (%d hunk%s) — %s vs %s")
+    :format(wins and "opened a diff split" or "stored a diff for the user; it is not on screen", hunks, hunks == 1 and "" or "s",
+      lname, rname)
 end
 ]==]),
   })
@@ -3580,30 +3545,30 @@ return function(input, ctx)
   local ft = type(input.filetype) == "string" and input.filetype or ""
   local title = type(input.title) == "string" and input.title ~= "" and input.title or nil
   local name = "straps://buffer/" .. (title or ("scratch-" .. os.time()))
-  local nlines = 0
-  local ok, err = pcall(function()
+  local nlines, b = 0, nil
+  local ok, wins = pcall(function()
     local lines = vim.split(input.content, "\n", { plain = true })
     nlines = #lines
-    local b = scratch_buf(lines, ft)
+    b = scratch_buf(lines, ft)
     vim.b[b].straps_view = "buffer"
-    local win
-    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-      if vim.w[w].straps_view == "buffer" and vim.b[vim.api.nvim_win_get_buf(w)].straps_view == "buffer" then
-        win = w; break
-      end
-    end
-    if not win then
-      local cmd = (input.split == "horizontal") and "botright split" or "botright vsplit"
-      win = new_split_win(cmd)
-      vim.w[win].straps_view = "buffer"
-    end
-    vim.api.nvim_win_set_buf(win, b)
-    pcall(vim.api.nvim_buf_set_name, b, name)
-    pcall(function() vim.wo[win].winbar = title and (title:gsub("%%", "%%%%")) or "" end)
+    return require("straps.registry").call("fn.place_view", {
+      kind = "buffer",
+      bufs = { b },
+      title = title or "untitled",
+      split = input.split,
+      present = function(shown)
+        name_view(vim.api.nvim_win_get_buf(shown[1]), name)
+        pcall(function() vim.wo[shown[1]][0].winbar = title and (title:gsub("%%", "%%%%")) or "" end)
+      end,
+    }, ctx or {})
   end)
-  if not ok then error("show_buffer: " .. tostring(err), 0) end
-  return ("show_buffer: opened %d line%s%s%s")
-    :format(nlines, nlines == 1 and "" or "s",
+  if not ok then
+    drop_unshown({ b })
+    error("show_buffer: " .. tostring(wins), 0)
+  end
+  return ("show_buffer: %s %d line%s%s%s%s")
+    :format(wins and "opened" or "stored", nlines, nlines == 1 and "" or "s",
+      wins and "" or " for the user; not on screen",
       ft ~= "" and (" (" .. ft .. ")") or "",
       title and (" — " .. title) or "")
 end

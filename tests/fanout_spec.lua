@@ -468,7 +468,7 @@ it("asks once per call with the default hook.confirm, not with cap:spawn, and a 
     source = "return function(name) table.insert(_G.fanout_confirm_seen, name); return true end" }, { scope = p3 })
   start(p3, { model = "m" })
   wait_done(p3)
-  assert.same({ "fanout", "spawn", "spawn" }, { seen[1], seen[2], seen[3] })
+  assert.same({ "fanout", "spawn" }, { seen[1], seen[2] })
   local spawns = 0
   for _, name in ipairs(seen) do if name == "spawn" then spawns = spawns + 1 end end
   assert.equals(2, spawns, vim.inspect(seen))

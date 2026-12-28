@@ -4,7 +4,7 @@
 -- lua/straps/layers/* manifests dispatched in a fixed order, and each layer
 -- (plus editor) gained an empty fn.system_prompt_layer.* prompt-fragment
 -- skeleton registered AFTER every pre-split entry. The split must be
--- behavior-identical: entry seq order is the prompt-cache prefix, so the 36
+-- behavior-identical: entry seq order is the prompt-cache prefix, so the 37
 -- pre-split builtin names must still appear in the SAME relative order, and
 -- every layer skeleton must sort strictly AFTER all of them. The composer
 -- (fn.system_prompt) already skips ""-returning fragments, so the assembled
@@ -20,7 +20,7 @@ require("straps").setup({})
 local registry = require("straps.registry")
 
 
--- The 36 builtin entries tools.lua registered before the split, in seq order.
+-- The 37 builtin entries tools.lua registered before the split, in seq order.
 -- Generated once from the pre-split tree; the split must preserve this exact
 -- relative order (interleaved layer groups included: fn.peer_agents sits
 -- between the file tools and exec, spawn/spawn_wait between exec and the

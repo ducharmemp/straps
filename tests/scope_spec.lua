@@ -1049,7 +1049,7 @@ it("build_tools hides from a readonly child the tools its gate refuses for every
     assert(registry.child_permission(name, {}, { bufnr = buf }) == false, name .. " must also be refused by the gate")
   end
   for _, name in ipairs({ "read_file", "grep", "watch_agent", "unwatch_agent", "send_message", "registry_define", "code_action",
-    "fix_diagnostic", "undo_edit", "transcript_excise", "pipe", "capture", "skill" }) do
+    "fix_diagnostic", "undo_edit", "transcript_excise", "pipe", "capture", "tee", "peek", "handles", "diff", "skill" }) do
     assert(names[name], name .. " must stay offered to a readonly child")
   end
 end)

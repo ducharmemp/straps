@@ -37,3 +37,23 @@ it("partial layers table: editor off, fanout absent from the tools and the promp
   assert(prompt:find("\n# Subagents\n", 1, true), "the # Subagents section should remain")
   assert(not prompt:find("fanout", 1, true), "the prompt should not mention fanout")
 end)
+
+it("partial layers table: editor off, show_terminal and spawn show=true still open a window", function()
+  local loop = require("straps.loop")
+  local start = loop.start
+  loop.start = function() end
+  local session = require("straps.state").new_session()
+  local terminal = vim.api.nvim_create_buf(false, false)
+  vim.api.nvim_buf_call(terminal, function() vim.fn.jobstart({ "true" }, { term = true }) end)
+  vim.b[terminal].straps_terminal = { session = session, command = "true" }
+  local ok, err = pcall(function()
+    registry.call("tool.show_terminal", { buffer = terminal }, { bufnr = session })
+    assert.are.equal(1, #vim.fn.win_findbuf(terminal))
+    local before = #vim.api.nvim_list_wins()
+    registry.call("tool.spawn", { task = "look", show = true }, { bufnr = session })
+    assert.are.equal(before + 1, #vim.api.nvim_list_wins())
+  end)
+  loop.start = start
+  vim.cmd("only")
+  assert(ok, err)
+end)

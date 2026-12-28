@@ -51,8 +51,13 @@ function M.foldtext()
   return reader.headings[vim.v.foldstart] or vim.fn.getline(vim.v.foldstart)
 end
 
+local function is_last_window()
+  local wins = vim.tbl_filter(function(win) return api.nvim_win_get_config(win).relative == "" end, api.nvim_list_wins())
+  return #wins == 1
+end
+
 local function close(win, reader)
-  if #api.nvim_list_wins() == 1 then
+  if is_last_window() then
     readers[win] = nil
     vim.cmd.normal({ args = { "zE" }, bang = true })
     local options = vim.wo[win][0]

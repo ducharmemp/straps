@@ -1,11 +1,12 @@
 local M = {}
 local requests = setmetatable({}, { __mode = "k" })
 local memory = require('straps.buffer_reasoning')
+local text_version = require('straps.text_version')
 
 function M.bind(run, ctx, req, transcript_system, rows)
   local state = run.reasoning or { native = {} }
   run.reasoning = state
-  requests[req] = { run = run, state = state, owner = ctx.await, system = transcript_system, rows = rows, tick = vim.api.nvim_buf_get_changedtick(ctx.bufnr) }
+  requests[req] = { run = run, state = state, owner = ctx.await, system = transcript_system, rows = rows, tick = text_version(ctx.bufnr) }
 end
 
 function M.release(req)
@@ -90,7 +91,7 @@ function M.retained(ctx, req, route)
   if replay then return replay.retained end
   local b = binding(ctx, req)
   if not b or not b.rows then return {} end
-  if b.tick ~= vim.api.nvim_buf_get_changedtick(ctx.bufnr) then
+  if b.tick ~= text_version(ctx.bufnr) then
     b.memory, b.version = nil, nil
     return {}
   end
@@ -137,7 +138,7 @@ function M.lookup(ctx, req, route)
   local s = b.state
   if s.prefix and (s.system ~= b.system or not vim.deep_equal(route, s.route) or not continues(s.prefix, req.messages, s.progress,
     ctx.continue_guard)
-    or b.tick ~= vim.api.nvim_buf_get_changedtick(ctx.bufnr)) then forget(s) end
+    or b.tick ~= text_version(ctx.bufnr)) then forget(s) end
   return vim.deepcopy(s.native)
 end
 

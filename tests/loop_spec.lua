@@ -1,7 +1,7 @@
 -- tests/loop_spec.lua — agent loop tests. Run from the repo root:
 --   busted tests/loop_spec.lua
 -- No network: fn.provider is redefined with scripted stubs (this late-binding
--- redefinition IS the architecture under test). Plain asserts; exits 0/1.
+-- redefinition IS the architecture under test). Plain asserts.
 
 local script = debug.getinfo(1, "S").source:sub(2)
 local root = vim.fn.fnamemodify(vim.fn.fnamemodify(script, ":p"), ":h:h")

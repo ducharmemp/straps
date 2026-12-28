@@ -38,6 +38,8 @@ local classes = {
   { "credential directory", tmp .. "/config/straps/auth.json", "inside the straps credential directory" },
   { "trust store", data_dir .. "/straps/trusted.json", "the straps trust store" },
   { "straps-org trust store", state_dir .. "/straps-org/trusted.json", "the straps-org trust store" },
+  { "straps-org approval store", state_dir .. "/straps-org/approved.json", "the straps-org approval store" },
+  { "straps-org schedule directory", state_dir .. "/straps-org/schedule/abc.json", "inside the straps-org schedule directory" },
   { "Neovim trust store", state_dir .. "/trust", "the Neovim trust store" },
   { "session tool store", state_dir .. "/straps/session-tools/abc", "inside the straps session tool store" },
   { "data site directory", data_dir .. "/site/plugin/start.lua", "inside the Neovim data site directory" },
@@ -122,6 +124,7 @@ describe("protected_paths.match", function()
     assert.are.equal("inside the Neovim config directory", protected_paths.match(config_dir))
     assert.are.equal("inside the straps credential directory", protected_paths.match(tmp .. "/config/straps"))
     assert.are.equal("inside the straps session tool store", protected_paths.match(state_dir .. "/straps/session-tools"))
+    assert.are.equal("inside the straps-org schedule directory", protected_paths.match(state_dir .. "/straps-org/schedule"))
     assert.are.equal("inside a .git directory", protected_paths.match(work .. "/repo/.git"))
     assert.are.equal("inside a .jj directory", protected_paths.match(work .. "/repo/.jj"))
   end)
@@ -463,6 +466,8 @@ describe("protected_paths.match", function()
     tmp .. "/config/straps-other/auth.json",
     data_dir .. "/straps/trusted.json.bak",
     state_dir .. "/straps-org/other.json",
+    state_dir .. "/straps-org/approved.json.bak",
+    state_dir .. "/straps-org/schedule-other/abc.json",
     state_dir .. "/trust-other",
     data_dir .. "/straps/sessions/one.md.meta",
     state_dir .. "/straps/session-tools-old/abc",

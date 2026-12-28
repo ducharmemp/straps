@@ -1,90 +1,9 @@
-local M = { strict_observation = true }
+local handles = require("straps.handles")
+local schemas = require("straps.schema")
 
-M.limits = {
-  capture_bytes = 16 * 1024 * 1024,
-  session_bytes = 64 * 1024 * 1024,
-  handles = 32,
-  timeout_ms = 120000,
-}
-
-local stores = {}
+local M = { strict_observation = true, observe_command_on_confirm = true, limits = handles.limits, usage = handles.usage, validate = schemas.validate }
 
 local function registry() return require("straps.registry") end
-
-local function store(bufnr)
-  local s = stores[bufnr]
-  if s then return s end
-  s = { handles = {}, used = 0, reserved = 0, count = 0, next = 0 }
-  stores[bufnr] = s
-  if vim.api.nvim_buf_is_valid(bufnr) then
-    vim.api.nvim_create_autocmd({ "BufUnload", "BufWipeout", "BufDelete" }, {
-      buffer = bufnr,
-      once = true,
-      callback = function() if stores[bufnr] == s then stores[bufnr] = nil end end,
-    })
-  end
-  return s
-end
-
-function M.usage(bufnr)
-  local s = stores[bufnr]
-  if not s then return { bytes = 0, handles = 0, reserved = 0 } end
-  return { bytes = s.used, handles = s.count, reserved = s.reserved }
-end
-
-local function drop(s, id)
-  local h = s.handles[id]
-  if not h then return false end
-  s.handles[id] = nil
-  s.used = s.used - h.bytes
-  s.count = s.count - 1
-  return true
-end
-
-local function publish(s, name, streams, meta)
-  local bytes = 0
-  for _, data in pairs(streams) do bytes = bytes + #data end
-  if bytes > M.limits.capture_bytes then return nil, ("capture exceeds the capture limit (%d bytes)"):format(M.limits.capture_bytes) end
-  local evict, freed = {}, 0
-  if meta.ephemeral then
-    for id, h in pairs(s.handles) do
-      if h.ephemeral then
-        evict[#evict + 1] = id
-        freed = freed + h.bytes
-      end
-    end
-  end
-  if s.count - #evict >= M.limits.handles then
-    return nil, ("capture limit reached (%d handles); release one with capture{release=...}"):format(M.limits.handles)
-  end
-  if s.used - freed + s.reserved + bytes > M.limits.session_bytes then
-    return nil, ("session capture quota exceeded (%d of %d bytes in use or reserved)"):format(s.used + s.reserved, M.limits.session_bytes)
-  end
-  for _, id in ipairs(evict) do drop(s, id) end
-  s.next = s.next + 1
-  local id = name .. ":" .. s.next
-  s.handles[id] = { streams = streams, bytes = bytes, ephemeral = meta.ephemeral, source = meta.source }
-  s.used = s.used + bytes
-  s.count = s.count + 1
-  return id
-end
-
-local function lookup(bufnr, ref)
-  if type(ref) ~= "string" then return nil, "from must be a handle string" end
-  local id, stream = ref:match("^([^/]+)/(.+)$")
-  id = id or ref
-  local s = stores[bufnr]
-  local h = s and s.handles[id]
-  if not h then return nil, "no capture " .. id .. " in this session" end
-  if not stream then
-    for _, candidate in ipairs({ "stdout", "content", "result", "output", "error", "stderr" }) do
-      if h.streams[candidate] then stream = candidate break end
-    end
-  end
-  local data = stream and h.streams[stream]
-  if not data then return nil, "capture " .. id .. " has no stream " .. tostring(stream) end
-  return data, id .. "/" .. stream
-end
 
 local function cancelled(ctx) return ctx.cancelled and ctx.cancelled() end
 
@@ -92,8 +11,14 @@ local function isolated(ctx)
   return setmetatable({ emit = function() end, batch_preview = false }, { __index = ctx })
 end
 
-local function confirm(name, input, c)
-  local allowed, reason, source = registry().call("hook.confirm", name, input, c)
+local function confirm(name, input, c, on_confirm)
+  if on_confirm then on_confirm(true) end
+  local ok, allowed, reason, source = pcall(registry().call, "hook.confirm", name, input, c)
+  if not ok then
+    if on_confirm then pcall(on_confirm, false) end
+    error(allowed, 0)
+  end
+  if on_confirm then on_confirm(false) end
   if not allowed then return false, reason, source end
   registry().call_hooks("hook.before_tool", name, input, c)
   return true
@@ -155,14 +80,17 @@ end
 
 M.open_view = open_view
 
-local function gate(name, input, ctx, review, private)
-  local close
+local function gate(name, input, ctx, review, private, on_confirm)
+  local close, forget
   if review and may_prompt(name, input, ctx) then
     local why
     close, why = M.open_view(name, review)
     if not close then return nil, name .. ": cannot show the full arguments for review (" .. tostring(why) .. ")" end
+    forget = ctx.on_cancel and ctx.on_cancel(close, true)
   end
-  local ok, allowed, why, run, discard = pcall(registry().gate_tool, name, input, ctx, { confirm = confirm })
+  local asked = on_confirm and function(tool, given, c) return confirm(tool, given, c, on_confirm) end or confirm
+  local ok, allowed, why, run, discard = pcall(registry().gate_tool, name, input, ctx, { confirm = asked })
+  if forget then forget() end
   if close then close() end
   if ok and allowed then return run, discard end
   local reason = tostring(ok and why or allowed)
@@ -282,139 +210,28 @@ function M.read_buffer(path, cap)
   return data
 end
 
-local supported = {
-  type = true, properties = true, required = true, items = true, enum = true, const = true,
-  additionalProperties = true, minLength = true, maxLength = true, minimum = true, maximum = true,
-  minItems = true, maxItems = true, uniqueItems = true, anyOf = true, oneOf = true,
-  description = true, title = true, default = true, examples = true, format = true,
-}
-
-local dict_mt = getmetatable(vim.empty_dict())
-local function is_list(v) return type(v) == "table" and getmetatable(v) ~= dict_mt and (next(v) == nil or vim.islist(v)) end
-local function is_object(v)
-  return type(v) == "table" and (getmetatable(v) == dict_mt or (next(v) ~= nil and not vim.islist(v)))
-end
-
-local type_checks = {
-  string = function(v) return type(v) == "string" end,
-  number = function(v) return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge end,
-  integer = function(v) return type(v) == "number" and v == math.floor(v) and v ~= math.huge and v ~= -math.huge end,
-  boolean = function(v) return type(v) == "boolean" end,
-  null = function(v) return v == vim.NIL end,
-  array = is_list,
-  object = is_object,
-}
-
-local function validate(schema, value, path)
-  if type(schema) == "boolean" then
-    if schema then return true end
-    return false, path .. " is not allowed"
-  end
-  if type(schema) ~= "table" then return nil, "unsupported schema at " .. path end
-  for key in pairs(schema) do
-    if not supported[key] then return nil, "unsupported schema keyword " .. tostring(key) .. " at " .. path end
-  end
-  if schema.type ~= nil then
-    local types = type(schema.type) == "table" and schema.type or { schema.type }
-    if #types == 0 then return nil, "malformed schema type at " .. path end
-    local matched = false
-    for _, t in ipairs(types) do
-      local check = type_checks[t]
-      if not check then return nil, "unsupported schema type " .. tostring(t) .. " at " .. path end
-      if check(value) then matched = true end
-    end
-    if not matched then return false, path .. " must be " .. table.concat(types, " or ") end
-  end
-  if schema.enum ~= nil then
-    local found = false
-    for _, candidate in ipairs(schema.enum) do
-      if vim.deep_equal(candidate, value) then found = true break end
-    end
-    if not found then return false, path .. " is not one of the allowed values" end
-  end
-  if schema.const ~= nil and not vim.deep_equal(schema.const, value) then return false, path .. " must equal its constant" end
-  if type(value) == "string" and (schema.minLength or schema.maxLength) then
-    local len = select(2, value:gsub("[^\128-\191]", ""))
-    if schema.minLength and len < schema.minLength then return false, path .. " is too short" end
-    if schema.maxLength and len > schema.maxLength then return false, path .. " is too long" end
-  end
-  if type(value) == "number" then
-    if schema.minimum and value < schema.minimum then return false, path .. " is below its minimum" end
-    if schema.maximum and value > schema.maximum then return false, path .. " is above its maximum" end
-  end
-  if is_list(value) and (schema.items or schema.minItems or schema.maxItems or schema.uniqueItems) then
-    if schema.minItems and #value < schema.minItems then return false, path .. " has too few items" end
-    if schema.maxItems and #value > schema.maxItems then return false, path .. " has too many items" end
-    for i, item in ipairs(value) do
-      if schema.items ~= nil then
-        local ok, why = validate(schema.items, item, path .. "[" .. i .. "]")
-        if not ok then return ok, why end
-      end
-      if schema.uniqueItems then
-        for j = 1, i - 1 do
-          if vim.deep_equal(value[j], item) then return false, path .. " has duplicate items" end
-        end
-      end
-    end
-  end
-  if is_object(value) and (schema.properties or schema.required or schema.additionalProperties ~= nil) then
-    local props = schema.properties or {}
-    for _, key in ipairs(schema.required or {}) do
-      if value[key] == nil then return false, path .. "." .. key .. " is required" end
-    end
-    for key, item in pairs(value) do
-      local sub = props[key]
-      local name = sub ~= nil and tostring(key) or "<undeclared property>"
-      if sub == nil then sub = schema.additionalProperties end
-      if sub ~= nil then
-        local ok, why = validate(sub, item, path .. "." .. name)
-        if not ok then return ok, why end
-      end
-    end
-  end
-  for _, combinator in ipairs({ "anyOf", "oneOf" }) do
-    local alternatives = schema[combinator]
-    if alternatives ~= nil and (type(alternatives) ~= "table" or #alternatives == 0) then
-      return nil, "malformed schema " .. combinator .. " at " .. path
-    end
-    if alternatives ~= nil then
-      local matches = 0
-      for _, sub in ipairs(alternatives) do
-        local ok, why = validate(sub, value, path)
-        if ok == nil then return nil, why end
-        if ok then matches = matches + 1 end
-      end
-      if matches == 0 or (combinator == "oneOf" and matches > 1) then
-        return false, path .. " does not match " .. combinator
-      end
-    end
-  end
-  return true
-end
-
-M.validate = validate
-
-local wrappers = { capture = true, pipe = true }
+local wrappers = { capture = true, pipe = true, tee = true, peek = true, handles = true, diff = true }
 
 local function advertised(name, bufnr)
   local reg = registry()
-  local filter, depth, parent
+  local filter, depth
   pcall(function() filter = vim.b[bufnr].straps_tool_filter end)
   pcall(function() depth = vim.b[bufnr].straps_spawn_depth end)
-  pcall(function() parent = vim.b[bufnr].straps_parent end)
   if type(filter) == "table" and #filter > 0 and not vim.tbl_contains(filter, name) then return false end
   if name == "spawn" or name == "spawn_wait" or name == "fanout" then
     local grants = reg.granted(bufnr)
     local max_depth = reg.try_call("fn.spawn_depth_limit") or 1
     if (depth or 0) >= max_depth or (grants["spawn:gated"] == true and not grants["cap:spawn"]) then return false end
   end
-  if name == "ask_user" and parent ~= nil then return false end
   return reg.child_can_call(bufnr, name)
 end
 
+local direct_only = { context_retrieve = true, ask_user = true, ask_app = true }
+
 local function check_tool_name(name, what, bufnr)
   if type(name) ~= "string" or not name:match("^[%w_%-]+$") then return nil, what .. " must be a tool name" end
-  if wrappers[name] then return nil, what .. " cannot be capture or pipe" end
+  if wrappers[name] then return nil, what .. " cannot be capture, pipe, tee, peek, handles or diff" end
+  if direct_only[name] then return nil, what .. " cannot be " .. name .. "; call it directly" end
   if not registry().get("tool." .. name) or not advertised(name, bufnr) then
     return nil, "no tool named " .. name .. " is offered to this session"
   end
@@ -423,7 +240,7 @@ end
 
 local assessment, strict_observation = {}, {}
 
-local function call_tool(name, args, ctx, review, private, exact, strict)
+local function call_tool(name, args, ctx, review, private, exact, strict, progress)
   local inner = isolated(ctx)
   local run, discard, refusal = gate(name, args, inner, review, private)
   if not run then return nil, discard, false, refusal end
@@ -440,6 +257,7 @@ local function call_tool(name, args, ctx, review, private, exact, strict)
     inner[assessment] = exact
     inner[strict_observation] = strict
   end
+  if progress then progress.started = true end
   local ran, ok, raw = pcall(run, inner)
   if not ran then return nil, name .. " raised", true end
   if ok and type(raw) == "table" then raw = vim.json.encode(raw) end
@@ -451,7 +269,14 @@ local function call_tool(name, args, ctx, review, private, exact, strict)
   return result
 end
 
-local function produce(input, ctx, s, cap, kinds)
+local function timeout_problem(timeout_ms)
+  if type(timeout_ms) ~= "number" or timeout_ms < 1 or timeout_ms ~= math.floor(timeout_ms) or timeout_ms == math.huge then
+    return "timeout_ms must be a positive integer"
+  end
+end
+
+local function produce(input, ctx, cap, kinds, opts)
+  opts = opts or {}
   local data, label
   local sources = 0
   for _, key in ipairs(kinds) do
@@ -461,7 +286,7 @@ local function produce(input, ctx, s, cap, kinds)
   if input.from ~= nil and not vim.tbl_contains(kinds, "from") then return nil, "from is not accepted here" end
   if input.tool ~= nil and not vim.tbl_contains(kinds, "tool") then return nil, "tool is not accepted here" end
   if input.from ~= nil then
-    data, label = lookup(ctx.bufnr, input.from)
+    data, label = handles.lookup(ctx.bufnr, input.from)
     if not data then return nil, label end
   elseif input.buffer ~= nil then
     if type(input.buffer) ~= "string" or input.buffer == "" then return nil, "buffer must be a path" end
@@ -484,15 +309,15 @@ local function produce(input, ctx, s, cap, kinds)
     if not ok then return nil, why end
     local args = input.args or {}
     if type(args) ~= "table" then return nil, "args must be an object" end
-    local result, err, _, detail = call_tool(input.tool, vim.deepcopy(args), ctx)
+    local result, err, _, detail = call_tool(input.tool, vim.deepcopy(args), ctx, nil, nil, nil, nil, opts.progress)
     if not result then return nil, err, detail and { error = detail } end
     if #result > cap then return nil, input.tool .. " result exceeds " .. limit_text(cap) end
-    return { streams = { result = result }, label = input.tool }
+    return { streams = { result = result }, label = input.tool, origin = input.tool .. " result" }
   end
 
   if input.command == nil then
     if not data then return nil, "give a source: " .. table.concat(kinds, ", ") .. " or command" end
-    return { streams = { [input.buffer and "content" or "stdout"] = data }, label = label }
+    return { streams = { [input.buffer and "content" or "stdout"] = data }, label = label, origin = label }
   end
   if type(input.command) ~= "string" or input.command == "" then return nil, "command must be a non-empty string" end
   if not registry().is_default("tool.bash") then
@@ -502,9 +327,8 @@ local function produce(input, ctx, s, cap, kinds)
   local args = { command = input.command }
   if input.timeout_ms ~= nil then
     timeout_ms = input.timeout_ms
-    if type(timeout_ms) ~= "number" or timeout_ms < 1 or timeout_ms ~= math.floor(timeout_ms) or timeout_ms == math.huge then
-      return nil, "timeout_ms must be a positive integer"
-    end
+    local problem = timeout_problem(timeout_ms)
+    if problem then return nil, problem end
     args.timeout_ms = timeout_ms
   end
   if data then args.stdin = data end
@@ -515,7 +339,7 @@ local function produce(input, ctx, s, cap, kinds)
   local strict = rawget(ctx, strict_observation)
   if strict and not strict(args.command, args.timeout_ms) then return nil, "assessment command or timeout changed" end
   local stamp = policy_stamp("bash")
-  local run, discard, refusal = gate("bash", args, isolated(ctx), review, data ~= nil)
+  local run, discard, refusal = gate("bash", args, isolated(ctx), review, data ~= nil, opts.on_confirm)
   if not run then return nil, discard, refusal and { error = refusal } end
   discard()
   if cancelled(ctx) then return nil, "cancelled before the command started" end
@@ -535,7 +359,7 @@ local function produce(input, ctx, s, cap, kinds)
   if r.spawn_error then return nil, "command could not start" end
   if strict and r.read_error then return nil, "command stream read failed; output discarded" end
   if r.overflow then return nil, "command output exceeded " .. limit_text(cap) .. "; output discarded" end
-  if r.timed_out then return nil, ("command exceeded its timeout of %d ms; output discarded"):format(timeout_ms) end
+  if r.timed_out and not opts.partial then return nil, ("command exceeded its timeout of %d ms; output discarded"):format(timeout_ms) end
   local stdout, out_ok = post("bash", args, r.stdout, true, isolated(ctx))
   local stderr, err_ok = post("bash", args, r.stderr, true, isolated(ctx))
   if not (out_ok and err_ok) then return nil, "bash: output withheld by a guard" end
@@ -545,30 +369,16 @@ local function produce(input, ctx, s, cap, kinds)
     code = r.code,
     signal = r.signal,
     label = label and (label .. " | command") or "command",
+    origin = input.command,
   }
+  if r.timed_out then
+    result.code, result.signal, result.timed_out = nil, nil, true
+    return result
+  end
   if r.code ~= 0 then
     return nil, ("command exited %s"):format(tostring(r.code)), { stderr = stderr, stdout = stdout }, result
   end
   return result
-end
-
-local function reserve(s)
-  local room = M.limits.session_bytes - s.used - s.reserved
-  local cap = math.min(M.limits.capture_bytes, room)
-  if cap <= 0 then return nil end
-  s.reserved = s.reserved + cap
-  return cap
-end
-
-local function keep_diagnostic(s, streams)
-  local id = publish(s, "pipe", streams, { ephemeral = true })
-  if not id then return "" end
-  local parts = {}
-  for name, data in pairs(streams) do
-    parts[#parts + 1] = ("%s/%s (%d bytes)"):format(id, name, #data)
-  end
-  table.sort(parts)
-  return "; diagnostics kept as " .. table.concat(parts, ", ")
 end
 
 local function receipt(id, produced)
@@ -650,9 +460,11 @@ function M.assess_check(input, ctx, check_source, assess_source, validate, expec
   if not packet then error(reason, 0) end
   return packet
 end
-function M.observe_command(input, ctx)
+
+function M.observe_command(input, ctx, on_confirm)
   guard_session(ctx, "observe_command")
   if type(input) ~= "table" then error("observe_command: expected a table", 0) end
+  if on_confirm ~= nil and type(on_confirm) ~= "function" then error("observe_command: on_confirm must be a function", 0) end
   for key in pairs(input) do
     if key ~= "command" and key ~= "timeout_ms" then error("observe_command: expected command and optional timeout_ms", 0) end
   end
@@ -665,7 +477,7 @@ function M.observe_command(input, ctx)
   local cap = M.limits.capture_bytes
   local reg = registry()
   local previous = reg.set_active_scope(ctx.bufnr)
-  local ok, result, why, _, failed = pcall(produce, args, ctx, nil, cap, {})
+  local ok, result, why, _, failed = pcall(produce, args, ctx, cap, {}, { on_confirm = on_confirm })
   reg.set_active_scope(previous)
   if not ok then error(result, 0) end
   result = result or failed
@@ -679,18 +491,9 @@ end
 
 function M.capture(input, ctx)
   guard_session(ctx, "capture")
-  local s = store(ctx.bufnr)
-  if input.release ~= nil then
-    if input.release == "all" then
-      for id in pairs(s.handles) do drop(s, id) end
-      return { released = "all" }
-    end
-    if not drop(s, input.release) then error("capture: no capture " .. tostring(input.release) .. " in this session", 0) end
-    return { released = input.release }
-  end
-  local name = input.name or "capture"
-  if type(name) ~= "string" or not name:match("^[%w_%-%.]+$") then error("capture: name must match [A-Za-z0-9_.-]+", 0) end
-  if name == "pipe" then error("capture: the name pipe is reserved for pipe results and diagnostics", 0) end
+  local s = handles.store(ctx.bufnr)
+  if input.release ~= nil then return handles.release(s, input.release, "capture") end
+  local name = handles.handle_name(input, "capture")
   if input.from ~= nil then error("capture: from is not accepted; pipe reads handles", 0) end
   local given = 0
   for _, key in ipairs({ "command", "buffer", "tool" }) do
@@ -698,90 +501,398 @@ function M.capture(input, ctx)
   end
   if given ~= 1 then error("capture: give exactly one of command, buffer and tool", 0) end
   if s.count >= M.limits.handles then
-    error(("capture: capture limit reached (%d handles); release one with capture{release=...}"):format(M.limits.handles), 0)
+    error("capture: " .. handles.limit_reached("capture"), 0)
   end
-  local cap = reserve(s)
+  local cap, free = handles.reserve(s, ctx)
   if not cap then error("capture: session capture quota is full; release a capture first", 0) end
-  local ok, produced, why, diag, failed = pcall(produce, input, ctx, s, cap, { "buffer", "tool" })
-  s.reserved = s.reserved - cap
+  local ok, produced, why, diag, failed = pcall(produce, input, ctx, cap, { "buffer", "tool" })
+  free()
   if not ok then error("capture: " .. tostring(produced), 0) end
   if not produced and input.allow_failure and failed then produced = failed end
   if not produced then
-    error("capture: " .. tostring(why) .. (diag and keep_diagnostic(s, diag) or ""), 0)
+    error("capture: " .. tostring(why) .. (diag and handles.keep_diagnostic(s, diag, "capture") or ""), 0)
   end
   if cancelled(ctx) then error("capture: cancelled; nothing kept", 0) end
-  local id, err = publish(s, name, produced.streams, { source = produced.label })
+  local id, err = handles.publish(s, name, produced.streams, { source = produced.origin })
   if not id then error("capture: " .. err, 0) end
   return receipt(id, produced)
 end
 
-function M.pipe(input, ctx)
-  guard_session(ctx, "pipe")
-  local s = store(ctx.bufnr)
-  local ok_name, why_name = check_tool_name(input.to, "to", ctx.bufnr)
-  if not ok_name then error("pipe: " .. why_name, 0) end
-  if input.field == nil and input.args ~= nil then error("pipe: args needs field; without field the piped object is the whole input", 0) end
-  local cap, reserved = M.limits.capture_bytes, 0
-  if input.command ~= nil or input.buffer ~= nil then
-    cap = reserve(s)
-    if not cap then error("pipe: session capture quota is full; release a capture first", 0) end
-    reserved = cap
-  end
-  local ok, produced, why, diag = pcall(produce, input, ctx, s, cap, { "from", "buffer" })
-  s.reserved = s.reserved - reserved
-  if not ok then error("pipe: " .. tostring(produced), 0) end
-  if not produced then
-    error("pipe: " .. tostring(why) .. (diag and keep_diagnostic(s, diag) or ""), 0)
-  end
-  local payload = produced.streams.stdout or produced.streams.content or produced.streams.result or ""
-  local source = produced.label or "source"
+local function tool_schema(name)
+  local entry = registry().get("tool." .. name)
+  return entry and entry.input_schema or { type = "object" }
+end
 
-  local entry = registry().get("tool." .. input.to)
-  local schema = entry and entry.input_schema or { type = "object" }
+local function field_problem(dest, schema)
+  local props = type(schema) == "table" and schema.properties or nil
+  local field_schema = type(props) == "table" and props[dest.field] or nil
+  local types = field_schema and (type(field_schema.type) == "table" and field_schema.type or { field_schema.type }) or {}
+  if not vim.tbl_contains(types, "string") then return dest.to .. " declares no string field " .. tostring(dest.field) end
+  if dest.args == nil then return nil end
+  if type(dest.args) ~= "table" then return "args must be an object" end
+  if dest.args[dest.field] ~= nil then return "args already sets " .. dest.field end
+end
+
+local function build_input(dest, payload, source)
+  local schema = tool_schema(dest.to)
   local args
-  if input.field ~= nil then
-    local props = type(schema) == "table" and schema.properties or nil
-    local field_schema = type(props) == "table" and props[input.field] or nil
-    local types = field_schema and (type(field_schema.type) == "table" and field_schema.type or { field_schema.type }) or {}
-    if not vim.tbl_contains(types, "string") then
-      error("pipe: " .. input.to .. " declares no string field " .. tostring(input.field), 0)
-    end
-    args = vim.deepcopy(input.args or {})
-    if type(args) ~= "table" then error("pipe: args must be an object", 0) end
-    if args[input.field] ~= nil then error("pipe: args already sets " .. input.field, 0) end
-    args[input.field] = payload
+  if dest.field ~= nil then
+    local problem = field_problem(dest, schema)
+    if problem then return nil, problem end
+    args = vim.deepcopy(dest.args or {})
+    args[dest.field] = payload
   else
-    local dok, decoded = pcall(vim.json.decode, payload)
-    if not dok or not is_object(decoded) then
-      error("pipe: " .. source .. " output is not a JSON object; pass field= to send it as text" ..
-        keep_diagnostic(s, { output = payload }), 0)
+    local ok, decoded = pcall(vim.json.decode, payload)
+    if not ok or not schemas.is_object(decoded) then
+      return nil, source .. " output is not a JSON object; pass field= to send it as text", { output = payload }
     end
     args = decoded
   end
-  local checked, valid, problem = pcall(validate, schema, args, "args")
+  local checked, valid, problem = pcall(schemas.validate, schema, args, "args")
   if not checked then valid, problem = nil, "malformed schema" end
-  if valid == nil then error("pipe: cannot validate " .. input.to .. " input: " .. problem, 0) end
-  if not valid then error("pipe: " .. input.to .. " input invalid: " .. problem, 0) end
+  if valid == nil then return nil, "cannot validate " .. dest.to .. " input: " .. problem end
+  if not valid then return nil, dest.to .. " input invalid: " .. problem end
+  return args
+end
+
+local function review_sections(args)
+  if not clipped(args) then return nil end
+  local sections = {}
+  local keys = vim.tbl_keys(args)
+  table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+  for _, key in ipairs(keys) do
+    local v = args[key]
+    sections[#sections + 1] = { tostring(key), type(v) == "string" and v or vim.json.encode(v) }
+  end
+  return sections
+end
+
+local function effects_note(tool) return "; " .. tool .. " started, so its effects may have happened" end
+
+function M.pipe(input, ctx)
+  guard_session(ctx, "pipe")
+  local s = handles.store(ctx.bufnr)
+  local ok_name, why_name = check_tool_name(input.to, "to", ctx.bufnr)
+  if not ok_name then error("pipe: " .. why_name, 0) end
+  if input.field == nil and input.args ~= nil then error("pipe: args needs field; without field the piped object is the whole input", 0) end
+  local cap, free = M.limits.capture_bytes, nil
+  if input.command ~= nil or input.buffer ~= nil then
+    cap, free = handles.reserve(s, ctx)
+    if not cap then error("pipe: session capture quota is full; release a capture first", 0) end
+  end
+  local ok, produced, why, diag = pcall(produce, input, ctx, cap, { "from", "buffer" })
+  if free then free() end
+  if not ok then error("pipe: " .. tostring(produced), 0) end
+  if not produced then
+    error("pipe: " .. tostring(why) .. (diag and handles.keep_diagnostic(s, diag, "pipe") or ""), 0)
+  end
+  local payload = produced.streams.stdout or produced.streams.content or produced.streams.result or ""
+  local args, problem, rejected = build_input(input, payload, produced.label or "source")
+  if not args then error("pipe: " .. problem .. (rejected and handles.keep_diagnostic(s, rejected, "pipe") or ""), 0) end
   if cancelled(ctx) then error("pipe: cancelled before " .. input.to .. " ran", 0) end
 
-  local review
-  if clipped(args) then
-    review = {}
-    local keys = vim.tbl_keys(args)
-    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-    for _, key in ipairs(keys) do
-      local v = args[key]
-      review[#review + 1] = { tostring(key), type(v) == "string" and v or vim.json.encode(v) }
-    end
-  end
-  local result, err, ran, detail = call_tool(input.to, args, ctx, review, true)
+  local result, err, ran, detail = call_tool(input.to, args, ctx, review_sections(args), true)
   if not result then
-    local note = ran and ("; " .. input.to .. " started, so its effects may have happened") or ""
-    if detail then note = note .. keep_diagnostic(s, { error = detail }) end
+    local note = ran and effects_note(input.to) or ""
+    if detail then note = note .. handles.keep_diagnostic(s, { error = detail }, "pipe") end
     error("pipe: " .. err .. note, 0)
   end
-  local id = publish(s, "pipe", { result = result }, { ephemeral = true })
+  local id = handles.publish(s, "pipe", { result = result }, { ephemeral = true, source = input.to .. " result" })
   return { delivered = true, to = input.to, input_bytes = #payload, result = id and (id .. "/result") or vim.NIL }
+end
+
+local function only_release(input, tool)
+  for key in pairs(input) do
+    if key ~= "release" then error(tool .. ": release takes no other parameter", 0) end
+  end
+end
+
+local function check_source(tool, input, ctx)
+  local function refuse(why) error(tool .. ": " .. why, 0) end
+  local given = 0
+  for _, key in ipairs({ "from", "buffer", "tool" }) do
+    if input[key] ~= nil then given = given + 1 end
+  end
+  if given > 1 then refuse("give at most one of from, buffer and tool") end
+  if given == 0 and input.command == nil then refuse("give a source: from, buffer, command or tool") end
+  if input.command ~= nil and (type(input.command) ~= "string" or input.command == "") then refuse("command must be a non-empty string") end
+  if input.tool ~= nil and input.command ~= nil then refuse("tool cannot be combined with command; use the handle as from in a second call") end
+  if input.args ~= nil and input.tool == nil then refuse("args needs tool") end
+  if input.args ~= nil and type(input.args) ~= "table" then refuse("args must be an object") end
+  if input.buffer ~= nil and (type(input.buffer) ~= "string" or input.buffer == "") then refuse("buffer must be a path") end
+  if input.timeout_ms ~= nil then
+    local problem = timeout_problem(input.timeout_ms)
+    if problem then refuse(problem) end
+  end
+  if input.tool ~= nil then
+    if input.tool == "bash" then refuse("tool cannot be bash; use command") end
+    local ok, why = check_tool_name(input.tool, "tool", ctx.bufnr)
+    if not ok then refuse(why) end
+  end
+  if input.from ~= nil then
+    local data, why, id, stream = handles.lookup(ctx.bufnr, input.from)
+    if not data then refuse(why) end
+    return { data = data, id = id, stream = stream }
+  end
+end
+
+local function obtain(tool, input, ctx, s, name, from, may_evict)
+  local transforms = input.command ~= nil
+  local publishes = transforms or input.tool ~= nil or (input.buffer ~= nil and tool == "tee")
+  local cap, free = M.limits.capture_bytes, nil
+  if publishes then
+    if s.count >= M.limits.handles then error(tool .. ": " .. handles.limit_reached(tool), 0) end
+    cap, free = handles.reserve(s, ctx)
+    if not cap then error(tool .. ": session capture quota is full; release a capture first", 0) end
+  end
+  local converted
+  if from and s.handles[from.id].ephemeral and (may_evict or transforms) then
+    converted = handles.convert(s, from.id, name)
+    from.id = converted
+  end
+  if from and not transforms then
+    return { handle = from.id, source = converted, streams = { [from.stream] = from.data }, payload = from.data, label = from.id .. "/" .. from.stream }
+  end
+  local source_note = converted and ("; the source is kept as " .. converted) or ""
+  if from then input = vim.tbl_extend("force", input, { from = from.id .. "/" .. from.stream }) end
+  local progress = {}
+  local ok, produced, why, diag, failed = pcall(produce, input, ctx, cap, { "from", "buffer", "tool" }, { progress = progress, partial = true })
+  if free then free() end
+  if not ok then
+    local text = progress.started and (input.tool .. " raised" .. effects_note(input.tool)) or tostring(produced)
+    error(tool .. ": " .. text .. source_note, 0)
+  end
+  produced = produced or failed
+  if not produced then
+    error(tool .. ": " .. tostring(why) .. (diag and handles.keep_diagnostic(s, diag, tool) or "") .. source_note, 0)
+  end
+  if cancelled(ctx) then error(tool .. ": cancelled; nothing kept" .. source_note, 0) end
+  local streams = produced.streams
+  local out = { source = converted, streams = streams, exit = produced.code, timed_out = produced.timed_out, label = produced.label or "source" }
+  out.payload = streams.stdout or streams.content or streams.result or ""
+  if produced.signal and produced.signal ~= 0 then out.signal = produced.signal end
+  if publishes then out.handle, out.unkept = handles.publish(s, name, streams, { source = produced.origin, tool = tool }) end
+  return out
+end
+
+local function result_header(got)
+  local header = { handle = got.handle or vim.NIL, unkept = got.unkept, source = got.source, exit = got.exit, signal = got.signal, timed_out = got.timed_out }
+  for stream, data in pairs(got.streams) do header[stream .. "_bytes"] = #data end
+  return header
+end
+
+local function text_budget(header)
+  local config = require("straps").config or {}
+  return math.max(0, require("straps.excerpt").budget(config.max_tool_result_bytes or 100000) - #header - 1)
+end
+
+local function two_streams(streams, budget, render)
+  budget = math.max(0, budget - #"stdout:\n\nstderr:\n")
+  local half = math.floor(budget / 2)
+  local err = render(streams.stderr, half, "stderr")
+  local out = render(streams.stdout, budget - #err, "stdout")
+  if #out <= half then err = render(streams.stderr, budget - #out, "stderr") end
+  return "stdout:\n" .. out .. "\nstderr:\n" .. err
+end
+
+local function check_destinations(to, bufnr)
+  if to == nil then return {} end
+  if not schemas.is_list(to) then error("tee: to must be a list", 0) end
+  if #to > M.limits.destinations then error(("tee: to takes at most %d destinations"):format(M.limits.destinations), 0) end
+  local out = {}
+  for i, given in ipairs(to) do
+    local what = ("to[%d]"):format(i)
+    local dest
+    if type(given) == "string" and given ~= "" then
+      dest = { to = "write_file", field = "content", args = { path = given }, label = given }
+    elseif schemas.is_object(given) then
+      dest = { to = given.tool, field = given.field, args = given.args, label = given.tool }
+      for key in pairs(given) do
+        if key ~= "tool" and key ~= "field" and key ~= "args" then error(("tee: %s has the unknown key %s"):format(what, tostring(key)), 0) end
+      end
+    else
+      error("tee: " .. what .. " must be a file path or an object with tool", 0)
+    end
+    local ok, why = check_tool_name(dest.to, what, bufnr)
+    if not ok then error("tee: " .. why, 0) end
+    if dest.field == nil and dest.args ~= nil then error("tee: " .. what .. ": args needs field", 0) end
+    local problem = dest.field ~= nil and field_problem(dest, tool_schema(dest.to))
+    if problem then error("tee: " .. what .. ": " .. problem, 0) end
+    out[i] = dest
+  end
+  return out
+end
+
+local function deliver(dest, got, ctx, progress)
+  local ok, why = check_tool_name(dest.to, "tool", ctx.bufnr)
+  if not ok then return nil, why end
+  local args, problem = build_input(dest, got.payload, got.label)
+  if not args then return nil, problem end
+  local result, err, _, detail = call_tool(dest.to, args, ctx, review_sections(args), true, nil, nil, progress)
+  return result, err, detail
+end
+
+local function deliver_all(destinations, got, ctx, s)
+  local entries, kept = {}, {}
+  for i, dest in ipairs(destinations) do
+    local entry = { to = dest.label, delivered = false, result = vim.NIL }
+    entries[i] = entry
+    if cancelled(ctx) then
+      entry.error = "not run: cancelled"
+    elseif got.timed_out then
+      entry.error = "not run: the command timed out"
+    else
+      local progress = {}
+      local ok, result, err, detail = pcall(deliver, dest, got, ctx, progress)
+      entry.delivered = ok and result ~= nil
+      if not entry.delivered then
+        entry.error = (ok and err or dest.to .. " raised") .. (progress.started and effects_note(dest.to) or "")
+      end
+      kept[tostring(i)] = ok and (result or detail) or nil
+    end
+  end
+  if next(kept) == nil then return entries end
+  local id, why = handles.publish(s, "pipe", kept, { ephemeral = true, source = "tee destination results", tool = "tee" })
+  if not id then return entries, why end
+  for i, entry in ipairs(entries) do
+    if kept[tostring(i)] then entry.result = id .. "/" .. i end
+  end
+  return entries
+end
+
+function M.tee(input, ctx)
+  guard_session(ctx, "tee")
+  local s = handles.store(ctx.bufnr)
+  if input.release ~= nil then
+    only_release(input, "tee")
+    return handles.release(s, input.release, "tee")
+  end
+  local name = handles.handle_name(input, "tee")
+  if input.show ~= nil and type(input.show) ~= "boolean" then error("tee: show must be a boolean", 0) end
+  local destinations = check_destinations(input.to, ctx.bufnr)
+  local from = check_source("tee", input, ctx)
+  local got = obtain("tee", input, ctx, s, name, from, true)
+  local entries, unkept = deliver_all(destinations, got, ctx, s)
+  local header = result_header(got)
+  header.outputs = #entries > 0 and entries or nil
+  header.outputs_unkept = unkept
+  local first = vim.json.encode(header)
+  if input.show == false then return first end
+  local excerpt = require("straps.excerpt")
+  local budget, kept = text_budget(first), excerpt.kept(got.handle)
+  if not got.streams.stderr or not got.streams.stdout then return first .. "\n" .. excerpt.clip(got.payload, budget, kept) end
+  return first .. "\n" .. two_streams(got.streams, budget, function(data, room) return excerpt.clip(data, room, kept) end)
+end
+
+function M.peek(input, ctx)
+  guard_session(ctx, "peek")
+  local s = handles.store(ctx.bufnr)
+  if input.release ~= nil then
+    only_release(input, "peek")
+    return handles.release(s, input.release, "peek")
+  end
+  local name = handles.handle_name(input, "peek")
+  local excerpt = require("straps.excerpt")
+  local selector, why = excerpt.selector(input)
+  if not selector then error("peek: " .. why, 0) end
+  local from = check_source("peek", input, ctx)
+  local got = obtain("peek", input, ctx, s, name, from, false)
+  local header = result_header(got)
+  if got.payload ~= "" and got.payload:sub(-1) ~= "\n" then header.final_newline = false end
+  local kept = got.handle and excerpt.kept(got.handle) or input.buffer and not input.command and "read_file reads the rest" or excerpt.kept()
+  local budget = text_budget(vim.json.encode(header) .. (" "):rep(80))
+  local function render(data, room, stream)
+    local text, lines, selected = excerpt.select(data, selector, room, kept)
+    header[stream .. "_lines"] = lines
+    if selected == 0 and data ~= "" then return "[straps: no line selected]" end
+    return text
+  end
+  local body
+  if got.streams.stderr and got.streams.stdout then
+    body = two_streams(got.streams, budget, render)
+  else
+    body = render(got.payload, budget, (next(got.streams)))
+  end
+  return vim.json.encode(header) .. "\n" .. body
+end
+
+local function check_operand(input, key, bufnr)
+  local given = input[key]
+  if type(given) == "string" then
+    local data, label = handles.lookup(bufnr, given)
+    if not data then error(("diff: %s: %s"):format(key, label), 0) end
+    return { data = data, label = label }
+  end
+  local path = schemas.is_object(given) and given.buffer
+  if type(path) ~= "string" or path == "" or next(given, (next(given))) ~= nil then
+    error(("diff: %s must be a handle or {buffer = path}"):format(key), 0)
+  end
+  return { buffer = path, label = path }
+end
+
+local function check_size(key, data)
+  local bytes, lines = M.limits.diff_bytes, M.limits.diff_lines
+  if #data > bytes then error(("diff: %s has %d bytes; the limit is %d"):format(key, #data, bytes), 0) end
+  local count = select(2, data:gsub("\n", ""))
+  if count > lines then error(("diff: %s has %d lines; the limit is %d"):format(key, count, lines), 0) end
+end
+
+local diff_running = false
+
+local function diff_in_worker(a, b, context, ctx)
+  return ctx.await(function(resolve)
+    if ctx.on_cancel then ctx.on_cancel(function() resolve(nil) end) end
+    local work = vim.uv.new_work(function(old, new, lines)
+      local ok, out = pcall((vim.text and vim.text.diff) or vim.diff, old, new, { ctxlen = lines })
+      if not ok then return nil, tostring(out) end
+      local counts = { ["+"] = 0, ["-"] = 0, ["@"] = 0 }
+      for mark in ("\n" .. out):gmatch("\n([-+@])") do counts[mark] = counts[mark] + 1 end
+      return out, nil, counts["+"], counts["-"], counts["@"]
+    end, function(out, problem, added, removed, hunks)
+      diff_running = false
+      resolve({ out = out, problem = problem, added = added, removed = removed, hunks = hunks })
+    end)
+    work:queue(a, b, context)
+    diff_running = true
+  end)
+end
+
+function M.diff(input, ctx)
+  guard_session(ctx, "diff")
+  local s = handles.store(ctx.bufnr)
+  local name = handles.handle_name(input, "diff")
+  local context = input.context == nil and 3 or input.context
+  if type(context) ~= "number" or context % 1 ~= 0 or context < 0 or context > 100 then
+    error("diff: context must be an integer from 0 to 100", 0)
+  end
+  local sides = { a = check_operand(input, "a", ctx.bufnr), b = check_operand(input, "b", ctx.bufnr) }
+  for _, key in ipairs({ "a", "b" }) do
+    local side = sides[key]
+    if side.buffer then
+      local ok, produced, why = pcall(produce, { buffer = side.buffer }, ctx, M.limits.capture_bytes, { "buffer" })
+      if not ok or not produced then error(("diff: %s: %s"):format(key, tostring(ok and why or produced)), 0) end
+      side.data = produced.streams.content
+    end
+    check_size(key, side.data)
+  end
+  if cancelled(ctx) then error("diff: cancelled; nothing kept", 0) end
+  if sides.a.data == sides.b.data then return { identical = true, added = 0, removed = 0, hunks = 0, handle = vim.NIL } end
+  if diff_running then error("diff: another diff is still running; try again when it ends", 0) end
+  if s.count >= M.limits.handles then error("diff: " .. handles.limit_reached("capture"), 0) end
+  local cap, free = handles.reserve(s, ctx)
+  if not cap then error("diff: session capture quota is full; release a capture first", 0) end
+  local ok, result = pcall(diff_in_worker, sides.a.data, sides.b.data, context, ctx)
+  free()
+  if not ok then error("diff: " .. tostring(result), 0) end
+  if cancelled(ctx) or not result then error("diff: cancelled; nothing kept", 0) end
+  if not result.out then error("diff: " .. (result.problem or "the worker failed"), 0) end
+  local streams = { result = result.out }
+  local origin = ("diff %s %s"):format(sides.a.label, sides.b.label)
+  local id, unkept = handles.publish(s, name, streams, { source = origin })
+  local header = { identical = false, added = result.added, removed = result.removed, hunks = result.hunks }
+  local first = vim.json.encode(vim.tbl_extend("error", header, result_header({ handle = id, unkept = unkept, streams = streams })))
+  local excerpt = require("straps.excerpt")
+  return first .. "\n" .. excerpt.clip(result.out, text_budget(first), excerpt.kept(id))
 end
 
 return M

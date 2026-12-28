@@ -106,7 +106,19 @@ describe('turn reasoning', function()
     assert.same({}, reasoning.lookup(ctx, req, route))
   end)
 
-  it('checks the changedtick again when retrying the same bound request', function()
+  it('keeps saved reasoning when the session is saved', function()
+    local path = vim.fn.tempname()
+    vim.bo[ctx.bufnr].buftype = ''
+    vim.api.nvim_buf_set_name(ctx.bufnr, path)
+    local tick = vim.api.nvim_buf_get_changedtick(ctx.bufnr)
+    vim.bo[ctx.bufnr].modified = true
+    vim.api.nvim_buf_call(ctx.bufnr, function() vim.cmd('silent write') end)
+    assert.is_true(vim.api.nvim_buf_get_changedtick(ctx.bufnr) > tick)
+    assert.same(expected, reasoning.lookup(ctx, req, route))
+    vim.fn.delete(path)
+  end)
+
+  it('checks the text again when retrying the same bound request', function()
     assert.same(expected, reasoning.lookup(ctx, req, route))
     vim.api.nvim_buf_set_lines(ctx.bufnr, 0, -1, false, { 'edit during retry' })
     assert.same({}, reasoning.lookup(ctx, req, route))

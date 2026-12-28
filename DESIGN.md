@@ -4028,7 +4028,9 @@ workspace_symbols.
   client → `<tool>: no LSP client` error; definition/references first try
   tags and return their hits as `file:line:col` through the same output path.
 - `references {path, line, col, quickfix?}` — textDocument/references, same
-  location shape; can feed the findings list.
+  location shape; can feed the findings list. These five tools leave out a location
+  whose URI `vim.uri_to_fname` rejects and end the result with
+  `[left out N location(s) with an invalid URI]`.
 - `symbols {path}` — document outline. Prefer tree-sitter (a locals/@function
   query via `vim.treesitter`) so it works with no LSP; fall back to LSP
   documentSymbol. Returns `name  kind  L<start>-<end>` per symbol, nested
@@ -4400,7 +4402,8 @@ skip a buffer whose name matches or whose `buftype` is not empty.
 - `BufReadPost` runs inside the buffer for each augroup in `config.quiet_load_groups`
   (default `nvim.editorconfig`), then for `StrapsFindingsMarks`, which holds the findings
   marks autocmd. Each run applies modelines after it, so a modeline overrides what the
-  group set, as it does after a plain read. An error in
+  group set, as it does after a plain read. The event is fired without `buffer`, because
+  Neovim 0.13.0 ignores `modeline` when a buffer is given. An error in
   one group goes to `vim.notify` at WARN and does not stop the later groups or
   `StrapsFindingsMarks`.
 - The buffer gets `b:straps_quiet_load`. The first `BufWinEnter` outside Neovim's
@@ -4465,7 +4468,9 @@ skip a buffer whose name matches or whose `buftype` is not empty.
   call, and the error names the files already saved. Empty list →
   message ("run grep first"). Put the pattern in the search register, reject
   newline, carriage return, `|` and NUL in pattern/replacement, refuse a
-  replacement that starts with `\=` or `~` or ends in an unescaped backslash,
+  replacement that starts with `\=` or `~` or ends in an unescaped backslash, set
+  `'magic'` while the substitutions run (on Neovim 0.13.0 `:smagic` reads `\~` in the
+  replacement by the option, so `\~\=` could evaluate an expression),
   pick a `:s` delimiter absent from the replacement, and whitelist substitute flags so user input cannot
   append another Ex command; flags `c` (prompts per match) and `n` (counts
   without substituting) are rejected. Return the count of files changed.

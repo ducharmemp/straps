@@ -88,6 +88,57 @@ it("keeps \\~ literal under nomagic", function()
   assert(ok, tostring(err))
 end)
 
+it("sets 'magic' only while the substitutions run, also when they raise", function()
+  local findings = require("straps.findings")
+  local real, during = findings.locations_do, nil
+  local function probe(fails)
+    findings.locations_do = function(...)
+      during = vim.o.magic
+      if fails then error("walk failed") end
+      return real(...)
+    end
+    seed({ "FOO" })
+    local ok, out = run({ pattern = "FOO", replacement = "BAR" })
+    findings.locations_do = real
+    return ok, out, vim.o.magic
+  end
+  vim.o.magic = false
+  local ok, out, after = probe(false)
+  local during_success = during
+  during = nil
+  vim.o.magic = false
+  local failed_ok, failed_out, failed_after = probe(true)
+  local during_failure = during
+  vim.o.magic = true
+  assert(ok, tostring(out))
+  assert.is_true(during_success)
+  assert.is_false(after)
+  assert.is_false(failed_ok)
+  assert(tostring(failed_out):find("walk failed", 1, true), tostring(failed_out))
+  assert.is_true(during_failure)
+  assert.is_false(failed_after)
+end)
+
+it("keeps accepted spellings of \\~ and \\= unevaluated under nomagic", function()
+  local ex = "\\=execute('let g:straps_bulk_hit=1')"
+  local cases = {
+    { "\\~" .. ex, "~" .. ex:sub(2) },
+    { "\\~\\~" .. ex, "~~" .. ex:sub(2) },
+    { "\\E" .. ex, ex:sub(2) },
+    { "\\0" .. ex, "FOO" .. ex:sub(2) },
+    { "a\\~b", "a~b" },
+  }
+  for _, case in ipairs(cases) do
+    vim.g.straps_bulk_hit = 0
+    replaced({ pattern = "QQQ", replacement = "" }, { "QQQ" }, { "" })
+    vim.o.magic = false
+    local ok, err = pcall(replaced, { pattern = "FOO", replacement = case[1] }, { "FOO" }, { case[2] })
+    vim.o.magic = true
+    assert(ok, case[1] .. ": " .. tostring(err))
+    assert.equal(0, vim.g.straps_bulk_hit)
+  end
+end)
+
 it("treats the round-8 trailing-backslash input as literal text", function()
   replaced({ pattern = "FOO\\", replacement = "X\\#\\=luaeval('rawset(_G,[[HIT]],1) and 1')" }, { "FOO\\" },
     { "X#=luaeval('rawset(_G,[[HIT]],1) and 1')" })

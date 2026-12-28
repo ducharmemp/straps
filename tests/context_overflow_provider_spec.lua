@@ -17,6 +17,7 @@ local function invoke(backend, attempts, options)
   local original, defer, new_timer = vim.system, vim.defer_fn, vim.uv.new_timer
   local calls, cancelled, watchdog, late_stdout = 0, false, nil, nil
   vim.uv.new_timer = function()
+    if debug.getinfo(2, "f").func == vim.wait then return new_timer() end
     local timer = { stop = function() end, close = function() end }
     timer.start = function(_, _, _, callback) timer.callback = callback end
     watchdog = timer

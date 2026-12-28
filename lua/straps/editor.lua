@@ -124,7 +124,12 @@ local function add_loc(loc, out, encoding)
   local uri = loc.uri or loc.targetUri
   local range = loc.range or loc.targetSelectionRange or loc.targetRange
   if uri and range and range.start then
-    local file = vim.fn.fnamemodify(vim.uri_to_fname(uri), ":~:.")
+    local parsed, fname = pcall(vim.uri_to_fname, uri)
+    if not parsed then
+      out.left_out = (out.left_out or 0) + 1
+      return
+    end
+    local file = vim.fn.fnamemodify(fname, ":~:.")
     local col = lsp_char_to_byte_col(uri, range.start.line, range.start.character, encoding)
     out[#out + 1] = string.format("%s:%d:%d", file, range.start.line + 1, col)
   end
@@ -176,16 +181,20 @@ local function maybe_set_locations(ctx, input, title, locs)
 end
 
 local function location_output(ctx, input, title, locs, empty)
+  local note = ""
+  if locs.left_out then
+    note = ("\n[left out %d location%s with an invalid URI]"):format(locs.left_out, locs.left_out == 1 and "" or "s")
+  end
   if #locs == 0 then
     maybe_set_locations(ctx, input, title, {})
-    return empty
+    return empty .. note
   end
   local kind = maybe_set_locations(ctx, input, title, locs)
   local out = join_sorted(locs)
   if kind then
     out = out .. "\n" .. kind .. ": " .. tostring(#sorted_unique(locs)) .. " location(s)"
   end
-  return out
+  return out .. note
 end
 
 -- Wait (up to ~1s) for an LSP client to attach to `buf`; returns the client

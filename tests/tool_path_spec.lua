@@ -109,7 +109,8 @@ local function fake_cmd()
       id = id + 1
       local result
       if method == "initialize" then
-        result = { capabilities = { positionEncoding = "utf-16", referencesProvider = true, renameProvider = true } }
+        result = { capabilities = { positionEncoding = "utf-16", referencesProvider = true, renameProvider = true,
+          definitionProvider = true, declarationProvider = true, typeDefinitionProvider = true, implementationProvider = true } }
       elseif server.handlers[method] then
         result = server.handlers[method](params)
       end
@@ -555,6 +556,38 @@ describe("findings lists", function()
     assert_no_command_ran()
     assert.same({}, scheme_buffers())
   end)
+
+  for _, name in ipairs({ "references", "definition", "declaration", "type_definition", "implementation" }) do
+    it(name .. " leaves out locations with an invalid URI, says so and lists the others", function()
+      reset()
+      local source = work .. "/source.txt"
+      write(source, { "needle here", "needle again" })
+      attach(source)
+      local method = "textDocument/" .. name:gsub("_(%l)", string.upper)
+      local function range(line) return { start = { line = line, character = 0 }, ["end"] = { line = line, character = 6 } } end
+      local good = { { uri = vim.uri_from_fname(source), range = range(0) }, { uri = vim.uri_from_fname(source), range = range(1) } }
+      local bad = { uri = "source.txt", range = range(0) }
+      local input = { path = source, line = 1, col = 1, quickfix = true, open = false }
+      local function answer(locations)
+        server.handlers[method] = function() return locations end
+        return registry.call("tool." .. name, input, ctx)
+      end
+
+      local out = answer({ good[1], bad, good[2] })
+      assert(out:find("source.txt:1:1\n", 1, true) and out:find("source.txt:2:1\n", 1, true), out)
+      assert(vim.endswith(out, "2 location(s)\n[left out 1 location with an invalid URI]"), out)
+      assert.equal(2, #findings.get_locations(session))
+
+      out = answer({ bad, { targetUri = "", targetRange = range(0) } })
+      assert(vim.startswith(out, "no " .. name:gsub("_", " ")), out)
+      assert(vim.endswith(out, " found\n[left out 2 locations with an invalid URI]"), out)
+      assert.equal(0, #findings.get_locations(session))
+
+      out = answer(good)
+      assert(not out:find("left out", 1, true), out)
+      server.handlers[method] = nil
+    end)
+  end
 end)
 
 describe("a WorkspaceEdit", function()

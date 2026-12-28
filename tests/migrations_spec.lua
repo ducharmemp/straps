@@ -74,6 +74,13 @@ end
 
 local function has(text, part) return text:find(part, 1, true) ~= nil end
 
+local function health_report()
+  vim.cmd("silent checkhealth straps")
+  local buf = vim.api.nvim_get_current_buf()
+  assert(vim.wait(20000, function() return vim.bo[buf].filetype == "checkhealth" end, 10), "checkhealth did not finish")
+  return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+end
+
 local function reset()
   notes = {}
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -813,9 +820,8 @@ describe("the pass over saved sessions", function()
     local function missing(_, name) error("missing symbol: " .. name) end
     package.loaded.ffi = { cdef = function() end, C = setmetatable({}, { __index = missing }) }
     pass()
-    vim.cmd("silent checkhealth straps")
+    local report = health_report()
     package.loaded.ffi = ffi
-    local report = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
     assert.are.equal(text, get(path))
     assert.are.same({}, notes)
     assert(has(report, "this system cannot ask other Neovims safely: missing symbol: flock"), report)
@@ -1584,8 +1590,7 @@ describe("restoring", function()
       damaged(5, "no path"), damaged(6, "6.straps"), damaged(7, "7.straps"), damaged(9, "9.straps, its copy is missing"),
       damaged(10, "10.straps, its copy is missing"), damaged(11, "11.straps"), "line 23 of manifest.jsonl is damaged (no JSON)" }
     assert.are.same(expected, left)
-    vim.cmd("silent checkhealth straps")
-    local report = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+    local report = health_report()
     for _, part in ipairs(expected) do assert(has(report, "backup " .. one.name .. ": " .. part), report) end
   end)
 
@@ -1606,8 +1611,7 @@ describe("restoring", function()
       put("1.straps", text)
       notes = {}
       vim.fn.writefile({ vim.json.encode(vim.tbl_extend("force", good, case[1])) }, record)
-      vim.cmd("silent checkhealth straps")
-      local report = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+      local report = health_report()
       assert(has(report, "damaged entries of the migration record: " .. case[2]), report)
       pass()
       assert(has(get(path), "org_read"), vim.inspect(case))
@@ -1757,11 +1761,10 @@ describe("restoring", function()
     registry.define({ name = "skill.notebooks", kind = "skill", doc = "notebooks", source = "Call collab_read." })
     vim.fn.writefile({ ("x"):rep(2e6) }, migrations.backups()[1].dir .. "/large")
     vim.cmd.cd(project)
-    vim.cmd("silent checkhealth straps")
+    local report = health_report()
     vim.cmd.cd(cwd)
     registry.remove("tool.collab_edit")
     registry.remove("skill.notebooks")
-    local report = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
     for _, part in ipairs({ "registered: test/notebooks-1", "names collab_read", "1 backup of changed sessions, 2.0 MB",
       project .. "/.straps.lua names collab_edit", "3.straps.tools.json names collab_read", "skill.notebooks names collab_read",
       "not every other Neovim answered: /run/nvim.9: no answer", "the tool collab_edit is still defined",

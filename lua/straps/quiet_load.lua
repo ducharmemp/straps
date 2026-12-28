@@ -45,12 +45,15 @@ local function group_exists(name)
   return (pcall(api.nvim_get_autocmds, { group = name }))
 end
 
+local function fire_read_post(buf, name)
+  local function fire() api.nvim_exec_autocmds("BufReadPost", { group = name, modeline = true }) end
+  if api.nvim_get_current_buf() == buf then fire() else api.nvim_buf_call(buf, fire) end
+end
+
 local function run_read_post(buf, name)
   if group_exists(name) then
     local file = api.nvim_buf_get_name(buf)
-    local ok, err = pcall(api.nvim_buf_call, buf, function()
-      api.nvim_exec_autocmds("BufReadPost", { group = name, buffer = buf, modeline = true })
-    end)
+    local ok, err = pcall(fire_read_post, buf, name)
     if not ok then
       vim.notify(("straps: BufReadPost for augroup %s failed on %s: %s"):format(name, file, err), vim.log.levels.WARN)
     end
@@ -95,7 +98,7 @@ local function on_first_display(ev)
   local conflict = vim.b[buf].straps_conflict
   local fixeol_off = vim.b[buf].straps_tool_nofixeol
   local hooks = editorconfig_write_hooks(buf)
-  api.nvim_exec_autocmds("BufReadPost", { buffer = buf })
+  fire_read_post(buf)
   if not api.nvim_buf_is_loaded(buf) then return end
   if fixeol_off and vim.bo[buf].fixendofline then
     vim.bo[buf].fixendofline = false

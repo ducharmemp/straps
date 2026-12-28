@@ -689,8 +689,13 @@ return function(input, ctx)
 
   local command = ("smagic%s%s%s%s%s"):format(delim, delim, replacement, delim, flags)
   local saved_pattern, saved_forward, saved_highlight = vim.fn.getreg("/"), vim.v.searchforward, vim.v.hlsearch
+  local saved_magic = vim.o.magic
   vim.fn.setreg("/", pattern)
-  local called, ok, err = pcall(findings.locations_do, ctx and ctx.bufnr, command)
+  local called, ok, err = pcall(function()
+    if not saved_magic then vim.o.magic = true end
+    return findings.locations_do(ctx and ctx.bufnr, command)
+  end)
+  if not saved_magic then pcall(function() vim.o.magic = false end) end
   vim.fn.setreg("/", saved_pattern)
   vim.v.searchforward = saved_forward
   vim.v.hlsearch = saved_highlight

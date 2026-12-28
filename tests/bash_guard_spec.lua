@@ -420,7 +420,8 @@ it("run_quickfix runs in Neovim's global working directory", function()
   local ok, out = pcall(call_tool, "run_quickfix", { command = "pwd -P | sed 's|$|:1:1: here|'", errorformat = "%f:%l:%c: %m" })
   vim.fn.getcwd = saved
   assert(ok, out)
-  assert.truthy(out:find(vim.fn.fnamemodify(dir, ":.") .. ":1:1: here", 1, true), out)
+  local shown = vim.fn.fnamemodify(dir, ":.")
+  assert.truthy(out:find(shown .. ":1:1: here", 1, true) or out:find(shown .. "/:1:1: here", 1, true), out)
   assert.is_true(#seen > 0)
   for _, args in ipairs(seen) do assert.are.same({ n = 2, -1, -1 }, args) end
 end)

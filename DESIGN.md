@@ -13,7 +13,7 @@ Three invariants (do not violate):
    Registry entries are exposed as editable Lua buffers. Permission grants
    live in private core state. Editing transcript text or buffer variables
    cannot grant a permission.
-   PNG attachments use a separate private record. A human provides a file path or invokes an optional capture command, then approves one submission to one destination. File paths never select a capture source. Core exposes no model tool for desktop capture. Only that submission can consume the bytes. The transcript keeps a text receipt; parsing, copying, or reopening the receipt cannot recover pixels. Provider preparation, context management, and registry hooks receive no PNG payload. The native image transport does not replay a failed request.
+   The human command `:StrapsAttachImage` and optional capture commands use a private ticket for one PNG submission. Their receipts cannot recover pixels. Persistent images require a matching session manifest and disclosure approval. A transcript edit cannot select a file. Core exposes no desktop capture tool. Provider preparation and registry hooks receive metadata. The image transport sends original bytes and does not retry failed submissions.
    Same-process Lua access is not an operating-system security boundary.
 2. **Everything is late-bound and redefinable.** All tools, hooks, the provider,
    and the key loop functions are entries in a registry, stored as *Lua source
@@ -86,7 +86,7 @@ lua/straps/evidence.lua    -- [[straps-evidence]] declaration lines: detection, 
 lua/straps/executable.lua  -- resolves a program name with exepath; keeps the bare name when the cwd differs and $PATH has a relative entry
 lua/straps/extension_policy.lua -- protected entry names, permission categories (core, added, per-input resolvers), read/write flag check
 lua/straps/images.lua      -- pending PNG attachment per session: file or capture command, confirmation, one dispatch
-lua/straps/image_wire.lua  -- adds the PNG to a provider request body after a context-budget check
+lua/straps/image_wire.lua  -- checks context limits and adds PNG, JPEG or static WebP parts to provider requests
 lua/straps/instructions.lua -- discovers AGENTS.md and CLAUDE.md instruction files
 lua/straps/model_request.lua -- model_request.prepare: one short model request for an extension tool
 lua/straps/net_address.lua -- IP address parsing and the internal-address test of the SSRF guard
@@ -893,10 +893,15 @@ Run algorithm (each numbered step goes through the registry so it's swappable):
       names the item's phase (`commentary` or `final_answer`). The loop keeps
       the first string `phase` that an item's deltas carry and ignores a later,
       different one; when that phase arrives after the item's block opened, the
-      loop corrects the block's marker line in place. The loop queues the deltas
-      and writes them on the next main-loop tick, with consecutive queued deltas
-      of one `output_index` joined into one write. Deltas still queued when the
-      run is stopped are dropped.
+      loop corrects the block's marker line in place. When the queue was empty,
+      the loop schedules the first write on the next main-loop tick. It spaces
+      later frames about 16 ms apart. Each frame divides the queued byte count
+      by the number of ticks left in the burst's 128 ms window, rounds up and
+      takes at least four bytes if available. New arrivals share the deadline.
+      Each tick joins consecutive pieces of one `output_index` into one write.
+      When the provider returns or raises an error, the loop writes the rest
+      without waiting. A user stop discards unwritten bytes, including any
+      incomplete character.
 
       Streamed text is transcript text: the loop inserts it and deletes no
       transcript row. Each `output_index` names one item. The loop holds an
@@ -1320,7 +1325,8 @@ Buffer unload (`:bdelete`, `:bwipeout`, or `:bunload`) clears the session ID wit
   - `{type="gate", name=name}` before a call in a serial segment enters the
     permission gate, whether or not it prompts; parallel read batches emit
     `tool` and no `gate`
-  - `{type="tool", name=name}` before a tool executes
+  - `{type="tool", name=name}` before serial execution. Parallel reads add
+    `parallel=true` and emit one event per call before its permission check.
   - `{type="tool_done", name=name, is_error=b}` after
   - `{type="rollover"}` when a rollover is ready to request its summary; the phase string is `rolling over`
   - `{type="steer_queued"}` from loop.steer
@@ -1332,11 +1338,22 @@ Buffer unload (`:bdelete`, `:bwipeout`, or `:bunload`) clears the session ID wit
   the redefinable hook; mechanism lives in ui.lua:
   - a namespaced extmark (`straps_progress`) with `virt_text` on the last
     transcript line, above trailing concealed evidence declaration lines (at
-    column 53 when that line is a marker, so it does not cover the header),
+    column 53 when that line is a marker, so it does not cover the header;
+    as a virtual line below the marker when a window of the current tab page
+    that shows the buffer has a text width under 53 plus the width of the
+    phase label, separator and clock. A draw reads the current tab page's widths only, so
+    the windows of another tab page keep the layout of the last draw until the
+    next one),
     e.g. `⏳ thinking · 12s · <CR> steer · :StrapsStop stop` / `⚙ bash
     · 3s · ...`. `ui.progress`'s third argument may hold an `inline`
     function, asked before each draw; when it returns false the extmark is not
-    drawn. `ui.progress_info(bufnr)` returns the same facts for a statusline;
+    drawn. `ui.progress_info(bufnr)` reports `phase_seconds` for the display
+    and retains `seconds` for the whole run.
+  - `thinking`, `rollover`, `gate`, serial `tool` and `tool_done` each start a
+    new clock, even for repeated names. `gate` shows `permission: <name>`.
+    A `parallel batch` shares one clock from the first `tool` event through
+    permission checks until the first `tool_done` event. Steering preserves the clock.
+    Phase time can include waits for diagnostics after a tool returns.
   - a per-buffer 500 ms uv timer (schedule_wrapped, validity-guarded)
     refreshes the elapsed seconds, and each render pass redraws the extmark;
     timer + extmark are torn down on `done`, buffer wipe, or invalid buffer.
@@ -1530,8 +1547,8 @@ instead, naming the API key and the Codex login for an OpenAI reasoning entry. A
 that skips it can send something the
 note and health do not report. The list below names plain helpers on the same
 table; it omits `M.redact_url`, `M.run_on_stored`, `M.credentials_changed`,
-`M.project_prompt`, `M.image_destination`, `M.image_response` and
-`M.send_image`. Those that take `config` take it last; `resolve_model` and `model_entry`
+`M.project_prompt`, `M.image_destination`, `M.image_response`, `M.send_image` and
+`M.send_attachments`. Those that take `config` take it last; `resolve_model` and `model_entry`
 return nil for an unknown provider.
 
 - `M.resolve_provider(bufnr, config)`: the provider and where its name came
@@ -1723,7 +1740,8 @@ file's mtime, size and inode. It is not a secret, so no mode-600 guard.
   (`straps provider (llamacpp): ...`). With no `opts` the request and messages
   are unchanged. A redefinition of `fn.anthropic_messages` must accept and honor
   `opts`, because `fn.provider_llamacpp` routes through it.
-- Idle watchdog: `config.request_timeout_ms` (default 300000) — a uv timer
+- Image requests use `config.request_timeout_ms` as a total deadline.
+- Text requests use an idle watchdog: `config.request_timeout_ms` (default 300000) — a uv timer
   armed at spawn and reset on every stdout chunk. On expiry it kills curl AND
   resolves the await immediately with a descriptive error (never wait for the
   exit callback: children inheriting stdio can delay it indefinitely). This is
@@ -1850,7 +1868,8 @@ gpt-6.1-sol.
   within the active user turn.
   Image submissions and context-managed requests omit private history.
 - Public Responses history records assistant message phases separately from private reasoning. The adapter replays each recorded `phase` on its assistant item in output order. Legacy messages have no phase. Other providers omit the field. An explicit commentary-only completion sets `progress_only` and `continue_route`, and the loop continues the active run within its turn limit. A saved phase marker cannot authorize a new dispatch. The loop writes each streamed message item as its own assistant block under the marker of the `phase` its deltas carry (see loop step d).
-- Same idle watchdog and backoff scaffolding; retries HTTP 408/429/500/502/503,
+- Image requests use the same total deadline as Anthropic image requests.
+- Text requests use the same idle watchdog and backoff. Straps retries HTTP 408/429/500/502/503,
   curl failures, and stream `error`/`response.failed` events whose code is
   `rate_limit_exceeded` or `server_error`, provided the adapter has received
   no non-empty text delta, emitted or not (emitted text is in the transcript,
@@ -2271,15 +2290,44 @@ breakpoints so the replayed prefix becomes a server-side cache hit:
   foldtext of every closed tool fold calls it on each redraw, and each call
   scanned the whole buffer (30 folds on a 7.8k-line session cost 23ms per
   redraw). A miss finds the rows that start with the marker prefix with
-  `matchbufline` and reads only those rows. The `transcript_end` lookup still
+  `matchbufline` and reads only those rows. A miss keeps the blocks whose marker
+  lines stand above the first changed line, which is the smallest first row
+  among the `on_lines` events since the last scan, and scans from that line to
+  the transcript end. It scans from the top when there is no
+  earlier scan, when no `on_lines` event arrived since that scan, when an
+  event's tick is not the tick before it plus one (for the first event after a
+  scan, the scan's tick plus one), when the last event's tick is not the
+  buffer's `changedtick` (an undo or a redo ends with a tick that has no
+  `on_lines` event). A reload and an unload replace the text without an
+  `on_lines` event and raise the tick, so the next miss scans from the top. The
+  cache check compares only the tick and the transcript end, so a call returns
+  the list of the last scan whenever the text changed while the tick and the
+  transcript end did not. An `inccommand` preview does that. It changes the text
+  and raises the tick by one without an `on_lines` event, further typing changes
+  the preview text at the same tick, an accepted substitution keeps that tick,
+  and a cancel restores the text and the earlier tick. Three examples, each
+  wrong until the next change of the tick: a call during the preview, further
+  typing in the command line, then a call; a call during the preview of an
+  earlier command text, then the substitution accepted; a call during the
+  preview, the cancel, then one edit that leaves the transcript end where it
+  was, with no call between the cancel and the edit, because the edit raises the
+  tick to the preview's tick. The first call during a preview and a call right
+  after a cancel miss and scan from the top. The cache had these faults before a
+  miss kept blocks. A kept row is never below zero, because `transcript_end` can
+  return a negative number. The detach callback drops the buffer's record of events so that
+  the record of an unloaded or wiped buffer does not stay in memory. The kept blocks are also limited to the lower of the old
+  and the new transcript end, because `state.reset_draft` can move the end
+  without an `on_lines` event at or above it. The `transcript_end` lookup still
   reads every line while the draft position is unknown (the first call for a
   buffer, the first call after a reload), and reads the draft marker's
   row or the row above it after that marker was deleted or edited, until draft
   repair restores it. The outer array is fresh per call; the block tables inside
-  are shared until the next rescan, so callers treat them as read-only (every
-  current caller does). The buffer stays the only source of truth: a line
+  are shared with the cache and with later calls for as long as their marker
+  rows stand above every change, so callers treat them as read-only (every
+  current caller does). The cache never writes to a table it has returned. The
+  buffer stays the only source of truth: a line
   change bumps the tick and a draft-boundary move (`state.reset_draft`)
-  changes `transcript_end`; either makes the next call rescan.
+  changes `transcript_end`; either makes the next call scan.
 - `:StrapsCompact` — resolve_session target, `registry.call("fn.compact",
   bufnr)`, notify the summary.
 
@@ -3610,7 +3658,16 @@ first changed row. The redraw starts at the assistant marker because that
 marker's stats and a decorator's header can depend on the blocks after it. It
 starts earlier when `record_turn_stats` stored numbers for an earlier turn. It
 covers the whole transcript when a turn key's count changed, `fn.tool_display`
-was redefined, or a window showing the buffer changed its text width. When the
+was redefined, or the text widths of the current tab page's windows that show
+the buffer differ from the widths at the last render with that tab page
+current. A render reads `getwininfo` for the current tab page's windows only
+(inside `nvim_win_call`, the tab page of that window) and keeps one width
+table per tab page: it stores the current tab page's table, also when no
+window there shows the buffer, carries the other tab pages' tables from the
+last render and drops the tables of closed tab pages. A tab page without a
+table counts as changed, so the first render with a tab page current covers
+the whole transcript. A width change in another tab page takes effect at the first
+render with that tab page current. When the
 run ends, a window is resized or the buffer returns to a window after such a
 render, `ui.setup`'s autocmds schedule one more render, which is complete.
 `ui.progress` schedules it on a `done` event too, because a run stopped by a
@@ -4023,7 +4080,15 @@ possible, assert on `nvim_buf_get_extmarks(buf, ns, ..., {details=true})`:
 
 ## Image attachments (`lua/straps/images.lua`)
 
-Invariant 1 states the rules for PNG attachments. `:help straps-desktop-capture` documents the optional capture command.
+`:StrapsAddImage` and `view_image` attach snapshots to user and tool result blocks. The command resolves relative paths from the current window's working directory. The tool uses Neovim's global working directory. The session transcript holds a receipt. `attachment_store.lua` keeps a manifest and immutable objects under the session path's hash. `attachments.lua` checks receipt identity and role before dispatch. An authorized session can replay the snapshot after the source disappears. Unloading the buffer revokes approval. Excision retires a tool binding until undo and renewed approval. Release stops replay. Purge deletes the session's copies.
+
+If a hook changes a pending image receipt, the loop discards the snapshot. Search tools reject recursive searches that include an existing attachment store. Direct access restrictions apply before the store exists.
+
+`image_permission.lua` controls disclosure. `image_processing.lua` runs a child Neovim to validate structure and encode bytes. `image_wire.lua` places images in native user or tool content after provider preparation. Unknown capabilities on a trusted route leave acceptance to the provider. A negative declaration prevents submission. Rollover carries active receipts into user text and preserves ownership. Summary requests receive metadata. Forks need their own approval.
+
+During trusted setup, call `require('straps.layers.images').register_producer(name, callback, options)`. Supply a bare tool name and a callback that takes `(input, ctx)` and returns `{bytes = raw, filename = name}` or `{path = path}`. Options include `doc`, `input_schema` and `capability`. The loop checks the producer definition and stages a snapshot for a direct call. The transcript and result hooks receive the receipt. A changed or withheld receipt prevents commitment.
+
+See `:help straps-desktop-capture` for the separate one-shot command.
 
 **Capture command contract.** Trusted startup code can call `require('straps.images').register_command(command, source, capture)` before trusted setup closes. The no-argument human command calls `capture(buf, done, valid)`. Check `valid()` before starting delayed work and before retrieving a result. On the main loop, call `done(bytes, nil, guard, label)` once for success or `done(nil, reason)` for failure. `guard()` must return true while the selected target remains valid; the label appears only in the local confirmation. Return an optional cancellation function to stop a pending picker and remove temporary output. Registering a command grants no model tool permission.
 

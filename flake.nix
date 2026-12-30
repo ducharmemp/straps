@@ -2,11 +2,15 @@
   description = "straps.nvim — a self-extending coding agent inside Neovim";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  inputs.neovim-nightly-overlay.url = "github:nix-community/neovim-nightly-overlay";
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, ... }@inputs:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      nightlyPackages = system: inputs.neovim-nightly-overlay.inputs.nixpkgs.legacyPackages.${system}.extend (_: _: {
+        neovim-unwrapped = inputs.neovim-nightly-overlay.packages.${system}.default;
+      });
 
       # The transcript-format grammar (tree-sitter-straps/). generate = false:
       # the committed src/parser.c is authoritative, so the build needs only a
@@ -132,47 +136,55 @@
         default = straps;
       };
 
-      checks = forAllSystems (pkgs: {
-        tests = pkgs.stdenvNoCC.mkDerivation {
-          name = "straps-tests";
-          src = self;
-          # busted + nlua: `busted --lua nlua` (via .busted) runs each spec
-          # inside a headless Neovim, so the specs see vim.* like the plugin does.
-          # procps: agent_ux_spec's process-tree kill cases poll pgrep/pkill.
-          nativeBuildInputs = [
-            pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.gzip pkgs.procps pkgs.util-linux
-            pkgs.luajitPackages.busted pkgs.luajitPackages.nlua
-          ];
-          dontBuild = true;
-          doCheck = true;
-          checkPhase = ''
-            export HOME=$TMPDIR
-            export XDG_DATA_HOME=$TMPDIR/data XDG_STATE_HOME=$TMPDIR/state XDG_CACHE_HOME=$TMPDIR/cache
-            # stdenvNoCC has no C compiler, so treesitter_spec.lua's local
-            # compile fallback cannot run here — without this parser it would
-            # silently SKIP and the grammar would go untested in CI. The json
-            # parser is not bundled with Neovim (markdown is); provide it so
-            # the tool-body injection assertions run instead of skipping.
-            install -Dm755 ${mkGrammar pkgs}/parser parser/straps.so
-            install -Dm755 ${pkgs.tree-sitter-grammars.tree-sitter-json}/parser parser/json.so
-            # Both parsers were just installed above, so treesitter_spec.lua's
-            # soft skip-on-missing-parser paths must be hard failures here —
-            # a broken install must not leave the grammar untested with CI
-            # green. The test enforces that itself when this is set.
-            export STRAPS_TS_REQUIRED=1
-            # One busted process (one headless Neovim) per spec: the specs
-            # assume a fresh editor — buffers, autocmds, PATH, the registry
-            # singleton — and would leak state into each other otherwise.
-            fail=0
-            for t in tests/*_spec.lua; do
-              echo "== $t"
-              busted "$t" || fail=1
-            done
-            [ "$fail" = 0 ]
-          '';
-          installPhase = "touch $out";
-        };
-      });
+      checks = nixpkgs.lib.genAttrs systems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          mkTests = pkgs: pkgs.stdenvNoCC.mkDerivation {
+            name = "straps-tests";
+            src = self;
+            # busted + nlua: `busted --lua nlua` (via .busted) runs each spec
+            # inside a headless Neovim, so the specs see vim.* like the plugin does.
+            # procps: agent_ux_spec's process-tree kill cases poll pgrep/pkill.
+            nativeBuildInputs = [
+              pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.gzip pkgs.procps pkgs.util-linux
+              pkgs.luajitPackages.busted pkgs.luajitPackages.nlua
+            ];
+            dontBuild = true;
+            doCheck = true;
+            checkPhase = ''
+              export HOME=$TMPDIR
+              export XDG_DATA_HOME=$TMPDIR/data XDG_STATE_HOME=$TMPDIR/state XDG_CACHE_HOME=$TMPDIR/cache
+              # stdenvNoCC has no C compiler, so treesitter_spec.lua's local
+              # compile fallback cannot run here — without this parser it would
+              # silently SKIP and the grammar would go untested in CI. The json
+              # parser is not bundled with Neovim (markdown is); provide it so
+              # the tool-body injection assertions run instead of skipping.
+              install -Dm755 ${mkGrammar pkgs}/parser parser/straps.so
+              install -Dm755 ${pkgs.tree-sitter-grammars.tree-sitter-json}/parser parser/json.so
+              # Both parsers were just installed above, so treesitter_spec.lua's
+              # soft skip-on-missing-parser paths must be hard failures here —
+              # a broken install must not leave the grammar untested with CI
+              # green. The test enforces that itself when this is set.
+              export STRAPS_TS_REQUIRED=1
+              # One busted process (one headless Neovim) per spec: the specs
+              # assume a fresh editor — buffers, autocmds, PATH, the registry
+              # singleton — and would leak state into each other otherwise.
+              fail=0
+              for t in tests/*_spec.lua; do
+                echo "== $t"
+                busted "$t" || fail=1
+              done
+              [ "$fail" = 0 ]
+            '';
+            installPhase = "touch $out";
+          };
+        in
+        {
+          tests = mkTests pkgs;
+        }
+        // nixpkgs.lib.optionalAttrs (inputs.neovim-nightly-overlay.packages ? ${system}) {
+          tests-nightly = mkTests (nightlyPackages system);
+        });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {

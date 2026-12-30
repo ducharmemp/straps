@@ -64,6 +64,7 @@ local function fingerprint(p, replay)
     if name ~= key then fields[name] = vim.fn.sha256(encode(value)) end
   end
   return { provider = p.provider, model = p.model, route = p.route, identity = p.route_identity,
+    images = vim.deepcopy(p.persistent_images or {}),
     history = history, fields = fields, key = key, replay = replay }
 end
 
@@ -83,6 +84,7 @@ local function incremental(previous, p, replay)
   if not previous or previous.provider ~= p.provider or previous.model ~= p.model
     or previous.route ~= p.route or previous.identity ~= p.route_identity then return end
   local current = fingerprint(p, replay)
+  if not vim.deep_equal(previous.images, current.images) then return end
   for i, digest in ipairs(previous.history) do
     if current.history[i] ~= digest then return end
   end
@@ -108,7 +110,9 @@ local function account(prepared, config, replay_bytes, previous)
   assert(input and input > 0, "rollover: no input allowance for this route")
   local replay = replay_bytes or 0
   local matched = incremental(previous, prepared, replay)
-  return matched or math.ceil((#vim.json.encode(prepared.body) + replay) * 1.3 / 3) + 64, input
+  if matched then return matched, input end
+  local images = prepared.persistent_images and require("straps.image_wire").tokens(prepared.persistent_images) or 0
+  return math.ceil((#vim.json.encode(prepared.body) + replay) * 1.3 / 3) + 64 + images, input
 end
 
 local function route(p)
@@ -169,7 +173,7 @@ local function known_gaps(messages, unattributed, from_agents, answers, outputs,
   return text
 end
 
-local function successor(bufnr, snap, humans, text, goal, answer_bytes, removed_outputs)
+local function successor(bufnr, snap, humans, text, goal, answer_bytes, removed_outputs, images)
   local blocks = state.list_blocks(bufnr)
   local answers, skipped_answers = copied_answers({ bufnr = bufnr, lines = snap.lines }, blocks, answer_bytes)
   local latest, submissions, unattributed, from_agents, continued = 0, 0, 0, 0, false
@@ -213,6 +217,16 @@ local function successor(bufnr, snap, humans, text, goal, answer_bytes, removed_
     lines[#lines + 1] = ""
   end
   append_answers(latest, math.huge)
+  local carried, receipts, retained = vim.deepcopy(images or {}), {}, {}
+  for _, image in ipairs(carried) do
+    image.call_id, image.block, image.excised = nil, nil, nil
+    receipts[image.receipt] = true
+  end
+  if #carried > 0 then
+    for _, line in ipairs(lines) do retained[line] = true end
+    local summary = vim.split(text, "\n", { plain = true })
+    text = table.concat(vim.tbl_filter(function(line) return not receipts[line] end, summary), "\n")
+  end
   append("assistant", state.HANDOFF_HEADING .. "\n" .. text)
   if goal then
     append("user", continue_goal .. " using the historical handoff above. " .. limits .. gaps .. "\n" .. goal.text)
@@ -220,32 +234,40 @@ local function successor(bufnr, snap, humans, text, goal, answer_bytes, removed_
   else
     append("user", cue .. gaps)
   end
-  return lines
+  for _, image in ipairs(carried) do
+    if not retained[image.receipt] then lines[#lines + 1] = image.receipt end
+  end
+  return lines, carried
 end
 
-local function parse_candidate(lines, humans)
+local function parse_candidate(lines, humans, carried)
   local scratch = vim.api.nvim_create_buf(false, true)
-  local ok, parsed = pcall(function()
+  local ok, parsed, remaining = pcall(function()
     vim.api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
     local actual, reason = provenance.get(scratch)
     assert(not reason, reason)
     assert(actual.original == humans.original and actual.latest == humans.latest, "rollover: successor human messages changed")
-    return state.parse(scratch)
+    return state.parse(scratch), require("straps.attachments").successor_receipts(scratch, carried)
   end)
   vim.api.nvim_buf_delete(scratch, { force = true })
   if not ok then error(parsed, 0) end
-  return parsed
+  return parsed, remaining
 end
 
 local omitted = '[straps] Tool output omitted for rollover.'
 
-local function reducible_results(messages)
+local function reducible_results(messages, images)
+  local protected = {}
+  for _, image in ipairs(images or {}) do
+    if image.call_id then protected[image.call_id] = true end
+  end
   local answers, results = {}, {}
   for _, message in ipairs(messages) do
     for _, part in ipairs(type(message.content) == 'table' and message.content or {}) do
       if part.type == 'tool_use' and (part.name == 'ask_user' or part.name == 'ask_app') then
         answers[part.id] = true
-      elseif part.type == 'tool_result' and not answers[part.tool_use_id] and type(part.content) == 'string' then
+      elseif part.type == 'tool_result' and not answers[part.tool_use_id] and not protected[part.tool_use_id]
+        and type(part.content) == 'string' then
         local savings = #vim.json.encode(part.content) - #vim.json.encode(omitted)
         if savings > 0 then results[#results + 1] = { part = part, savings = savings } end
       end
@@ -268,12 +290,15 @@ end
 local function prepare_successor(bufnr, ctx, req, validate, replay_bytes, goal, snapshot, on_summary, summarized)
   if not M.eligible(bufnr) then return end
   local cfg = require("straps").config
-  local isolated = setmetatable({ context_isolated = true, context_summary = true, emit = function() end }, { __index = ctx })
-  local dry = setmetatable({ context_prepare = true }, { __index = isolated })
+  local images = vim.deepcopy(ctx.persistent_images)
+  local isolated = setmetatable({ context_isolated = true, context_summary = true, persistent_images = images,
+    emit = function() end }, { __index = ctx })
+  local dry = setmetatable({ context_prepare = true, persistent_images = vim.deepcopy(images) }, { __index = isolated })
   local function prepare(request)
     validate()
     assert(native(bufnr, cfg), "rollover: provider route changed")
     local prepared = registry.call("fn.provider", vim.deepcopy(request), dry)
+    assert(vim.deep_equal(prepared.persistent_images or {}, dry.persistent_images or {}), "rollover: prepared images changed")
     validate()
     return prepared
   end
@@ -301,7 +326,7 @@ local function prepare_successor(bufnr, ctx, req, validate, replay_bytes, goal, 
   local size, allowance, summary_body = checked(summary, replay, observations[bufnr])
   local reduced, removed_outputs = size > allowance, 0
   if reduced then
-    local results = reducible_results(summary.messages)
+    local results = reducible_results(summary.messages, ctx.persistent_images)
     local remaining = 0
     for i = #results, 1, -1 do
       local result = results[i]
@@ -325,6 +350,7 @@ local function prepare_successor(bufnr, ctx, req, validate, replay_bytes, goal, 
     assert((state.draft_text(bufnr) or "") == "", "rollover: draft changed")
     assert(vim.deep_equal(route(p), expected), "rollover: provider route changed before summary dispatch")
     local _, max = account(p, cfg)
+    assert(vim.deep_equal(p.persistent_images or {}, images or {}), "rollover: summary images changed")
     assert(size <= max and vim.deep_equal(summary_body, p.body), 'rollover: unsafe summary dispatch')
     if original_replay then
       assert(vim.deep_equal(original_replay, snapshot(ordinary.replay_route)), 'rollover: reasoning changed')
@@ -347,10 +373,11 @@ local function prepare_successor(bufnr, ctx, req, validate, replay_bytes, goal, 
   end)
   await_command_window(ctx)
   validate()
-  local lines, next_size, next_limit, body
+  local lines, next_size, next_limit, body, carried, parsed, remaining
   for _, answer_bytes in ipairs(ANSWER_BYTES) do
-    lines = successor(bufnr, snap, humans, text, goal, answer_bytes, removed_outputs)
-    local parsed = parse_candidate(lines, humans)
+    lines, carried = successor(bufnr, snap, humans, text, goal, answer_bytes, removed_outputs, ctx.persistent_images)
+    if #carried > 0 then dry.persistent_images = carried end
+    parsed, remaining = parse_candidate(lines, humans, carried)
     assert(parsed.system == state.parse(bufnr).system, "rollover: successor system changed")
     next_size, next_limit, body = checked(vim.tbl_extend("force", {}, req, { messages = parsed.messages }))
     if next_size < next_limit * M.THRESHOLD then break end
@@ -358,12 +385,14 @@ local function prepare_successor(bufnr, ctx, req, validate, replay_bytes, goal, 
   assert(next_size < next_limit * M.THRESHOLD, "rollover: successor remains under context pressure")
   await_command_window(ctx)
   validate()
-  assert(store.commit(bufnr, snap, lines, validate))
+  assert(store.commit(bufnr, snap, lines, validate, carried, remaining))
+  if #carried > 0 then ctx.persistent_images = vim.deepcopy(carried) end
   if expected.route == "codex" then body.prompt_cache_key = vim.b[bufnr].straps_codex_session_id end
   return true, function(prepared)
     assert(native(bufnr, cfg) and providers.resolve_provider(bufnr, cfg) == expected.provider
       and providers.resolve_model(expected.provider, bufnr, cfg) == expected.model, "rollover: successor provider changed")
     if not prepared then return end
+    assert(vim.deep_equal(prepared.persistent_images or {}, carried), "rollover: successor images changed")
     assert(vim.deep_equal(route(prepared), expected) and vim.deep_equal(prepared.body, body), "rollover: successor request changed")
     local n, max = account(prepared, cfg)
     assert(n < max * M.THRESHOLD, "rollover: successor remains under context pressure")

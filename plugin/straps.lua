@@ -225,6 +225,22 @@ command("StrapsAttachImage", function(opts)
 end, { nargs = 1, complete = function(...) return require("straps.images").complete_file(...) end,
   desc = "straps: confirm a PNG file for one request" })
 
+local function image_command(action)
+  return function(opts)
+    local buf = resolve_session()
+    if buf then require("straps.image_commands")[action](buf, opts.args) end
+  end
+end
+
+command("StrapsAddImage", image_command("add"), {
+  nargs = 1, complete = function(...) return require("straps.images").complete_file(...) end,
+  desc = "straps: add a PNG, JPEG or static WebP to the draft without sending it",
+})
+command("StrapsImages", image_command("list"), { desc = "straps: list the session's images" })
+command("StrapsRemoveImage", image_command("remove"), { nargs = 1, desc = "straps: stop sending an image by ID" })
+command("StrapsClearImages", image_command("clear"), { desc = "straps: stop sending all session images" })
+command("StrapsPurgeImages", image_command("purge"), { desc = "straps: delete the session's saved images after confirmation" })
+
 command("StrapsSend", function()
   local bufnr = resolve_session()
   if not bufnr then

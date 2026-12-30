@@ -197,8 +197,8 @@ M.config = {
   -- OpenAI model picker seed/cache, kept separate from Anthropic `models` so
   -- switching providers never shows or reuses the other provider's stale ids.
   openai_models = {
-    { id = "gpt-5", label = "GPT-5" },
-    { id = "gpt-5-mini", label = "GPT-5 mini" },
+    { id = "gpt-5", label = "GPT-5", context = 400000, default_context = 400000 },
+    { id = "gpt-5-mini", label = "GPT-5 mini", context = 400000, default_context = 400000 },
   },
   -- llama.cpp model picker cache, filled by :StrapsModel from the server's
   -- /v1/models (`context` comes from a loaded model's n_ctx).

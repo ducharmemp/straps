@@ -215,17 +215,17 @@ it("5: position params convert byte columns to the client's offset encoding", fu
   call("hover", { path = path, line = 1, col = 5 })
   assert(last("textDocument/hover").position.character == 2,
     "utf-16 character wrong: " .. vim.inspect(last("textDocument/hover").position))
-  vim.lsp.stop_client(id, true)
+  vim.lsp.get_client_by_id(id):stop(true)
   vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = buf }) == 0 end, 10)
   id = attach(buf, "utf-32")
   call("hover", { path = path, line = 1, col = 5 })
   assert(last("textDocument/hover").position.character == 2, "utf-32 character wrong")
-  vim.lsp.stop_client(id, true)
+  vim.lsp.get_client_by_id(id):stop(true)
   vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = buf }) == 0 end, 10)
   id = attach(buf, "utf-8")
   call("hover", { path = path, line = 1, col = 5 })
   assert(last("textDocument/hover").position.character == 4, "utf-8 character wrong")
-  vim.lsp.stop_client(id, true)
+  vim.lsp.get_client_by_id(id):stop(true)
   vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = buf }) == 0 end, 10)
 end)
 
@@ -251,7 +251,7 @@ it("4: format sends formatting through ctx.await and applies the edits; one boun
   assert(r2 == "format: pass both start_line and end_line, or neither", tostring(r2))
   registry.define({ name = "hook.after_write", kind = "hook", doc = "no-op",
     source = [[return function() end]] })
-  vim.lsp.stop_client(id, true)
+  vim.lsp.get_client_by_id(id):stop(true)
   vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = buf }) == 0 end, 10)
 end)
 
@@ -284,7 +284,7 @@ it("2: rename_symbol refuses another session's unseen write and stamps its own",
   assert(disk(path) == "baz", disk(path))
   local stamp = vim.b[buf].straps_last_writer
   assert(type(stamp) == "table" and stamp.session == A, "rename did not stamp the writer: " .. vim.inspect(stamp))
-  vim.lsp.stop_client(id, true)
+  vim.lsp.get_client_by_id(id):stop(true)
   vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = buf }) == 0 end, 10)
 end)
 
@@ -318,7 +318,7 @@ it("3: failed move_file/delete_file roll back the server's reference edits", fun
   assert(buf_text(rbuf) == "import old" and not vim.bo[rbuf].modified, "delete rollback failed: " .. buf_text(rbuf))
   assert(disk(ref) == "import old", "reference file must not be saved")
   vim.uv.fs_chmod(ro, tonumber("755", 8))
-  vim.lsp.stop_client(id, true)
+  vim.lsp.get_client_by_id(id):stop(true)
   vim.wait(1000, function() return #vim.lsp.get_clients({ bufnr = sbuf }) == 0 end, 10)
 end)
 

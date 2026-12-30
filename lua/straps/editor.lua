@@ -1515,6 +1515,9 @@ return function(input, ctx)
       for _, l in ipairs(f.lnums) do lines[#lines + 1] = tostring(l) end
       omitted[#omitted + 1] = string.format("%s:%s", f.path, table.concat(lines, ","))
     else
+      if require("straps.protected_paths").attachment_target("read_findings", f) then
+        error("read_findings: private attachment store", 0)
+      end
       okb, buf = pcall(load_buf, f.path, "read_findings")
       if not okb then skipped[#skipped + 1] = tostring(buf) end
     end
@@ -3629,6 +3632,9 @@ return function(input, ctx)
   local qf = {}
   for _, it in ipairs(input.items) do
     if type(it) == "table" and type(it.path) == "string" and it.path ~= "" then
+      if require("straps.protected_paths").attachment_target("set_findings", it) then
+        error("set_findings: private attachment store", 0)
+      end
       qf[#qf + 1] = {
         filename = require("straps.state").file_path(it.path, "set_findings"),
         lnum = tonumber(it.line) or 0,

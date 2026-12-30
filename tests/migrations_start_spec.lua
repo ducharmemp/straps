@@ -66,7 +66,11 @@ before_each(function()
     return { kill = function() end }
   end
 end)
-after_each(function() vim.system, vim.notify, vim.fn.confirm = system, notify, confirm end)
+local model, models = straps.config.model, straps.config.models
+after_each(function()
+  vim.system, vim.notify, vim.fn.confirm = system, notify, confirm
+  straps.config.model, straps.config.models = model, models
+end)
 
 local function text_of(buf) return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n") end
 
@@ -83,13 +87,21 @@ describe("the first run of a session with old tool names", function()
 
   it("can send an image, and notes it once", function()
     straps.config.model = "claude-sonnet-4-6"
+    straps.config.models = { { id = straps.config.model, context = 200000, vision = true } }
     local buf = open("image.straps", "short")
     state.append_text(buf, "describe")
     vim.cmd("TestCapture")
     assert(vim.wait(5000, function() return not loop.running(buf) end, 5), "the run did not end")
     assert(#requests == 1, vim.inspect(notes))
-    local body = vim.json.encode(requests[1])
-    assert(has(body, '"type":"image"') and has(body, '"name":"new_read"') and not has(body, '"name":"old_read"'), body)
+    local calls, images = {}, 0
+    for _, message in ipairs(requests[1].messages) do
+      for _, part in ipairs(message.content) do
+        if part.type == "tool_use" then table.insert(calls, { part.id, part.name }) end
+        if part.type == "image" then images = images + 1 end
+      end
+    end
+    assert.same({ { "c1", "new_read" }, { "c2", "new_read" } }, calls)
+    assert.are.equal(1, images)
     local _, count = text_of(buf):gsub("PNG share approved", "")
     assert.are.equal(1, count)
   end)

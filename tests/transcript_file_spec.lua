@@ -1390,7 +1390,8 @@ local function terminal(columns)
     local shown = vim.wait(3000, function() return text():find(notice, 1, true) ~= nil end, 20)
     vim.wait(100)
     local last = text()
-    local blocked = vim.rpcrequest(channel, "nvim_get_mode").blocking
+    local mode = vim.rpcrequest(channel, "nvim_get_mode")
+    local blocked = mode.blocking or mode.mode:find("^r") ~= nil
     vim.fn.jobstop(job)
     vim.api.nvim_win_close(window, true)
     assert.is_true(shown, last)
@@ -1717,14 +1718,17 @@ it("scrubs a character that the stream never completes, and keeps the text aroun
   assert.equals("a\239\191\189b\239\191\189c\239\191\189\239\191\189", streamed_text(path))
 end)
 
-for name, ending in pairs({ ["fails"] = function() error("HTTP 529", 0) end,
-  ["is stopped"] = function(ctx) loop.stop(ctx.bufnr); return text_reply("a\195") end }) do
-  it("keeps a held character when the run " .. name, function()
-    local buf, path = stream({ "caf\195" }, ending)
-    finish(buf)
-    assert.equals("caf\239\191\189", streamed_text(path))
-  end)
-end
+it("replaces a held character when the provider fails", function()
+  local buf, path = stream({ "caf\195" }, function() error("HTTP 529", 0) end)
+  finish(buf)
+  assert.equals("caf\239\191\189", streamed_text(path))
+end)
+
+it("discards a held character when the user stops the run", function()
+  local buf, path = stream({ "caf\195" }, function(ctx) loop.stop(ctx.bufnr); return text_reply("a\195") end)
+  finish(buf)
+  assert.equals("caf", streamed_text(path))
+end)
 
 it("holds an incomplete character only while it can complete", function()
   assert.same({ "a", "\195" }, { state.utf8_split("a\195") })

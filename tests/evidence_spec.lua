@@ -626,8 +626,11 @@ for _, case in ipairs({ { "streamed", true }, { "appended from content", false }
     _G.evidence_test_provider = function(_, ctx)
       ctx.emit({ type = "text_delta", output_index = 0, text = first, phase = "commentary" })
       if case[2] then ctx.emit({ type = "text_delta", output_index = 1, text = second, phase = "final_answer" }) end
-      ctx.await(function(resolve) vim.schedule(resolve) end)
-      streamed = table.concat(state.transcript_lines(bufnr), "\n")
+      local deadline = vim.uv.hrtime() + 2e9
+      repeat
+        ctx.await(function(resolve) vim.defer_fn(resolve, 5) end)
+        streamed = table.concat(state.transcript_lines(bufnr), "\n")
+      until streamed:find(case[2] and second or first, 1, true) or vim.uv.hrtime() >= deadline
       if case[3] then api.nvim_buf_set_lines(bufnr, 1, 1, false, { "Zq-inserted" }) end
       return { complete = true, stop_reason = "end_turn", content = {
         { type = "text", phase = "commentary", text = first }, { type = "text", phase = "final_answer", text = second } } }

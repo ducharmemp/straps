@@ -551,14 +551,21 @@ ends. Reopening a transcript does not start a request.
 
                                                              *straps-progress*
 Progress. During a run, the last transcript line above any trailing concealed
-evidence declaration lines shows the phase, elapsed time, stream liveness and
-the stop/steer hints. If the line is a header, Straps puts progress to its
-right. If any window lacks room for the phase, all windows show progress below
-the header. The policy is the redefinable |hook.on_progress|. To show progress
-elsewhere, pass `{ inline = function() return false end }` as the third
-argument of `ui.progress()` and read `ui.progress_info(bufnr)`: `phase`,
-`turn`, `max`, `seconds` and `silent` (seconds without provider output), or
-nil when idle.
+evidence declaration lines shows the current phase and its elapsed seconds,
+stream liveness and the stop/steer hints. Each serial call starts a new clock
+after its `permission:` phase. The tool time can include waits for diagnostics.
+A `parallel batch` shares one clock from the first call's permission check.
+Steering leaves the clock running.
+
+On a header, Straps puts progress to the right. If a window of the current
+tab page lacks room for the phase and clock, all windows show progress below
+the header. The windows of other tab pages do not
+count: after a tab switch they keep the previous layout until the next draw,
+at most 500 ms later. The policy is the redefinable |hook.on_progress|. To
+show progress elsewhere, pass `{ inline = function() return false end }` as
+the third argument of `ui.progress()` and read `ui.progress_info(bufnr)`:
+`phase`, `turn`, `max`, `phase_seconds` (current phase), `seconds` (whole
+run) and `silent` (seconds without provider output), or nil when idle.
 
                                                        *straps-session-winbar*
 Winbar. Session windows get a window-local winbar showing the effective model,
@@ -730,8 +737,9 @@ The adapter receives session messages and full review material. Tool
 arguments can include file contents and pipeline stdin. Question reviews
 include shared content and option previews. Straps also sends model request
 bodies, provider disclosure prompts, session tool definitions for restore
-and PNG share prompts. The PNG prompt excludes the image bytes. Project
-trust, promotion and credential prompts stay in Neovim.
+and image permission prompts. Persistent image prompts include the source,
+destination and account fingerprint. Image prompts exclude image bytes.
+Project trust, promotion and credential prompts stay in Neovim.
 
 In both modes a custom |hook.confirm| controls its own display. Inside a run,
 a custom hook can list and defer its request by calling
@@ -800,6 +808,8 @@ The commands below follow the groups that `g?` shows in a session.
 Session~
 	|:Straps|                 Open a new session.
 	|:StrapsAsk|              Quote lines into a session.
+	|:StrapsAddImage|         Attach a PNG, JPEG or static WebP to the editable prompt.
+	|:StrapsImages|           List saved images and their IDs.
 	|:StrapsAttachImage|      Submit the request with a PNG file.
 	|:StrapsSend|             Send the draft.
 	|:StrapsSendNow|          Stop the run and send the draft.
@@ -911,6 +921,76 @@ SESSION COMMANDS~
 			when a run is active). From a session buffer the
 			quote is the transcript's own lines.
 
+							*:StrapsAddImage*
+:StrapsAddImage {path}
+			In an idle session, run :StrapsAddImage ./screen.png.
+			Approve the file and destination. Check the receipt in
+			the trailing user block, edit your question and submit.
+			Repeat the command to compare images. Keep each receipt
+			on its own line in its original block.
+
+			Ask the agent to call view_image with a local path to
+			inspect an image during a task. Approve one snapshot,
+			repeated reads of the same path, or files in its parent
+			directory. A directory grant excludes subdirectories.
+			Use a dedicated directory. Other processes can replace
+			files there. File and Directory grants start when the
+			session saves the attachment. They expire on buffer unload.
+			:StrapsAddImage resolves relative paths from the current
+			window's working directory. `view_image` uses Neovim's
+			global working directory.
+			Use a regular file on Linux or macOS. Avoid hard links
+			and paths with symbolic links. Keep the receipt intact.
+			If a hook changes a pending tool receipt, Straps discards
+			the snapshot. Search a narrower directory if `grep`,
+			`tree` or `glob` would include the attachment store.
+
+			Straps sends the original bytes, including metadata, on
+			each main request while the image remains active. A new
+			read takes a new snapshot even if the path stays the same.
+			Use static PNG, static WebP or 8-bit baseline or
+			progressive JPEG. Straps accepts lossy and lossless
+			WebP with optional transparency. It rejects animation
+			and unknown WebP chunks.
+			Straps accepts JPEG files with Huffman coding and
+			1, 3 or 4 components.
+			Limit each file to 4 MiB, 8192 pixels per side
+			and 16777216 pixels total. Keep at most eight active
+			images totalling 16 MiB. Straps checks file structure.
+			The provider decodes pixels and may resize the image.
+
+			Choose OpenAI Responses with a key or standard OAuth,
+			or Anthropic Messages with a key. Set a context or input
+			limit if the model lacks one. An explicit false value for
+			capabilities.image_input disables image submission.
+			Straps keeps catalog refusals in memory per account.
+			Refresh the catalog after restarting Neovim or set the
+			value in your configuration. Without capability data,
+			the provider can reject the
+			request. Persistent images exclude Codex and llama.cpp.
+
+							*:StrapsImages*
+:StrapsImages		List session image IDs and receipts.
+							*:StrapsRemoveImage*
+:StrapsRemoveImage {id}
+			Stop sending one image. The agent can use release_image
+			for images it attached. The snapshot stays on disk.
+							*:StrapsClearImages*
+:StrapsClearImages	Stop sending all images. Check :StrapsImages for
+			retired receipts before sending another prompt.
+							*:StrapsPurgeImages*
+:StrapsPurgeImages	Select an idle session. Wait for pending attachments
+			to finish. Confirm deletion of its saved snapshots.
+			Purge saves pending transcript edits with receipt removal.
+			Resolve any session save conflict before you retry.
+			Straps keeps snapshots if it cannot save receipt removal.
+			Check :StrapsImages for an empty list. File sessions
+			store images under stdpath('data')/straps/attachments/.
+			Scratch sessions keep them in memory. Forks and rollover
+			successors keep separate copies. Purge each session to
+			remove its copies. Deleting the original file or session
+			transcript leaves snapshots on disk. Reopening a session
+			requires fresh approval before Straps sends saved images.
 							*:StrapsAttachImage*
 :StrapsAttachImage {path}
 			Submit the trailing user block with a PNG file in an
@@ -926,14 +1006,10 @@ SESSION COMMANDS~
 			pixels total. Straps sends the original PNG, including
 			its metadata. Transcript receipts do not authorize
 			another send. A failed request requires a new
-			submission. The native transports support selected
-			models on Anthropic Messages, OpenAI Responses (API
-			key), and Codex login. OpenAI API keys allow gpt-5 and
-			gpt-5-mini; Codex allows gpt-5 and requires a current
-			login. Anthropic allows claude-opus-4-8,
-			claude-sonnet-5, claude-sonnet-4-6, and
-			claude-haiku-4-5-20251001. The allowlist does not
-			establish live model availability. PNG requests use
+			submission. Choose Anthropic Messages or OpenAI
+			Responses. The one-shot command also accepts a current
+			Codex login. Release persistent images before using
+			this command. PNG requests use
 			request_timeout_ms as a total deadline. Custom
 			endpoints and llama.cpp cannot receive attachments.
 
@@ -1522,7 +1598,7 @@ max_tool_result_bytes	(number) 100000. Tool results larger than this are
 			truncated with a note.
                                             *straps-config-request_timeout_ms*
 request_timeout_ms	(number) 300000. Idle watchdog: kill a request whose
-			stream is silent this long. |:StrapsAttachImage| uses
+			stream is silent this long. Requests with images use
 			this interval as a total request deadline.
                                                          *straps-config-cache*
 cache			(boolean) true. Anthropic prompt caching via
@@ -2511,6 +2587,8 @@ Sent to the provider~
 - |:StrapsModel| requests `/v1/models` from the provider with the key.
 - |:StrapsAttachImage| and |straps-desktop-capture.txt| send the original PNG
   file, including its embedded metadata, once, after you choose to share it.
+- |:StrapsAddImage| and `view_image` save PNG, JPEG or static WebP snapshots. Straps sends
+  active snapshots, including embedded metadata, with each main request.
 - OpenAI and Codex requests can include encrypted reasoning items from
   earlier turns of the same loaded session, and send the `commentary` and
   `final_answer` labels back with their messages.
@@ -3587,7 +3665,8 @@ hook.on_turn_start(ctx, turn)
 hook.on_progress(ev, ctx)
 		Progress display policy. Default draws the virt-text indicator
 		on the session buffer. `ev.type` is one of `start` `thinking`
-		(with `turn`, `max`) `tool` (with `name`) `tool_done` (with
+		(with `turn`, `max`) `tool` (with `name`; parallel reads add
+		`parallel=true` before each permission check) `tool_done` (with
 		`name`, `is_error`) `gate` (with `name`; emitted before a call
 		in a serial segment enters the permission gate, whether or not
 		it prompts, and not for parallel read batches) `rollover`
@@ -3682,7 +3761,13 @@ fn.provider(req, ctx) -> { content, stop_reason, usage?, model?,
 		string `phase` that an item's deltas carry and ignores a
 		later, different one; when that phase arrives after the item's
 		block opened, the loop corrects the block's marker line in
-		place. Streamed text is transcript text. At an item's first
+		place. Straps starts each burst on the next main-loop tick
+		and spaces later frames about 16 ms apart. Larger bursts get
+		more bytes per frame to finish within a target of 128 ms.
+		When the provider finishes, Straps writes the rest at once.
+		:StrapsStop discards text still in the queue.
+
+		Streamed text is transcript text. At an item's first
 		non-space text the loop appends an assistant block under the
 		marker of its phase, with the whitespace received before it,
 		and it writes the item's later deltas at the end of that
@@ -3693,8 +3778,7 @@ fn.provider(req, ctx) -> { content, stop_reason, usage?, model?,
 		line is not found, because it was edited or deleted or the
 		buffer was reloaded, the loop opens a new assistant block at
 		the transcript end for the newest item and drops a delta for
-		an earlier item. Deltas still queued when the run is stopped
-		are dropped. A backend emits only the text blocks that start
+		an earlier item. A backend emits only the text blocks that start
 		before the response's first `tool_use` block, because streamed
 		text precedes every `tool_use` marker of the turn; it returns
 		later text in `content` only. The result must be a table, and

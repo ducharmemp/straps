@@ -231,7 +231,9 @@ local direct_only = { context_retrieve = true, ask_user = true, ask_app = true }
 local function check_tool_name(name, what, bufnr)
   if type(name) ~= "string" or not name:match("^[%w_%-]+$") then return nil, what .. " must be a tool name" end
   if wrappers[name] then return nil, what .. " cannot be capture, pipe, tee, peek, handles or diff" end
-  if direct_only[name] then return nil, what .. " cannot be " .. name .. "; call it directly" end
+  if direct_only[name] or require("straps.layers.images").direct_only(name) then
+    return nil, what .. " cannot be " .. name .. "; call it directly"
+  end
   if not registry().get("tool." .. name) or not advertised(name, bufnr) then
     return nil, "no tool named " .. name .. " is offered to this session"
   end

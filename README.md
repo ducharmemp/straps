@@ -4,6 +4,8 @@ Straps runs a coding agent inside Neovim; the session is an editable buffer, and
 
 The agent works in the editor you already use. It reads and edits files through Neovim buffers and undo history, navigates code through LSP and tree-sitter, runs commands, and shows its results in quickfix lists, splits and diffs. Edit an earlier message or tool result in the session, and the next request sends the edited text.
 
+Ask the agent to inspect a local PNG, JPEG or static WebP with `view_image`, or run `:StrapsAddImage ./screen.png` before submitting a prompt. Straps saves a private snapshot for file sessions and sends active images to the selected model on later requests. Run `:StrapsImages` to check the list. See `:help :StrapsAddImage` for provider limits and deletion.
+
 ![A Straps session with folded tool calls](https://raw.githubusercontent.com/ducharmemp/straps-eyecandy/main/doc/images/transcript.png)
 
 The screenshot shows a session with folded tool calls. Its statusline buttons come from straps-eyecandy, which [straps-suite](https://github.com/ducharmemp/straps-suite) installs.

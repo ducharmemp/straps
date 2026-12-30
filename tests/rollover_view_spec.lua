@@ -458,7 +458,7 @@ it("drops an old undo history that is not in the first undo directory", function
   assert.are.same({ true, 0 }, lua("return { vim.o.undodir == dirs, vim.fn.isdirectory(absent) }"))
 end)
 
-for name, entries in pairs({ ["a literal ~"] = "~/u,", ["a space after a comma"] = "/none, " }) do
+for name, entries in pairs({ ["a path below ~"] = "~/u,", ["a space after a comma"] = "/none, " }) do
   it("drops an old undo history when 'undodir' has " .. name, function()
     local loaded = reopened(true, "open", 1, function() lua([=[
       vim.env.HOME, work = vim.fn.tempname(), vim.fn.tempname()
@@ -467,6 +467,7 @@ for name, entries in pairs({ ["a literal ~"] = "~/u,", ["a space after a comma"]
       vim.cmd.cd(work)
       dirs = ... .. vim.o.undodir
       vim.o.undodir = dirs
+      dirs = vim.o.undodir
     ]=], entries) end)
     assert.are.equal(0, loaded.entries)
     assert.are.same({ true, 0 }, lua("return { vim.o.undodir == dirs, vim.fn.isdirectory(work .. '/~') }"))

@@ -66,6 +66,8 @@ nix flake check --no-write-lock-file
 
 `nix flake check` reads the working-tree contents of the files Git tracks and leaves out files Git does not track, so a new spec runs only after Git tracks it.
 
+The `tests-nightly` check runs the same tests on the Neovim nightly that `flake.lock` pins, on every system except `x86_64-darwin`. A weekly CI run uses the newest nightly.
+
 ### Context-quality evaluation
 
 The standalone `tests/context_quality_eval.lua` runner evaluates the legacy archive preview and apply workflow (`:help straps-context-management`), not rollover. Use `--self-test` or `--dry-run --output NEW_DIRECTORY` for offline checks; offline modes do not measure model quality:

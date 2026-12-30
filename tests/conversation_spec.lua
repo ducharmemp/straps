@@ -66,7 +66,11 @@ test("relays a partial cancellation once without copying transcript history", fu
     state.seed_user(buf, "history")
     provider(function(ctx)
       ctx.emit({ type = "text_delta", text = "partial" })
-      ctx.await(function(resolve) vim.schedule(function() loop.stop(buf); resolve() end) end)
+      local deadline = vim.uv.hrtime() + 2e9
+      repeat
+        ctx.await(function(resolve) vim.defer_fn(resolve, 5) end)
+      until state.transcript_lines(buf)[#state.transcript_lines(buf)] == "partial" or vim.uv.hrtime() >= deadline
+      loop.stop(buf)
       return { stop_reason = "cancelled" }
     end)
     loop.start(buf)

@@ -206,6 +206,7 @@ describe("every registered tool with a path argument", function()
     tree_sitter_status = { path = at },
     type_definition = { path = position },
     undo_edit = { path = function(p) return { { path = p }, { path = p, history = true } } end },
+    view_image = { path = at },
     workspace_symbols = { path = function(p) return { { query = "needle", path = p } } end },
     write_file = { path = function(p) return { { path = p, content = "thread\n" } } end },
   }

@@ -51,6 +51,25 @@ it("a running tool shows no liveness segment (local, no stream)", function()
   ui.progress(buf, { type = "done" })
 end)
 
+it("times each invocation and keeps one clock across parallel calls", function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "line" })
+  local clock, now = vim.uv.hrtime, 0
+  finally(function() vim.uv.hrtime = clock; ui.progress(buf, { type = "done" }) end)
+  vim.uv.hrtime = function() return now end
+  local function at(seconds, kind, parallel)
+    now = seconds * 1e9
+    ui.progress(buf, { type = kind, name = "bash", parallel = parallel })
+    return indicator_text(buf):match("^(.-) · <CR>")
+  end
+  at(0, "start")
+  local labels = { at(100, "gate"), at(110, "tool"), at(113, "steer_queued"), at(115, "tool"),
+    at(120, "tool_done"), at(125, "tool", true), at(128, "steer_queued"), at(130, "tool", true) }
+  assert.are.same({ "⚙ permission: bash · 0s", "⚙ bash · 0s", "⚙ bash · 3s", "⚙ bash · 0s", "⏳ thinking · 0s",
+    "⚙ parallel batch · 0s", "⚙ parallel batch · 3s", "⚙ parallel batch · 5s" }, labels)
+  local info = ui.progress_info(buf)
+  assert.are.same({ 130, 5 }, { info.seconds, info.phase_seconds })
+end)
 it("inline decides at each draw whether the transcript shows the text, and progress_info reports it either way", function()
   local buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "line" })
@@ -82,7 +101,7 @@ it("the rollover phase names the wait, drops the turn and restarts the silence c
   vim.wait(1100)
   ui.progress(buf, { type = "rollover" })
   local info = ui.progress_info(buf)
-  assert.are.same({ phase = "rolling over", seconds = 1, silent = 0 }, info)
+  assert.are.same({ phase = "rolling over", seconds = 1, phase_seconds = 0, silent = 0 }, info)
   assert.are.equal("⏳ rolling over", indicator_text(buf):match("^⏳ rolling over"))
   ui.progress(buf, { type = "thinking", turn = 2, max = 64 })
   ui.progress(buf, { type = "rollover" })
@@ -134,6 +153,143 @@ it("keeps thinking visible below the header when a split narrows the transcript"
   assert.matches("thinking", details.virt_lines and details.virt_lines[1][1][1] or "")
   assert.is_false(details.virt_lines_above)
   assert.are.equal(53, wide.virt_text_win_col)
+end)
+
+it("a narrow second window of the current tab page moves the text below the header", function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "%%[straps:assistant]%%" })
+  vim.cmd("tabnew")
+  vim.api.nvim_win_set_buf(0, buf)
+  local narrow = vim.api.nvim_open_win(buf, false, { relative = "editor", width = 39, height = 3, row = 1, col = 1 })
+  local ok, err = pcall(function()
+    local wins = vim.api.nvim_tabpage_list_wins(0)
+    assert.are.equal(narrow, wins[2])
+    assert.are.equal(80, vim.api.nvim_win_get_width(wins[1]))
+    ui.progress(buf, { type = "thinking" })
+    local details = vim.api.nvim_buf_get_extmarks(buf, progress_ns, 0, -1, { details = true })[1][4]
+    assert.matches("thinking", details.virt_lines and details.virt_lines[1][1][1] or "")
+    vim.api.nvim_win_close(narrow, true)
+    ui.progress(buf, { type = "thinking" })
+    details = vim.api.nvim_buf_get_extmarks(buf, progress_ns, 0, -1, { details = true })[1][4]
+    assert.are.equal(53, details.virt_text_win_col)
+  end)
+  ui.progress(buf, { type = "done" })
+  vim.cmd("silent! tabonly!")
+  assert(ok, err)
+end)
+
+describe("with a text width near the end of the header rule", function()
+  local narrowest = 53 + vim.fn.strdisplaywidth("⏳ thinking · 0s")
+  local buf, win
+
+  before_each(function()
+    buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "%%[straps:assistant]%%" })
+    win = vim.api.nvim_open_win(buf, false, { split = "right", width = narrowest })
+    vim.wo[win].number = false
+  end)
+  after_each(function()
+    ui.progress(buf, { type = "done" })
+    vim.api.nvim_win_close(win, true)
+  end)
+
+  local function details()
+    ui.progress(buf, { type = "thinking" })
+    return vim.api.nvim_buf_get_extmarks(buf, progress_ns, 0, -1, { details = true })[1][4]
+  end
+  local function text_width()
+    local info = vim.fn.getwininfo(win)[1]
+    return info.width - info.textoff
+  end
+
+  it("moves below the header when the clock reaches two digits", function()
+    local clock, now = vim.uv.hrtime, 0
+    finally(function() vim.uv.hrtime = clock end)
+    vim.uv.hrtime = function() return now end
+    details()
+    local function at(seconds)
+      now = seconds * 1e9
+      ui.progress(buf, { type = "steer_queued" })
+      return vim.api.nvim_buf_get_extmarks(buf, progress_ns, 0, -1, { details = true })[1][4]
+    end
+    assert.matches("^⏳ thinking · 9s", at(9).virt_text[1][1])
+    assert.matches("^⏳ thinking · 10s", at(10).virt_lines[1][1][1])
+  end)
+
+  it("keeps the label and clock on the header at the narrowest width that fits both", function()
+    assert.are.equal(narrowest, text_width())
+    assert.is_nil(details().virt_lines)
+    assert.are.equal(53, details().virt_text_win_col)
+  end)
+
+  it("the text goes below the header one column under that text width", function()
+    vim.api.nvim_win_set_width(win, narrowest - 1)
+    assert.are.equal(narrowest - 1, text_width())
+    assert.matches("thinking", details().virt_lines and details().virt_lines[1][1][1] or "")
+    assert.is_nil(details().virt_text_win_col)
+  end)
+
+  it("a number column that takes text columns moves the text below the header at an unchanged window width", function()
+    vim.api.nvim_win_set_width(win, narrowest + 1)
+    assert.are.equal(53, details().virt_text_win_col)
+    vim.wo[win].number = true
+    assert.are.equal(narrowest + 1, vim.api.nvim_win_get_width(win))
+    assert.are.equal(narrowest + 1 - vim.wo[win].numberwidth, text_width())
+    assert.matches("thinking", details().virt_lines and details().virt_lines[1][1][1] or "")
+  end)
+end)
+
+describe("with the buffer in two tab pages", function()
+  local buf, wide_tab, wide_win, narrow_tab, narrow_win
+
+  before_each(function()
+    buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "%%[straps:assistant]%%" })
+    vim.cmd("tabnew")
+    wide_tab, wide_win = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(wide_win, buf)
+    vim.cmd("tabnew")
+    narrow_tab = vim.api.nvim_get_current_tabpage()
+    narrow_win = vim.api.nvim_open_win(buf, false, { split = "right", width = 39 })
+  end)
+  after_each(function()
+    ui.progress(buf, { type = "done" })
+    vim.cmd("silent! tabonly!")
+    vim.cmd("silent! only!")
+  end)
+
+  local function details()
+    return vim.api.nvim_buf_get_extmarks(buf, progress_ns, 0, -1, { details = true })[1][4]
+  end
+
+  it("the windows of the current tab page decide whether the text goes below the header", function()
+    ui.progress(buf, { type = "thinking" })
+    assert.matches("thinking", details().virt_lines and details().virt_lines[1][1][1] or "")
+    vim.api.nvim_set_current_tabpage(wide_tab)
+    ui.progress(buf, { type = "thinking" })
+    assert.is_nil(details().virt_lines)
+    assert.are.equal(53, details().virt_text_win_col)
+    vim.api.nvim_set_current_tabpage(narrow_tab)
+    assert.are.equal(53, details().virt_text_win_col)
+    ui.progress(buf, { type = "thinking" })
+    assert.matches("thinking", details().virt_lines and details().virt_lines[1][1][1] or "")
+  end)
+
+  it("a draw reads the text width only of the current tab page's windows", function()
+    local original, targets = vim.fn.getwininfo, {}
+    vim.fn.getwininfo = function(win, ...)
+      targets[#targets + 1] = win or false
+      return original(win, ...)
+    end
+    local ok, err = pcall(function()
+      ui.progress(buf, { type = "thinking" })
+      vim.api.nvim_set_current_tabpage(wide_tab)
+      ui.progress(buf, { type = "thinking" })
+    end)
+    vim.fn.getwininfo = original
+    assert(ok, err)
+    assert.are.same({ narrow_win, wide_win }, targets)
+  end)
 end)
 
 it("note_activity flips a stale 'silent' back to 'receiving'", function()

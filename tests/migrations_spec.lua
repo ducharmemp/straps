@@ -2205,12 +2205,12 @@ describe("a start with a UI", function()
       local mode, shown = nil, ""
       vim.wait(6000, function()
         mode = vim.rpcrequest(job, "nvim_get_mode")
-        if not mode.blocking then shown = vim.rpcrequest(job, "nvim_exec2", "messages", { output = true }).output end
-        return mode.blocking or has(shown, "See :messages")
+        if not mode.blocking and not mode.mode:find("^r") then shown = vim.rpcrequest(job, "nvim_exec2", "messages", { output = true }).output end
+        return mode.blocking or mode.mode:find("^r") or has(shown, "See :messages")
       end, 20)
       vim.wait(200)
       mode = vim.rpcrequest(job, "nvim_get_mode")
-      assert(not mode.blocking, "the message waits for a key")
+      assert(not mode.blocking and not mode.mode:find("^r"), "the message waits for a key")
       for _, part in ipairs(parts) do assert(has(shown, part), shown) end
       local options = vim.rpcrequest(job, "nvim_eval", "[&more, &messagesopt]")
       assert(options[1] ~= 0 and has(options[2], "hit-enter"), vim.inspect(options))
@@ -2251,7 +2251,8 @@ describe("a start with a UI", function()
     changed, job = start(true)
     local blocked, shown = false, ""
     vim.wait(6000, function()
-      blocked = vim.rpcrequest(job, "nvim_get_mode").blocking
+      local mode = vim.rpcrequest(job, "nvim_get_mode")
+      blocked = mode.blocking or mode.mode:find("^r") ~= nil
       if not blocked then shown = vim.rpcrequest(job, "nvim_exec2", "messages", { output = true }).output end
       return blocked or has(shown, "checkhealth straps")
     end, 20)

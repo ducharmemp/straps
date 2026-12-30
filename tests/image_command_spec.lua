@@ -17,7 +17,7 @@ it("sends the reviewed bytes through the command, loop and native provider", fun
     bodies[#bodies + 1] = vim.json.decode(opts.stdin)
     opts.stdout(nil, 'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n' ..
       'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"violet test pixel"}}\n\n' ..
-      'data: {"type":"content_block_stop","index":0}\n\ndata: {"type":"message_stop"}\n\n')
+      'data: {"type":"content_block_stop","index":0}\n\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\ndata: {"type":"message_stop"}\n\n')
     opts.stderr(nil, "\nSTRAPS_HTTP_STATUS:200\n")
     done({ code = 0 })
     return {kill = function() end}

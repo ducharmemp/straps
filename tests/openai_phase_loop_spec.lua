@@ -136,22 +136,29 @@ for _, backend in ipairs({ "openai", "anthropic" }) do
   end)
 end
 
+local function turn_text()
+  return table.concat(state.transcript_lines(buf), "\n")
+end
+
+local function await_text(ctx, expected)
+  local deadline = vim.uv.hrtime() + 2e9
+  while not turn_text():find(expected, 1, true) do
+    if vim.uv.hrtime() >= deadline then error("missing streamed text: " .. expected) end
+    ctx.await(function(resolve) vim.defer_fn(resolve, 5) end)
+  end
+end
 local function streamed_progress(edit, content, later)
   return function(_, ctx, n)
     if n > 1 then return response({ text("Done.", "final_answer") }) end
     ctx.emit({ type = "text_delta", output_index = 0, text = "Zq-working", phase = "commentary" })
-    ctx.await(function(resolve) vim.schedule(resolve) end)
+    await_text(ctx, "Zq-working")
     if edit then edit() end
     if later then
       ctx.emit({ type = "text_delta", output_index = 0, text = later })
-      ctx.await(function(resolve) vim.schedule(resolve) end)
+      await_text(ctx, "Zq-working" .. later)
     end
     return response({ text(content or "Zq-working", "commentary") }, true)
   end
-end
-
-local function turn_text()
-  return table.concat(state.transcript_lines(buf), "\n")
 end
 
 it("continues a progress-only response whose text was streamed", function()
@@ -203,7 +210,7 @@ it("withholds the continuation when the items streamed in another order than the
     if n > 1 then return response({ text("Done.", "final_answer") }) end
     ctx.emit({ type = "text_delta", output_index = 1, text = "Zq-second", phase = "commentary" })
     ctx.emit({ type = "text_delta", output_index = 0, text = "Zq-first", phase = "commentary" })
-    ctx.await(function(resolve) vim.schedule(resolve) end)
+    await_text(ctx, "Zq-first")
     local first, second = text("Zq-first", "commentary"), text("Zq-second", "commentary")
     first.output_index, second.output_index = 0, 1
     return response({ first, second }, true)
@@ -253,7 +260,7 @@ local function two_streamed(content)
     if n > 1 then return response({ text("Done.", "final_answer") }) end
     ctx.emit({ type = "text_delta", output_index = 0, text = "Zq-one", phase = "commentary" })
     ctx.emit({ type = "text_delta", output_index = 1, text = "Zq-two", phase = "commentary" })
-    ctx.await(function(resolve) vim.schedule(resolve) end)
+    await_text(ctx, "Zq-two")
     return response(content, true)
   end
 end
@@ -274,7 +281,7 @@ it("withholds the continuation when an un-streamed text block is appended after 
   handler = function(_, ctx, n)
     if n > 1 then return response({ text("Done.", "final_answer") }) end
     ctx.emit({ type = "text_delta", output_index = 1, text = "Zq-two", phase = "commentary" })
-    ctx.await(function(resolve) vim.schedule(resolve) end)
+    await_text(ctx, "Zq-two")
     local one, two = text("Zq-one", "commentary"), text("Zq-two", "commentary")
     one.output_index, two.output_index = 0, 1
     return response({ one, two }, true)
@@ -395,7 +402,7 @@ it("binds the completed claim of a streamed final item that holds its declaratio
   handler = function(_, ctx)
     ctx.emit({ type = "text_delta", output_index = 0, text = "Checking", phase = "commentary" })
     ctx.emit({ type = "text_delta", output_index = 1, text = "Found it.\n" .. decl, phase = "final_answer" })
-    ctx.await(function(resolve) vim.schedule(resolve) end)
+    await_text(ctx, decl)
     streamed = turn_text()
     return response({ text("Checking", "commentary"), text("Found it.\n" .. decl, "final_answer") })
   end
@@ -428,7 +435,7 @@ for _, case in ipairs({
     vim.b[buf].straps_parent = buf
     handler = function(_, ctx)
       ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Zq-working" })
-      ctx.await(function(resolve) vim.schedule(resolve) end)
+      await_text(ctx, "Zq-working")
       case[2]()
       return response({ text("Zq-working more", "commentary") }, true)
     end
@@ -462,29 +469,85 @@ it("answers a child whose stream failed with the streamed text and the error not
   assert.are.equal("Zq-partial\nstraps: run error: transport failed", require("straps.call_report").answer(buf))
 end)
 
-it("writes the deltas of one item queued before a flush with one transcript append", function()
-  local append_text, appends = state.append_text, 0
-  state.append_text = function(...)
-    appends = appends + 1
-    return append_text(...)
+local function frame_clock()
+  local hrtime, defer = vim.uv.hrtime, vim.defer_fn
+  local now, pending = 0
+  finally(function() vim.uv.hrtime, vim.defer_fn = hrtime, defer end)
+  vim.uv.hrtime = function() return now * 1e6 end
+  vim.defer_fn = function(fn, ms)
+    if ms ~= 16 then return defer(fn, ms) end
+    pending = fn
   end
-  finally(function() state.append_text = append_text end)
-  local streamed
+  return function()
+    now = now + 16
+    local frame = pending
+    pending = nil
+    if frame then frame() end
+  end
+end
+
+it("keeps the first deadline when more text arrives between frames", function()
+  local tick = frame_clock()
+  local first, later = ("a"):rep(64), ("b"):rep(96)
+  local snapshots = {}
   handler = function(_, ctx)
-    ctx.emit({ type = "text_delta", output_index = 0, text = "part0 " })
+    ctx.emit({ type = "text_delta", text = first })
     ctx.await(function(resolve) vim.schedule(resolve) end)
-    appends = 0
-    for i = 1, 5 do ctx.emit({ type = "text_delta", output_index = 0, text = "part" .. i .. " " }) end
+    for _ = 1, 4 do tick() end
+    ctx.emit({ type = "text_delta", text = later })
     ctx.await(function(resolve) vim.schedule(resolve) end)
-    streamed = turn_text()
-    return response({ text("part0 part1 part2 part3 part4 part5 ", "final_answer") })
+    for i = 1, 5 do
+      snapshots[i] = turn_text():match("\n(aa+[ab]*)")
+      tick()
+    end
+    return response({ text(first .. later, "final_answer") })
   end
   assert.are.equal("ok", run())
-  assert.truthy(streamed:find("part0 part1 part2 part3 part4 part5", 1, true), streamed)
-  assert.are.equal(1, appends)
+  assert.are.same({ first:sub(1, 40), first .. later:sub(1, 16), first .. later:sub(1, 56), first .. later, first .. later }, snapshots)
 end)
 
-it("streams an evidence declaration split across deltas of one flush as one line", function()
+it("shows twelve items in arrival order by the first deadline", function()
+  local tick, expected, streamed = frame_clock(), {}
+  handler = function(_, ctx)
+    local content = {}
+    for i = 1, 12 do
+      local value = ("Zq%02d"):format(i)
+      expected[i] = value
+      content[i] = text(value, "commentary")
+      ctx.emit({ type = "text_delta", output_index = 12 - i, text = value, phase = "commentary" })
+    end
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    for _ = 1, 8 do tick() end
+    streamed = {}
+    for value in turn_text():gmatch("\n(Zq%d+)") do streamed[#streamed + 1] = value end
+    return response(content)
+  end
+  assert.are.equal("ok", run())
+  assert.are.same(expected, streamed)
+end)
+
+it("appends consecutive deltas for one item once per frame", function()
+  local append_text, appends, snapshot = state.append_text, {}
+  finally(function() state.append_text = append_text end)
+  local tick = frame_clock()
+  handler = function(_, ctx)
+    ctx.emit({ type = "text_delta", output_index = 0, text = "Zq-" })
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    state.append_text = function(b, value, ...)
+      appends[#appends + 1] = value
+      return append_text(b, value, ...)
+    end
+    for i = 1, 8 do ctx.emit({ type = "text_delta", output_index = 0, text = tostring(i) }) end
+    ctx.await(function(resolve) vim.schedule(resolve) end)
+    tick()
+    snapshot = vim.list_extend({}, appends)
+    return response({ text("Zq-12345678", "final_answer") })
+  end
+  assert.are.equal("ok", run())
+  assert.are.same({ "1234", "5678" }, snapshot)
+end)
+
+it("streams an evidence declaration split across deltas as one line", function()
   state.append(buf, "tool_use", { name = "ping", id = "p" }, "{}")
   state.append(buf, "tool_result", { name = "ping", id = "p" }, "result-one")
   local streamed
@@ -492,8 +555,8 @@ it("streams an evidence declaration split across deltas of one flush as one line
     ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Found it.\n[[straps-" })
     ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = 'evidence]] {"claim":"Found it.",' })
     ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = '"quote":"result-one"}' })
-    ctx.await(function(resolve) vim.schedule(resolve) end)
-    streamed = table.concat(state.transcript_lines(buf), "\n")
+    await_text(ctx, '"quote":"result-one"}')
+    streamed = turn_text()
     return response({ text('Found it.\n[[straps-evidence]] {"claim":"Found it.","quote":"result-one"}', "final_answer") })
   end
   assert.are.equal("ok", run())
@@ -502,14 +565,14 @@ it("streams an evidence declaration split across deltas of one flush as one line
   assert.is_truthy(tail:find('Found it.\n[[straps-evidence]] {"claim":"Found it.","quote":"result-one"}', 1, true), tail)
 end)
 
-it("writes a second item of the same flush as its own block and a later delta for the first item into the first block", function()
+it("writes a second item as its own block and a later delta for the first item into the first block", function()
   local streamed
   handler = function(_, ctx)
     ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Visible " })
     ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "prose" })
     ctx.emit({ type = "text_delta", output_index = 1, content_index = 0, text = "Second" })
     ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Later" })
-    ctx.await(function(resolve) vim.schedule(resolve) end)
+    await_text(ctx, "Later")
     streamed = turn_text()
     error("transport failed", 0)
   end
@@ -524,8 +587,8 @@ it("shows a delta with output_index 0 and a later delta with no output_index as 
   handler = function(_, ctx)
     ctx.emit({ type = "text_delta", output_index = 0, content_index = 0, text = "Zq-first " })
     ctx.emit({ type = "text_delta", text = "Zq-second" })
-    ctx.await(function(resolve) vim.schedule(resolve) end)
-    streamed = table.concat(state.transcript_lines(buf), "\n")
+    await_text(ctx, "Zq-second")
+    streamed = turn_text()
     error("transport failed", 0)
   end
   assert.are.equal("error", run())

@@ -308,6 +308,17 @@ local record_batch = [[return function(calls, ctx)
   for _, call in ipairs(calls) do call.input.changed = true end
 end]]
 
+it("marks parallel tool progress before each permission check", function()
+  reset()
+  run({ { name = "alpha" }, { name = "alpha" } }, function(b)
+    scoped(b, { name = "tool.alpha", kind = "tool", capability = "read", read = true, source = "return function() return 'ok' end" })
+    scoped(b, { name = "hook.on_progress", kind = "hook", source = [[return function(ev)
+      if ev.type == "tool" and ev.parallel then table.insert(_G.B.events, ev.name) end
+    end]] })
+  end)
+  assert.same({ "alpha", "confirm:alpha", "alpha", "confirm:alpha" }, _G.B.events)
+end)
+
 it("calls hook.before_batch once before the first gate of a parallel batch", function()
   local buf = with_batch_hook({ { name = "alpha", input = { id = 1 } }, { name = "beta" } }, true, record_batch)
   assert.same({ { "alpha", "beta" } }, _G.B.batches)

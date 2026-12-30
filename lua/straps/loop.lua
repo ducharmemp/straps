@@ -302,23 +302,68 @@ local function append_emission(bufnr, run, text, last)
   if text ~= "" and not transaction_faults[bufnr] and vim.api.nvim_buf_is_valid(bufnr) then state.append_text(bufnr, text, true) end
 end
 
-local function flush_emissions(bufnr, run)
-  local pending = run.pending_emissions
-  run.pending_emissions = nil
-  if transaction_faults[bufnr] or run.cancelled or not vim.api.nvim_buf_is_valid(bufnr) then return end
-  local batches = {}
-  for _, ev in ipairs(pending or {}) do
-    local last = batches[#batches]
-    if last and last.output_index == ev.output_index then
-      last.text = last.text .. ev.text
-      if type(last.phase) ~= "string" then last.phase = ev.phase end
+local frame_ms, burst_ms = 16, 128
+
+local function write_emissions(bufnr, run, queue, budget)
+  while budget > 0 and not run.cancelled and not transaction_faults[bufnr] and vim.api.nvim_buf_is_valid(bufnr) do
+    local first = queue[queue.head]
+    local parts, phase = {}, first.phase
+    repeat
+      local ev = queue[queue.head]
+      if type(phase) ~= "string" then phase = ev.phase end
+      local size = math.min(#ev.text, budget)
+      parts[#parts + 1] = ev.text:sub(1, size)
+      budget, queue.bytes = budget - size, queue.bytes - size
+      if size == #ev.text then
+        queue.head = queue.head + 1
+      else
+        ev.text = ev.text:sub(size + 1)
+      end
+    until budget == 0 or queue[queue.head].output_index ~= first.output_index
+    local text = table.concat(parts)
+    if run.stream then
+      write_delta(bufnr, run.stream, { text = text, output_index = first.output_index, phase = phase })
     else
-      batches[#batches + 1] = { text = ev.text, output_index = ev.output_index, phase = ev.phase }
+      append_emission(bufnr, run, text)
     end
   end
-  for _, ev in ipairs(batches) do
-    if run.stream then write_delta(bufnr, run.stream, ev) else append_emission(bufnr, run, ev.text) end
+end
+
+local function flush_emissions(bufnr, run)
+  local queue = run.pending_emissions
+  run.pending_emissions = nil
+  if run.emission_error then error(run.emission_error, 0) end
+  if queue then write_emissions(bufnr, run, queue, queue.bytes) end
+end
+
+local function queue_emission(bufnr, run, ev)
+  if run.emission_error then return end
+  local queue = run.pending_emissions
+  if not queue then
+    queue = { head = 1, bytes = 0, deadline = vim.uv.hrtime() / 1e6 + burst_ms }
+    run.pending_emissions = queue
+    local function frame()
+      if run.pending_emissions ~= queue then return end
+      if run.cancelled or transaction_faults[bufnr] or not vim.api.nvim_buf_is_valid(bufnr) then
+        run.pending_emissions = nil
+        return
+      end
+      local remaining = queue.deadline - vim.uv.hrtime() / 1e6
+      local frames = run.stream and math.max(1, math.ceil(remaining / frame_ms)) or 1
+      local budget = math.min(queue.bytes, math.max(4, math.ceil(queue.bytes / frames)))
+      local ok, err = pcall(write_emissions, bufnr, run, queue, budget)
+      if not ok then run.emission_error = tostring(err) end
+      if run.pending_emissions ~= queue then return end
+      if not ok or queue.bytes == 0 then
+        run.pending_emissions = nil
+      else
+        vim.defer_fn(frame, frame_ms)
+      end
+    end
+    vim.schedule(frame)
   end
+  queue[#queue + 1] = { text = ev.text, output_index = ev.output_index or 0, phase = ev.phase }
+  queue.bytes = queue.bytes + #ev.text
 end
 
 local parallel_runner
@@ -399,9 +444,7 @@ local function new_ctx(bufnr, run)
     emit = function(ev)
       if run.done or run.cancelled or transaction_faults[bufnr] then return end
       if type(ev) == "table" and ev.type == "text_delta" and type(ev.text) == "string" and ev.text ~= "" then
-        run.pending_emissions = run.pending_emissions or {}
-        run.pending_emissions[#run.pending_emissions + 1] = { text = ev.text, output_index = ev.output_index or 0, phase = ev.phase }
-        vim.schedule(function() flush_emissions(bufnr, run) end)
+        queue_emission(bufnr, run, ev)
       end
     end,
 
@@ -490,6 +533,66 @@ local function gate_tool(ctx, block, attempt, classified_identity)
   return allowed, reason, execute, discard
 end
 
+local images = require("straps.layers.images")
+local dispatches = {}
+
+local function image_current(call)
+  local ctx, block = call.ctx, call.block
+  if call.closed or ctx.bufnr ~= call.bufnr or ctx.cancelled ~= call.cancelled or call.cancelled() then return false end
+  if block.name ~= call.name or block.id ~= call.id or images.identity(call.name) ~= call.identity then return false end
+  if not vim.deep_equal(call.input, block.input or {}) then return false end
+  local grants = registry.granted(call.bufnr)
+  return not grants["spawn:gated"] or grants[registry.tool_grant_key(call.name)] == true
+end
+
+function M.image_result(name, input, ctx, producer, release_id)
+  local co = coroutine.running()
+  local call = dispatches[co]
+  if not call or call.ctx ~= ctx or call.name ~= name or not image_current(call) then error("Call " .. name .. " as a direct tool.", 0) end
+  if not vim.deep_equal(input, call.input) then error("Image input changed.", 0) end
+  dispatches[co] = nil
+  local attachments = require("straps.attachments")
+  if release_id then return attachments.release(call.bufnr, release_id, true) end
+  local ok, source = pcall(producer, input, ctx)
+  if not ok or type(source) ~= "table" then error(name .. ": image producer failed", 0) end
+  if not image_current(call) then error("Image call changed or stopped.", 0) end
+  local receipt, commit, discard = attachments.stage(ctx, call.id, source)
+  if not image_current(call) then discard(); error("Image call changed or stopped.", 0) end
+  call.receipt, call.commit, call.discard = receipt, commit, discard
+  return receipt
+end
+
+local function begin_image(run, ctx, block)
+  local identity = images.identity(block.name)
+  if not identity then return end
+  local co = coroutine.running()
+  local call = { ctx = ctx, block = block, name = block.name, id = block.id, identity = identity, bufnr = ctx.bufnr, cancelled = ctx.cancelled }
+  call.input = registry.data_copy(block.input or {})
+  local function close()
+    if call.closed then return end
+    call.closed = true
+    dispatches[co], run.close_image = nil, nil
+    if call.unsubscribe then call.unsubscribe() end
+    if call.discard then call.discard() end
+  end
+  dispatches[co], run.close_image = call, close
+  call.unsubscribe = ctx.on_cancel(close, true)
+  return call
+end
+
+function M.cancel_tool_image(bufnr)
+  local run = runs[bufnr]
+  if run and run.close_image then run.close_image() end
+end
+
+local function finish_image(run, call, ok, text, appended)
+  if not call or call.closed then return end
+  if appended and ok and call.receipt == text and call.commit and image_current(call) then
+    call.commit()
+    call.discard = nil
+  end
+  if run.close_image then run.close_image() end
+end
 local function normalize_result(ok, result)
   if ok then
     if result == nil then
@@ -614,6 +717,7 @@ local function append_tool_result(bufnr, block, ok, result, run, attempt, observ
 end
 
 pair_turn = function(bufnr, run)
+  if run.close_image then pcall(run.close_image) end
   if run.diag_teardown then pcall(run.diag_teardown) end
   if run.ctx then run.ctx.batch_preview = nil end
   if transaction_faults[bufnr] then return end
@@ -634,12 +738,20 @@ pair_turn = function(bufnr, run)
   end
 end
 
-local function cancel_operation(run)
-  if run.done or run.cancelled then return end
+local function fire_cancel_handlers(run)
   run.cancelled = true
+  run.pending_emissions, run.partial = nil, nil
+  if run.stream then
+    for _, item in pairs(run.stream.items) do item.partial = nil end
+  end
   local handlers = run.cancel_fns
   run.cancel_fns = {}
   for _, fn in ipairs(handlers) do pcall(fn) end
+end
+
+local function cancel_operation(run)
+  if run.done or run.cancelled then return end
+  fire_cancel_handlers(run)
   vim.schedule(function()
     if run.done or coroutine.status(run.co) ~= "suspended" then return end
     run.await_seq = run.await_seq + 1
@@ -665,8 +777,11 @@ operation = function(bufnr, fn)
     if run.done then return end
     local status = require("straps.context_management").transaction_status(bufnr)
     if status and status.terminal then transaction_fault(bufnr, run, status) end
-    flush_emissions(bufnr, run)
-    append_emission(bufnr, run, "", true)
+    local ok, failure = pcall(function()
+      flush_emissions(bufnr, run)
+      append_emission(bufnr, run, "", true)
+    end)
+    if not ok then err = err or failure end
     run.done = true
     if context_reservations[bufnr] == run then context_reservations[bufnr] = nil end
     if err then vim.notify("straps: context operation failed: " .. tostring(err), vim.log.levels.ERROR) end
@@ -772,11 +887,13 @@ local CANCELLED_TEXT = "run cancelled before this tool executed"
 local PREVIEW_TOOLS = { write_file = true, edit_file = true, patch_file = true }
 
 local function ends_gate_run(block)
+  if images.identity(block.name) then return true end
   local ok, cap = pcall(registry.try_call, "fn.capability", block.name, block.input or {})
   return not ok or cap == "define" or cap == "lua" or cap == "agent_tool"
 end
 
 local function starts_segment(block)
+  if images.identity(block.name) then return true end
   local ok, v = pcall(registry.try_call, "fn.starts_segment", block.name, block.input or {})
   return ok and v == true
 end
@@ -836,7 +953,14 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
   local out = { n_calls = 0, n_errors = 0 }
   local items = run.turn_items
   local function record(block, ok, text, ms, matched, observed)
+    local image = items[block] and items[block].image
+    if image and image.receipt and text:find("%[straps image %x+:") then
+      if not ok or image.receipt ~= text or not image_current(image) then
+        ok, text = false, "Straps discarded the image because the call or receipt changed or the run stopped."
+      end
+    end
     append_tool_result(bufnr, block, ok, text, run, matched, observed)
+    finish_image(run, image, ok, text, run.turn_appended[block])
     if not ok then
       out.n_errors = out.n_errors + 1
       out.last_error = text
@@ -892,7 +1016,9 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
         progress(bufnr, ctx, { type = "tool", name = block.name }, "tool: " .. tostring(block.name))
         diag.current = block
         local t0 = vim.uv.hrtime()
+        item.image = begin_image(run, ctx, block)
         item.ok, item.raw, item.matched, item.observed = item.run(ctx, item.attempt)
+        if item.image then dispatches[coroutine.running()] = nil end
         item.executed = true
         item.ms = math.floor((vim.uv.hrtime() - t0) / 1e6)
         diag.current = nil
@@ -1218,6 +1344,12 @@ local function run_turns(bufnr, ctx, run)
       return live.system == parsed.system and vim.deep_equal(live.messages, parsed.messages)
     end
     if continuation and not can_continue() then return invalid_continuation() end
+    local attachments = require('straps.attachments')
+    ctx.persistent_images = attachments.prepare(ctx)
+    if ctx.persistent_images then
+      assert(not run.image, 'Release persistent images before a one-shot PNG submission')
+      assert(same_transcript(), 'Transcript changed during image approval. Submit again.')
+    end
     if run.image then
       assert(not require("straps.context_management").has_pending(bufnr), "PNG submission cannot use pending retrieval")
       run.image.check(request)
@@ -1260,6 +1392,7 @@ local function run_turns(bufnr, ctx, run)
         parsed = read_transcript(bufnr)
         parsed_tick = text_version(bufnr)
         request = { system = system, messages = parsed.messages, tools = tools }
+        ctx.persistent_images = attachments.prepare(ctx)
       end
     end
     local captured_ok, capture, capture_status = true, nil, nil
@@ -1273,6 +1406,8 @@ local function run_turns(bufnr, ctx, run)
       if capture_status.terminal then transaction_fault(bufnr, run, capture_status) end
       error(capture_status.error or "could not capture pending retrieval", 0)
     end
+    flush_emissions(bufnr, run)
+    run.partial = nil
     if continuation and not can_continue() then return invalid_continuation() end
     local original_history = parsed_tick == text_version(bufnr)
     local render_start = state.transcript_end(bufnr)
@@ -1283,7 +1418,7 @@ local function run_turns(bufnr, ctx, run)
     if run.image then run.image.marked() end
     progress(bufnr, ctx, { type = "thinking", turn = turn, max = max_turns }, "thinking")
     local turn_started, turn_waited = vim.uv.hrtime(), require("straps.attention").wait_ms(bufnr)
-    local image_request = run.image ~= nil
+    local image_request = run.image ~= nil or ctx.persistent_images ~= nil
     if continuation then
       if not can_continue() then return invalid_continuation() end
       ctx.continue_guard = function(route) return can_continue() == true and vim.deep_equal(route, continuation.route) end
@@ -1313,7 +1448,13 @@ local function run_turns(bufnr, ctx, run)
       if observe_rollover and rollover.eligible(bufnr) then
         ctx.rollover_observe = function(prepared, usage, bytes) observation = rollover.observe(prepared, usage, bytes) end
       end
-      dispatched, resp = dispatch(request, parsed.system, original_history and render_start)
+      if ctx.persistent_images then
+        require('straps.buffer_reasoning').clear(bufnr)
+        run.reasoning = nil
+        dispatched, resp = pcall(attachments.dispatch, request, ctx, same_transcript)
+      else
+        dispatched, resp = dispatch(request, parsed.system, original_history and render_start)
+      end
       ctx.rollover_observe = nil
       ctx.rollover_guard = nil
     end
@@ -1462,7 +1603,7 @@ local function run_turns(bufnr, ctx, run)
       -- Gate every block first, on the run coroutine (a before-guard may
       -- await), so no job starts until the whole batch has passed the gate.
       for i, block in ipairs(tool_blocks) do
-        progress(bufnr, ctx, { type = "tool", name = block.name }, "tool: " .. tostring(block.name))
+        progress(bufnr, ctx, { type = "tool", name = block.name, parallel = true }, "tool: " .. tostring(block.name))
         local key = tostring(block.name) .. "\0" .. pretty_json(block.input or {})
         if run.seen_calls[key] then any_repeat = true else any_new = true end
         run.seen_calls[key] = true
@@ -1667,6 +1808,10 @@ end
 --- watch wake); a user start re-arms watch wakes.
 function M.start(bufnr, opts)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if require('straps.image_commands').pending(bufnr) then
+    vim.notify('straps: wait for image approval or run :StrapsStop', vim.log.levels.WARN)
+    return
+  end
   if transaction_faults[bufnr] then
     vim.notify("straps: context transaction requires reconciliation", vim.log.levels.ERROR)
     return
@@ -1716,10 +1861,13 @@ function M.start(bufnr, opts)
 
   local co = coroutine.create(function()
     local ok, ret, detail = pcall(run_turns, bufnr, ctx, run)
+    local flushed, err = pcall(function()
+      flush_emissions(bufnr, run)
+      append_emission(bufnr, run, "", true)
+    end)
+    if ok and not flushed then ok, ret = false, err end
     pcall(vim.api.nvim_buf_clear_namespace, bufnr, stream_ns, 0, -1)
     if run.image then run.image.revoke(); run.image = nil end
-    flush_emissions(bufnr, run)
-    append_emission(bufnr, run, "", true)
     run.done = true
     if transaction_faults[bufnr] then
       if run.diag_teardown then pcall(run.diag_teardown) end
@@ -1786,6 +1934,7 @@ end
 function M.stop(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   require("straps.images").cancel(bufnr)
+  require('straps.image_commands').cancel(bufnr)
   if transaction_faults[bufnr] then return end
   local run = runs[bufnr]
   local pending = context_reservations[bufnr]
@@ -1796,12 +1945,7 @@ function M.stop(bufnr)
     return
   end
   local first_stop = not run.cancelled
-  run.cancelled = true
-  local fns = run.cancel_fns
-  run.cancel_fns = {}
-  for _, fn in ipairs(fns) do
-    pcall(fn)
-  end
+  fire_cancel_handlers(run)
 
   -- Cascade to running subagents. spawn's ctx.on_cancel handler covers only
   -- the window until the parent's next await completes (cancel_fns are
@@ -1867,17 +2011,11 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
   callback = function()
     require("straps.attention").shutdown()
     for _, run in pairs(context_reservations) do
-      run.cancelled = true
-      for _, fn in ipairs(run.cancel_fns) do pcall(fn) end
-      run.cancel_fns = {}
+      fire_cancel_handlers(run)
     end
     for bufnr, run in pairs(runs) do
       reports.finish(bufnr, run)
-      run.cancelled = true
-      for _, fn in ipairs(run.cancel_fns) do
-        pcall(fn)
-      end
-      run.cancel_fns = {}
+      fire_cancel_handlers(run)
     end
   end,
 })

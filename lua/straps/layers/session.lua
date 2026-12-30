@@ -374,7 +374,7 @@ return function(input, ctx)
         if #table.concat(repl, "\n") >= nbytes then
           skipped[#skipped + 1] = ("block %d: smaller than its receipt"):format(i)
         else
-          edits[#edits + 1] = { from = from_lnum, to = to_lnum, lines = repl, bytes = nbytes }
+          edits[#edits + 1] = { block = i, from = from_lnum, to = to_lnum, lines = repl, bytes = nbytes }
         end
       end
     end
@@ -403,6 +403,11 @@ return function(input, ctx)
       end
     end
     vim.api.nvim_buf_set_lines(bufnr, span_from - 1, span_to, false, new_lines)
+    local saved, err = pcall(require('straps.attachments').excised, bufnr, edits)
+    if not saved then
+      vim.api.nvim_buf_set_lines(bufnr, span_from - 1, span_from - 1 + #new_lines, false, buf_lines)
+      error(err, 0)
+    end
     state.persist(bufnr) -- file-backed transcripts only; no-op otherwise
   end
 

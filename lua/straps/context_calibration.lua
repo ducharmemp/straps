@@ -50,6 +50,7 @@ local function snapshot(prepared, identity)
   if type(messages) ~= "table" or not vim.islist(messages) then return nil end
   body[key] = nil
   return { static = body, messages = vim.deepcopy(messages), identity = identity,
+    images = vim.deepcopy(prepared.persistent_images or {}),
     bytes = #require("straps.state").utf8_scrub(vim.json.encode(prepared.body)) }
 end
 
@@ -106,7 +107,7 @@ function M.estimate(bufnr, prepared, opts)
   local before = records[bufnr]
   local after = snapshot(prepared, prepared.calibration_identity)
   if not before or not after or before.identity ~= after.identity or not vim.deep_equal(before.static, after.static)
-    or not prefix(before.messages, after.messages) then return nil end
+    or not vim.deep_equal(before.images, after.images) or not prefix(before.messages, after.messages) then return nil end
   opts = opts or {}
   local rate, margin = opts.bytes_per_token or 3, opts.safety_margin or 1.3
   if not finite(rate) or rate == 0 or not finite(margin) or margin < 1 then return nil end

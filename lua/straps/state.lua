@@ -43,6 +43,7 @@ M.PREDECESSOR_LABEL = "[straps] Predecessor session path: "
 local DRAFT_MARKER = "%%[straps:draft]%%"
 local drafts = {}
 local watched = {}
+local block_changes = {}
 
 local function first_marker(bufnr, first, last)
   local offset = vim.api.nvim_buf_get_offset(bufnr, first)
@@ -233,9 +234,16 @@ end
 function draft_start(bufnr)
   if not watched[bufnr] then
     watched[bufnr] = vim.api.nvim_buf_attach(bufnr, false, {
-      on_lines = function(_, buf, tick, first, old_last, new_last) follow_change(buf, tick, first, old_last, new_last) end,
+      on_lines = function(_, buf, tick, first, old_last, new_last)
+        local seen = block_changes[buf]
+        if seen then
+          if tick ~= seen.tick + 1 then seen.gap = true end
+          seen.tick, seen.first = tick, math.min(seen.first or first, first)
+        end
+        follow_change(buf, tick, first, old_last, new_last)
+      end,
       on_reload = function(_, buf) find_draft(buf, drafts[buf] and drafts[buf].crossed) end,
-      on_detach = function(_, buf) watched[buf], drafts[buf] = nil, nil end,
+      on_detach = function(_, buf) watched[buf], drafts[buf], block_changes[buf] = nil, nil, nil end,
     })
   end
   if not drafts[bufnr] then find_draft(bufnr) end
@@ -855,7 +863,7 @@ local function lexical(parts)
 end
 
 local function follow(full)
-  local pending, at, resolved, links, missing = components(full), 1, {}, {}, false
+  local pending, at, resolved, links, missing, unread = components(full), 1, {}, {}, false, false
   while at <= #pending do
     local part = pending[at]
     at = at + 1
@@ -866,8 +874,10 @@ local function follow(full)
       resolved[#resolved + 1] = part
     else
       local here = "/" .. table.concat(resolved, "/") .. (#resolved > 0 and "/" or "") .. part
-      local stat = uv.fs_lstat(here)
+      local stat, _, code = uv.fs_lstat(here)
+      unread = unread or code ~= nil and code ~= "ENOENT" and code ~= "ENOTDIR"
       local target = stat and stat.type == "link" and uv.fs_readlink(here)
+      unread = unread or stat ~= nil and stat.type == "link" and not target
       if target then
         links[#links + 1] = here
         if #links > MAX_LINKS then return lexical(components(full)), links, false end
@@ -881,7 +891,8 @@ local function follow(full)
       end
     end
   end
-  return "/" .. table.concat(resolved, "/"), links, true
+  local target = "/" .. table.concat(resolved, "/")
+  return target, links, not unread and #target < 4096
 end
 
 function M.path_key(path)
@@ -1374,10 +1385,40 @@ end
 --- Cached per buffer on changedtick and transcript_end: foldtext asks for the
 --- index once per closed fold on every redraw. A miss finds the rows that
 --- start with the marker prefix with matchbufline and reads only those rows.
+--- A miss keeps the blocks whose marker lines stand above the first changed
+--- line, which is the smallest first row among the on_lines events since the
+--- last scan, and scans from that line to the transcript end. When the
+--- transcript end of the last scan or of this call is a smaller row than that
+--- line, it keeps the blocks above the smaller of the two ends and scans from
+--- there. It scans from the top when there is no earlier scan, when no
+--- on_lines event arrived since that scan, when an event's tick is not the
+--- tick before it plus one (for the first event, the scan's tick plus one),
+--- and when the last event's tick is not the buffer's changedtick. A reload
+--- and an unload replace the text without an on_lines event and raise the
+--- tick, so the next miss scans from the top. The cache check compares only
+--- the tick and the transcript end, so a call returns the list of the last
+--- scan whenever the text changed while the tick and the transcript end did
+--- not. An inccommand preview does that. It
+--- changes the text and raises the tick by one without an on_lines event,
+--- further typing changes the preview text at the same tick, an accepted
+--- substitution keeps that tick, and a cancel restores the text and the earlier
+--- tick. Three examples, each wrong until the next change of the tick: a call
+--- during the preview, further typing in the command line, then a call; a call
+--- during the preview of an earlier command text, then the substitution
+--- accepted; a call during the preview, the cancel, then one edit that leaves
+--- the transcript end where it was, with no call between the cancel and the
+--- edit, because the edit raises the tick to the preview's tick. The first call
+--- during a preview and a call right after a cancel miss and scan from the top.
+--- The cache had these faults before a miss kept blocks. A kept row is never
+--- below zero, because transcript_end can return a negative number. The detach
+--- callback drops the buffer's record of events so that the record of an
+--- unloaded or wiped buffer does not stay in memory.
 --- The outer array is fresh on every call (sort or truncate it freely); the
---- block tables inside are shared until the next rescan, so callers must
---- treat them as read-only. A line change bumps the tick and a draft-boundary
---- move changes transcript_end; either makes the next call rescan.
+--- block tables inside are shared with the cache and with later calls for as
+--- long as their marker rows stand above every change, so callers must treat
+--- them as read-only. The cache never writes to a table it has returned. A
+--- line change bumps the tick and a draft-boundary move changes
+--- transcript_end; either makes the next call scan.
 local blocks_cache = {}
 local MARKER_PATTERN = [[\%#=1\m\C^%%\[straps:]]
 
@@ -1389,12 +1430,26 @@ function M.list_blocks(bufnr)
   if not (hit and hit.tick == tick and hit.last == last) then
     for b in pairs(blocks_cache) do
       if not vim.api.nvim_buf_is_valid(b) then
-        blocks_cache[b] = nil
+        blocks_cache[b], block_changes[b] = nil, nil
       end
     end
-    local blocks = {}
-    if last > 0 then
-      for _, match in ipairs(vim.fn.matchbufline(bufnr, MARKER_PATTERN, 1, last)) do
+    local blocks, kept = {}, 0
+    local seen = block_changes[bufnr]
+    if hit and seen and seen.first and not seen.gap and seen.tick == tick then
+      kept = math.max(0, math.min(seen.first, hit.last, last))
+      for i, block in ipairs(hit.blocks) do
+        if block.marker_lnum > kept then break end
+        blocks[i] = block
+      end
+      local open = blocks[#blocks]
+      if open then
+        blocks[#blocks] = { kind = open.kind, attrs = open.attrs, marker_lnum = open.marker_lnum, first_lnum = open.first_lnum,
+          last_lnum = last }
+      end
+    end
+    block_changes[bufnr] = { tick = tick }
+    if last > kept then
+      for _, match in ipairs(vim.fn.matchbufline(bufnr, MARKER_PATTERN, kept + 1, last)) do
         local lnum = match.lnum
         local kind, attrs = match_marker(vim.api.nvim_buf_get_lines(bufnr, lnum - 1, lnum, false)[1])
         if kind then

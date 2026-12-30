@@ -602,6 +602,9 @@ return function(input, ctx)
       else
         bufs[#bufs + 1] = b
         local name = vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) or ""
+        if name ~= "" and require("straps.protected_paths").attachment_target("bulk_replace", { path = name }) then
+          error("bulk_replace: private attachment store", 0)
+        end
         paths[b] = type(e.filename) == "string" and e.filename ~= "" and e.filename or (name ~= "" and name) or ("buffer " .. b)
       end
     end

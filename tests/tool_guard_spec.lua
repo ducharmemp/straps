@@ -189,6 +189,7 @@ local function guard_events(op)
   return out
 end
 
+local guards = { "hook.guard.attachments", "hook.guard.a", "hook.guard.b" }
 -- ------------------------------------------------------------------ cases
 
 it("pre-freeze: guards define, remove and re-define; scoped define is refused", function()
@@ -206,7 +207,7 @@ it("pre-freeze: guards define, remove and re-define; scoped define is refused", 
   assert(vim.tbl_contains(registry.names_by_seq("hook"), "hook.guard.b"), "names_by_seq should include guards")
   assert(registry.render("hook.guard.a"):find("hook.guard.a", 1, true), "render works for guards")
   assert(registry.dump():find('name = "hook.guard.a"', 1, true), "dump includes guards")
-  assert(#registry.guard_entries() == 2 and registry.guard_entries()[1].name == "hook.guard.a", "guard_entries in seq order")
+  assert.same(guards, vim.tbl_map(function(entry) return entry.name end, registry.guard_entries()))
 end)
 
 it("hook.on_define never sees a guard define", function()
@@ -526,13 +527,12 @@ return function(name, input, result, ok, ctx)
 end
 ]])
   buf = run({ { name = "ping" } })
+  registry.remove("hook.after_tool.compose", { scope = "global" })
   r = results(buf)
   assert(r[1].content == "pong|contents of /inner", "composition result: " .. vim.inspect(r[1]))
-  local befores = guard_events("before")
-  local names = {}
-  for _, ev in ipairs(befores) do names[ev.name] = (names[ev.name] or 0) + 1 end
-  assert(names.ping == 2 and names.read_file == 2, "each guard must run once per tool call: " .. vim.inspect(names))
-  registry.remove("hook.after_tool.compose", { scope = "global" })
+  local names = { ping = {}, read_file = {} }
+  for _, ev in ipairs(guard_events("before")) do table.insert(names[ev.name], ev.guard) end
+  assert.same({ ping = guards, read_file = guards }, names)
 end)
 
 it("a command's nonzero exit code goes on the result marker and is not an error", function()
@@ -640,10 +640,9 @@ it("guard log events: one per guard per op, with verdicts", function()
   reset(); _G.G.b_block = true
   run({ { name = "ping" } })
   local ev = guard_events("before")
-  assert(#ev == 2, "two before events: " .. vim.inspect(ev))
-  assert(ev[1].guard == "hook.guard.a" and ev[1].verdict == "pass", vim.inspect(ev[1]))
-  assert(ev[2].guard == "hook.guard.b" and ev[2].verdict == "block", vim.inspect(ev[2]))
-  assert(type(ev[1].ms) == "number", "ms stamped")
+  assert.same(guards, vim.tbl_map(function(event) return event.guard end, ev))
+  assert.same({ "pass", "pass", "block" }, vim.tbl_map(function(event) return event.verdict end, ev))
+  for _, event in ipairs(ev) do assert(type(event.ms) == "number", vim.inspect(event)) end
 end)
 
 it("frozen after the first run: define/remove refused; loaders and registry_define surface the message", function()
@@ -671,7 +670,7 @@ it("frozen after the first run: define/remove refused; loaders and registry_defi
   assert(not ok and tostring(err):find("guards are frozen", 1, true), "registry_define must surface the freeze: " .. tostring(err))
 end)
 
-it("inert guards: a pass-through chain changes nothing (confirm once, tool runs, four pass verdicts)", function()
+it("inert guards: confirm once, run the tool and log each pass before and after the call", function()
   -- Cannot remove frozen guards; make them inert instead and check the fold
   -- itself is invisible in the transcript.
   reset()
@@ -680,7 +679,10 @@ it("inert guards: a pass-through chain changes nothing (confirm once, tool runs,
   assert(r[1].content == "pong" and not r[1].is_error, vim.inspect(r[1]))
   assert(_G.confirm_calls == 1, "confirm once")
   for _, x in ipairs(r) do assert(not x.content:find("blocked by", 1, true), "no block in any result") end
-  assert(#guard_events() == 4, "two guards x before+after, all passes: " .. vim.inspect(guard_events()))
+  assert(#guard_events() == 2 * #guards, vim.inspect(guard_events()))
+  for _, op in ipairs({ "before", "after" }) do
+    assert.same(guards, vim.tbl_map(function(event) return event.guard end, guard_events(op)))
+  end
   for _, ev in ipairs(guard_events()) do assert(ev.verdict == "pass", vim.inspect(ev)) end
 end)
 

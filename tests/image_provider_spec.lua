@@ -67,11 +67,16 @@ describe("one-shot native PNG transport", function()
         else
           push({ type = "content_block_start", index = 0, content_block = { type = "text" } })
           push({ type = "content_block_delta", index = 0, delta = { type = "text_delta", text = text } })
-          push({ type = "content_block_stop", index = 0 })
+          if mode == "invalid-json" then opts.stdout(nil, "data: {\n\n") end
+          if mode == "missing-type" then push({}) end
+          if mode == "bad-index" then push({ type = "content_block_delta", index = 9 }) end
+          if mode ~= "open-block" then push({ type = "content_block_stop", index = 0 }) end
           push({ type = "message_delta", delta = { stop_reason = "end_turn" } })
         end
         if mode == "sse" then
           push({ type = "error", error = { code = "server_error", message = "PRIVATE_REFLECTION" } })
+        elseif mode == "long-line" then
+          opts.stdout(nil, string.rep("x", 32768))
         elseif mode ~= "unterminated" then
           push({ type = straps.config.provider == "openai" and "response.completed" or "message_stop",
             response = { status = "completed" } })
@@ -126,6 +131,7 @@ describe("one-shot native PNG transport", function()
       assert.are.same({ { type = "text", text = "visible reply", output_index = 0 } }, result.content)
       assert.is_true(result.complete)
       local item = route == "anthropic" and seen.body.messages[1].content[2] or seen.body.input[1].content[2]
+      assert.is_nil(item.detail)
       check((item.image_url or item.source.data) == (route == "anthropic" and "" or "data:image/png;base64,") .. vim.base64.encode(png))
       check(calls == 1 and claims == 1 and result.model == seen.body.model)
       check(#log == 0 and not vim.inspect(req):find("image", 1, true))
@@ -150,6 +156,9 @@ describe("one-shot native PNG transport", function()
   for _, provider_name in ipairs({ "anthropic", "openai", "codex" }) do
     local outcomes = { "401", "429", "500", "400", "302", "no-status", "curl-error", "sse", "unterminated",
       "oversize", "read-error", "stderr-error", "spawn", "timeout", "cancel" }
+    if provider_name == "anthropic" then
+      vim.list_extend(outcomes, { "invalid-json", "missing-type", "bad-index", "open-block", "long-line" })
+    end
     for _, outcome in ipairs(outcomes) do
       it("suppresses " .. outcome .. " body and retries for " .. provider_name, function()
         mode, straps.config.provider = outcome, provider_name == "codex" and "openai" or provider_name
@@ -172,14 +181,86 @@ describe("one-shot native PNG transport", function()
       end)
     end
   end
+  local function image(receipt, call_id)
+    return { receipt = receipt, call_id = call_id, media_type = call_id and "image/jpeg" or "image/png",
+      width = 1, height = 1, bytes = 3, encoded = call_id and "QUJD" or "REVG" }
+  end
+  for _, name in ipairs({ "openai", "anthropic" }) do
+    it("places images at user and tool receipts for " .. name, function()
+      straps.config.provider = name
+      req.messages = {
+        { role = "user", content = { { type = "text", text = "start[A]" }, { type = "text", text = "mid[B]end" } } },
+        { role = "assistant", content = { { type = "tool_use", id = "id", name = "view" } } },
+        { role = "user", content = { { type = "tool_result", tool_use_id = "id", content = "before[C]after" } } },
+      }
+      local images = { image("[A]"), image("[B]"), image("[C]", "id") }
+      ctx.persistent_images = vim.deepcopy(images)
+      for _, item in ipairs(ctx.persistent_images) do item.encoded = nil end
+      provider.send_attachments(req, ctx, provider.image_destination(buf, true), function() return images end)
+      local anthropic = name == "anthropic"
+      local user = (seen.body.messages or seen.body.input)[1].content
+      local tool = anthropic and seen.body.messages[3].content[1].content or seen.body.input[3].output
+      local function contents(parts)
+        local result = {}
+        for _, part in ipairs(parts) do
+          result[#result + 1] = part.text or part.image_url or "data:" .. part.source.media_type .. ";base64," .. part.source.data
+        end
+        return result
+      end
+      assert.same({ "start[A]", "data:image/png;base64,REVG", "mid[B]", "data:image/png;base64,REVG", "end" }, contents(user))
+      assert.same({ "before[C]", "data:image/jpeg;base64,QUJD", "after" }, contents(tool))
+      if not anthropic then assert.same({ "high", "high", "high" }, { user[2].detail, user[4].detail, tool[2].detail }) end
+    end)
+    it("rejects duplicate receipts for " .. name, function()
+      straps.config.provider = name
+      req.messages[1].content = "[A][A]"
+      local dest = provider.image_destination(buf, true)
+      check(not pcall(provider.send_attachments, req, ctx, dest, function() return { image("[A]") } end))
+    end)
+  end
+  it("pins the OAuth login across access token changes", function()
+    straps.config.provider = "openai"
+    local function login(token, id)
+      reg.call("fn.openai_oauth_credential", { access = token, refresh = "test", expires = require("straps.oauth").now_ms() + 5000, login = id })
+      return provider.image_destination(buf, true)
+    end
+    local dest = login("one", "first")
+    local rotated = login("two", "first")
+    local changed = login("two", "second")
+    assert.is_not_nil(dest)
+    assert.same(dest, rotated)
+    assert.is_not_nil(changed)
+    assert.are_not.same(dest, changed)
+  end)
+  it("honours a later configured denial", function()
+    local list = straps.config.models
+    list[#list + 1] = { id = straps.config.model, capabilities = { image_input = false } }
+    local dest = provider.image_destination(buf, true)
+    table.remove(list)
+    check(dest == nil)
+  end)
+  it("keeps duplicate discovery denials on their own route", function()
+    straps.config.provider, straps.config.openai_model = "openai", "future"
+    local catalog = { data = { { id = "future", capabilities = { image_input = false } }, { id = "future" } } }
+    vim.system = function() return { wait = function() return { code = 0, stdout = vim.json.encode(catalog) } end } end
+    reg.call("fn.list_models", "openai")
+    local denied = provider.image_destination(buf)
+    assert.is_nil(denied)
+    vim.env.OPENAI_API_KEY = "second-key"
+    assert.is_not_nil(provider.image_destination(buf))
+    vim.env.OPENAI_API_KEY = "testing-b"
+    assert.is_nil(provider.image_destination(buf))
+    codex()
+    assert.is_not_nil(provider.image_destination(buf))
+  end)
   it("refuses changed credentials, model, route, isolated context, small budget and shadowed backend before claim", function()
     straps.config.provider = "openai"
     local dest = assert(provider.image_destination(buf))
     vim.env.OPENAI_API_KEY = "rotated"
     check(not pcall(send, dest))
     vim.env.OPENAI_API_KEY = "testing-b"
-    straps.config.openai_model = "unverified-model"
-    check(provider.image_destination(buf) == nil)
+    straps.config.openai_model = "gpt-5-mini"
+    check(not pcall(send, dest))
     straps.config.provider, straps.config.base_url = "anthropic", "https://example.invalid"
     check(provider.image_destination(buf) == nil)
     straps.config.base_url = nil
@@ -234,11 +315,12 @@ describe("one-shot native PNG transport", function()
     for _, model in ipairs({ "claude-opus-4-8", "claude-sonnet-5", "claude-sonnet-4-6" }) do check(attach(model)) end
     check(not attach("claude-haiku-4-5-20251001"))
   end)
-  it("qualifies gpt-5-mini for API-key Responses without inheriting it on Codex", function()
+  it("allows unknown image support for one-shot Codex but refuses persistent Codex", function()
     straps.config.provider, straps.config.openai_model = "openai", "gpt-5-mini"
     check(provider.image_destination(buf) ~= nil)
     codex()
-    check(provider.image_destination(buf) == nil)
+    check(provider.image_destination(buf) ~= nil)
+    check(provider.image_destination(buf, true) == nil)
     check(calls == 0 and claims == 0)
   end)
   it("rejects multiline Codex session headers before claiming the PNG", function()
@@ -248,7 +330,7 @@ describe("one-shot native PNG transport", function()
     check(not pcall(send))
     check(claims == 0 and calls == 0)
   end)
-  it("refuses legacy OAuth", function()
+  it("refuses OAuth without an expiry", function()
     straps.config.provider = "openai"
     reg.call("fn.openai_oauth_credential", { access = "other", refresh = "other" })
     check(provider.image_destination(buf) == nil)

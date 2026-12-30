@@ -843,6 +843,19 @@ function M.register_hooks()
   local registry = require("straps.registry")
   local define = registry.define_default
 
+  if not registry.guards_frozen() then define({
+    name = "hook.guard.attachments",
+    kind = "hook",
+    doc = "Refuse file tools that target private image snapshots.",
+    source = [==[
+return function(op, name, input)
+  if op == "before" and require("straps.protected_paths").attachment_target(name, input) then
+    return false, "private attachment store"
+  end
+end
+]==],
+  }) end
+
   -- --------------------------------------------------------- hook.after_write
 
   define({

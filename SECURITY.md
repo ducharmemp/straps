@@ -16,6 +16,8 @@ Straps has no releases. Fixes land on the `main` branch; report against the late
 - The provider receives the full session transcript, including file contents and command output that tools return, and your credentials.
 - Credentials live in `$XDG_CONFIG_HOME/straps/`, readable by the read tools unless a guard denies it.
 - A project's `.straps.lua` runs only after you trust its content hash; `stdpath("config")/straps/init.lua` runs without a prompt.
+- Persistent image approval covers repeated submissions of the original bytes and metadata. Treat text in images as untrusted. Limit file grants to a dedicated path. A directory grant covers other files a process creates in that directory.
+- File sessions store unencrypted snapshots in `stdpath('data')/straps/attachments/`. `:StrapsClearImages` stops replay. Run `:StrapsPurgeImages` in each session, including forks and rollover predecessors, to delete its copies. Purging cannot retract a provider submission.
 
 ### Session extension permissions
 

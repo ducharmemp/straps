@@ -113,7 +113,8 @@ local function switch_file(buf, path, view, fileformat)
   pcall(require("straps.ui").reattach, buf, view)
 end
 
-function M.commit(buf, snap, lines, validate)
+function M.commit(buf, snap, lines, validate, images, remaining)
+  local finish_images
   local artifacts, next_path, switched, view = {}, nil, false, nil
   local ok, value = pcall(function()
     local function check()
@@ -152,6 +153,9 @@ function M.commit(buf, snap, lines, validate)
     if not snap.manifest then assert(not stat(next_path .. ".tools.json") and not stat(rec), "unexpected successor tools") end
     assert(not state.find_buf(next_path), "successor buffer already exists")
     view = require("straps.ui").session_view(buf)
+    if images and (#images > 0 or next(remaining or {})) then
+      finish_images = assert(require("straps.attachments").rollover(buf, images, next_path, remaining))
+    end
     switched = true
     switch_file(buf, next_path, view, "unix")
     assert(api.nvim_buf_get_name(buf) == next_path and vim.deep_equal(api.nvim_buf_get_lines(buf, 0, -1, true), full), "successor reload failed")
@@ -162,10 +166,12 @@ function M.commit(buf, snap, lines, validate)
         entry = successor.model_entry and vim.json.encode(successor.model_entry) or nil, path = next_path}
     end
     rebind(next_path)
+    if finish_images then finish_images(true) end
     return next_path
   end)
   if not ok then
     local errors = {tostring(value)}
+    if finish_images and not pcall(finish_images, false) then errors[#errors + 1] = 'image rollback failed' end
     if switched then
       local restored, why = pcall(function()
         assert(read(snap.path) == snap.disk, "predecessor changed during rollback")

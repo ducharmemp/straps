@@ -193,7 +193,7 @@ describe("protected_paths.match", function()
     after_each(function()
       for i = #made, 1, -1 do assert(vim.uv.fs_unlink(made[i])) end
       made = {}
-      vim.fn.delete(base, "rf")
+      assert.are.equal("", vim.fn.system({ "rm", "-rf", base }))
     end)
 
     it("names a linked file and a file under a linked directory", function()
@@ -442,6 +442,47 @@ describe("protected_paths.match", function()
       place("loop1", base .. "/loop2")
       assert.is_nil(protected_paths.match(base .. "/b/x.lua"))
       assert.are.equal("a path that cannot be resolved", protected_paths.match(base .. "/loop1/x"))
+    end)
+
+    it("reports a path that is too long to read", function()
+      if vim.uv.os_uname().sysname == "Darwin" then return pending("macOS limits a path to 1024 bytes") end
+      local step = ("d"):rep(200)
+      local function deepen(path, count)
+        for _ = 1, count do
+          path = path .. "/" .. step
+          assert(vim.uv.fs_mkdir(path, 448))
+        end
+        return path
+      end
+      vim.fn.mkdir(config_dir .. "/n1/n2/n3/n4", "p")
+      vim.fn.mkdir(base .. "/near", "p")
+      place(deepen(base .. "/near", 10), base .. "/far")
+      local deep = deepen(base .. "/far", 12)
+      place(config_dir .. "/n1/n2/n3/n4", deep .. "/out")
+      assert.are.equal("a path that cannot be resolved", protected_paths.match(deep .. "/out/../../../../init.lua"))
+    end)
+
+    it("reports a link whose target cannot be read", function()
+      place(store, base .. "/closed")
+      local readlink = vim.uv.fs_readlink
+      vim.uv.fs_readlink = function(path)
+        if path:find("closed", 1, true) then return nil, "EACCES: permission denied", "EACCES" end
+        return readlink(path)
+      end
+      local matched, found = pcall(protected_paths.match, base .. "/closed/new.lua")
+      vim.uv.fs_readlink = readlink
+      assert(matched, found)
+      assert.are.equal("a path that cannot be resolved", found)
+    end)
+
+    it("reports a resolved path that reaches the length limit of the system", function()
+      local real = vim.uv.fs_realpath(base)
+      local function match(length)
+        local path = real .. "/missing/" .. ("n/"):rep(2100)
+        return protected_paths.match(path:sub(1, length - 1) .. "x")
+      end
+      assert.is_nil(match(4095))
+      assert.are.equal("a path that cannot be resolved", match(4096))
     end)
 
     it("prompts under every grant", function()

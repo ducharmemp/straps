@@ -1,9 +1,6 @@
 -- straps/tools.lua — the builtin-tool dispatcher.
 -- Every builtin tool, hook and fn is defined in a LAYER manifest under
--- lua/straps/layers/ (files, agents, exec, session, search, selfext, net,
--- permissions, pipeline), each an organizational grouping; every layer but
--- pipeline has its own prompt-fragment slot, registered empty below. This file's register()
--- is a thin dispatcher: it calls the layer register()s in the exact order that fixes each entry's seq — the
+-- lua/straps/layers/ in the exact order that fixes each entry's seq — the
 -- prompt-cache prefix and the registry.dump() ordering both depend on it — so
 -- the call sequence below is load-bearing and must not be reordered. Each
 -- entry is stored as a Lua source STRING and compiled by the registry, so any
@@ -64,6 +61,7 @@ function M.register()
     })
   end
   require("straps.layers.pipeline").register()
+  require("straps.layers.images").register()
 end
 
 return M

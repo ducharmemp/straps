@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -14,8 +16,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://nix-community.cachix.org
+            extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
       - name: Run checks
+        if: github.event_name != 'schedule'
         run: nix flake check --keep-going --print-build-logs
+      - name: Run checks on the newest Neovim nightly
+        if: github.event_name == 'schedule'
+        run: nix flake check --no-write-lock-file --override-input neovim-nightly-overlay github:nix-community/neovim-nightly-overlay --keep-going --print-build-logs
       - name: Benchmark tool calls
-        if: success() || failure()
+        if: (success() || failure()) && github.event_name != 'schedule'
         run: nix build .#bench --print-build-logs --max-jobs 1

@@ -110,6 +110,7 @@ function M.account(prepared, ctx)
   local margin = positive(cfg.safety_margin) or 1.3
   assert(margin >= 1, "context management: safety_margin must be at least 1")
   local count = math.ceil(#body / (positive(cfg.bytes_per_token) or 3) * margin) + 64
+  if prepared.persistent_images then count = count + require("straps.image_wire").tokens(prepared.persistent_images) end
   local budget = { tokens = count, limit = input_limit, source = "wire-byte estimate", exact = false,
     safety_margin = margin, provider = prepared.provider, model = prepared.model, route = prepared.route,
     output_reserve = reserve, window_left = combined and combined - reserve - kept - count, fingerprint = vim.fn.sha256(body),
@@ -121,6 +122,7 @@ function M.account(prepared, ctx)
       for _, key in ipairs({ "tokens", "source", "exact", "observed_input", "delta_bytes", "calibration_identity" }) do
         budget[key] = observed[key]
       end
+      if combined then budget.window_left = combined - reserve - kept - budget.tokens end
     end
   end
   return budget
@@ -230,6 +232,15 @@ local function protected(bufnr, first, last)
   if held(bufnr) then return true end
   local original, blocks = lines(bufnr), state.list_blocks(bufnr)
   local answers, questions = state.user_answers(bufnr, blocks)
+  for i = first, last > first and #blocks or last do
+    local block = blocks[i]
+    if block.kind == "user" or block.kind == "tool_result" then
+      for row = block.first_lnum, block.last_lnum do
+        local id = original[row]:match("^%[straps image (%x+):")
+        if id and #id == 32 then return true end
+      end
+    end
+  end
   for i = first, last do
     if answers[i] or questions[i] then return true end
   end

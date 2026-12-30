@@ -600,16 +600,28 @@ local progress_draw
 
 local function text_widths(bufnr)
   local widths = {}
-  for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
-    local info = vim.fn.getwininfo(win)[1]
-    widths[win] = info.width - info.textoff
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_buf(win) == bufnr then
+      local info = vim.fn.getwininfo(win)[1]
+      widths[win] = info.width - info.textoff
+    end
+  end
+  return widths
+end
+
+local function text_widths_by_tab(bufnr, drawn)
+  local tab = vim.api.nvim_get_current_tabpage()
+  local widths = { [tab] = text_widths(bufnr) }
+  for other, entry in pairs(drawn and drawn.widths or {}) do
+    if other ~= tab and vim.api.nvim_tabpage_is_valid(other) then widths[other] = entry end
   end
   return widths
 end
 
 local function redraw_start(blocks, changed_row, drawn, now)
   if not drawn or not changed_row then return 1 end
-  if drawn.tool_display ~= now.tool_display or not vim.deep_equal(drawn.widths, now.widths) then return 1 end
+  local tab = vim.api.nvim_get_current_tabpage()
+  if drawn.tool_display ~= now.tool_display or not vim.deep_equal(drawn.widths[tab], now.widths[tab]) then return 1 end
   for key, count in pairs(now.key_counts) do
     local before = drawn.key_counts[key]
     if before and before ~= count then return 1 end
@@ -641,7 +653,7 @@ function M._render(bufnr, changed_only)
   local state = require("straps.state")
   local blocks = state.list_blocks(bufnr)
   local key_counts = turn_key_counts(blocks)
-  local now = { key_counts = key_counts, new_stats = {}, widths = text_widths(bufnr),
+  local now = { key_counts = key_counts, new_stats = {}, widths = text_widths_by_tab(bufnr, drawn),
     tool_display = require("straps.registry").bind("fn.tool_display") }
   local start = changed_only and redraw_start(blocks, changed_row, drawn, now) or 1
   local start_row = start > 1 and blocks[start].marker_lnum - 1 or 0
@@ -1903,6 +1915,7 @@ function M.progress_info(bufnr)
   return {
     phase = st.phase, turn = st.turn, max = st.max,
     seconds = math.floor((now - st.start) / 1e9),
+    phase_seconds = math.floor((now - st.phase_start) / 1e9),
     silent = st.streaming and math.floor((now - (st.last_activity or st.start)) / 1e9) or nil,
   }
 end
@@ -1916,9 +1929,9 @@ function progress_draw(bufnr)
     return progress_clear(bufnr)
   end
   local now = vim.uv.hrtime()
-  local secs = math.floor((now - st.start) / 1e9)
+  local label = ("%s · %ds"):format(st.label, math.floor((now - st.phase_start) / 1e9))
   local live = liveness_segment(st.streaming, (now - (st.last_activity or st.start)) / 1e6)
-  local text = ("%s · %ds%s · <CR> steer · :StrapsStop stop"):format(st.label, secs, live)
+  local text = label .. live .. " · <CR> steer · :StrapsStop stop"
   local visible = not st.inline or st.inline()
   if not vim.api.nvim_buf_is_valid(bufnr) or progress_runs[bufnr] ~= st then return end
   vim.api.nvim_buf_clear_namespace(bufnr, progress_ns, 0, -1)
@@ -1934,9 +1947,8 @@ function progress_draw(bufnr)
   local on_header = marker_len(vim.api.nvim_buf_get_lines(bufnr, tail - 1, tail, false)[1]) ~= nil
   local chunks = { { text, "StrapsProgress" } }
   if on_header then
-    for _, win in ipairs(vim.fn.win_findbuf(bufnr)) do
-      local info = vim.fn.getwininfo(win)[1]
-      if info and info.width - info.textoff < RULE_WIDTH + 1 + vim.fn.strdisplaywidth(st.label) then
+    for _, width in pairs(text_widths(bufnr)) do
+      if width < RULE_WIDTH + 1 + vim.fn.strdisplaywidth(label) then
         vim.api.nvim_buf_set_extmark(bufnr, progress_ns, tail - 1, 0, { virt_lines = { chunks } })
         return
       end
@@ -1964,6 +1976,7 @@ function M.progress(bufnr, ev, opts)
   local st = progress_runs[bufnr]
   if not st then
     st = { start = vim.uv.hrtime(), label = "⏳ thinking", phase = "thinking", timer = vim.uv.new_timer() }
+    st.phase_start = st.start
     progress_runs[bufnr] = st
     st.timer:start(500, 500, vim.schedule_wrap(function()
       if progress_runs[bufnr] == st then
@@ -1972,9 +1985,16 @@ function M.progress(bufnr, ev, opts)
     end))
   end
   st.inline = opts and opts.inline or nil
+  local parallel = ev.type == "tool" and ev.parallel == true
+  if ev.type ~= "steer_queued" and ev.type ~= "start" then
+    if not (parallel and st.parallel) then st.phase_start = vim.uv.hrtime() end
+    st.parallel = parallel
+  end
   if ev.type == "tool" or ev.type == "gate" then
-    st.phase, st.turn, st.max = tostring(ev.name), nil, nil
-    st.label = "⚙ " .. tostring(ev.name)
+    local name = parallel and "parallel batch" or tostring(ev.name)
+    if ev.type == "gate" then name = "permission: " .. name end
+    st.phase, st.turn, st.max = name, nil, nil
+    st.label = "⚙ " .. name
     st.streaming = false -- a local tool produces no stream bytes
   elseif ev.type == "thinking" then
     -- turn N/M makes turn burn visible during long runs (M = config.max_turns)
@@ -2047,6 +2067,9 @@ local function merge_models(static_list, live_list, server_context)
     if type(m.id) == "string" and not by_id[m.id] then
       by_id[m.id] = copy_model(m)
       order[#order + 1] = m.id
+    elseif type(m.id) == "string" and require("straps.image_capabilities").denied(m) then
+      local entry = by_id[m.id]
+      entry.capabilities = vim.tbl_extend("force", entry.capabilities or {}, { image_input = false })
     end
   end
   for _, m in ipairs(live_list or {}) do
@@ -2959,6 +2982,8 @@ end
 local COMMAND_GROUPS = { "Session", "Permissions", "Navigation", "Context", "Configuration", "Registry", "Extensions" }
 M.COMMAND_GROUP = {
   Straps = "Session", StrapsAsk = "Session", StrapsAttachImage = "Session", StrapsSend = "Session", StrapsSendNow = "Session",
+  StrapsAddImage = "Session", StrapsImages = "Session", StrapsRemoveImage = "Session", StrapsClearImages = "Session",
+  StrapsPurgeImages = "Session",
   StrapsSteer = "Session", StrapsStop = "Session", StrapsContinue = "Session", StrapsResume = "Session",
   StrapsExport = "Session", StrapsImport = "Session",
   StrapsRename = "Session", StrapsRestoreTranscripts = "Session", StrapsMigrateTranscripts = "Session", StrapsCompact = "Session",

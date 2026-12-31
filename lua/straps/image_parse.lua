@@ -1,4 +1,4 @@
-local png = dofile(vim.fn.fnamemodify(arg[0], ":p:h:h") .. "/lua/straps/png.lua")
+local M = {}
 
 local function word(data, p)
   return data:byte(p) * 256 + data:byte(p + 1)
@@ -25,7 +25,7 @@ local function scan_end(data, p, interval)
   end
 end
 
-local function jpeg(data)
+local function jpeg(data, png)
   local p, interval, components, scanned = 3, 0, {}, {}
   local quantizers, huffman = {}, {}
   local width, height, progressive
@@ -111,7 +111,7 @@ local function jpeg(data)
   end
 end
 
-local function webp(data)
+local function webp(data, png)
   local function le(pos, count)
     local value = 0
     for i = pos + count - 1, pos, -1 do value = value * 256 + data:byte(i) end
@@ -163,16 +163,11 @@ local function webp(data)
   if flags and (width ~= canvas_w or height ~= canvas_h or features ~= flags) then return end
   return { width = width, height = height }
 end
-local data = io.stdin:read(png.MAX_BYTES + 1)
-if not data or #data > png.MAX_BYTES then return end
-local kind, meta
-if data:sub(1, 2) == "\255\216" then
-  kind, meta = "jpeg", jpeg(data)
-elseif data:sub(1, 4) == "RIFF" then
-  kind, meta = "webp", webp(data)
-else
-  kind, meta = "png", png.inspect(data)
+
+function M.inspect(data, png)
+  if data:sub(1, 2) == "\255\216" then return "jpeg", jpeg(data, png) end
+  if data:sub(1, 4) == "RIFF" then return "webp", webp(data, png) end
+  return "png", png.inspect(data)
 end
-if not meta then return end
-local encoded = vim.base64.encode(data)
-io.stdout:write(kind, " ", meta.width, " ", meta.height, " ", vim.fn.sha256(encoded), "\n", encoded)
+
+return M

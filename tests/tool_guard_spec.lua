@@ -535,7 +535,7 @@ end
   assert.same({ ping = guards, read_file = guards }, names)
 end)
 
-it("a command's nonzero exit code goes on the result marker and is not an error", function()
+it("a failed command records its nonzero exit code and error on the result marker", function()
   reset()
   local function attrs(name, input)
     scripted({ { name = name, input = input } })
@@ -549,7 +549,7 @@ it("a command's nonzero exit code goes on the result marker and is not an error"
   end
   local failed = attrs("bash", { command = "exit 3" })
   assert.are.equal(3, failed.exit)
-  assert.is_false(failed.is_error)
+  assert.is_true(failed.is_error)
   assert.is_nil(attrs("bash", { command = "true" }).exit)
   assert.is_nil(attrs("ping", {}).exit)
   define("tool.bash", "tool", "t", "return function() return 'exit code: 5' end", { type = "object" })
@@ -584,7 +584,7 @@ it("run_in_terminal waits for exit after an async show_terminal guard", function
   assert(completed, "run hung after the terminal opened and the job exited: " .. vim.inspect(r))
   assert(shown_while_running, "terminal was not shown during the run")
   assert(focus_during == focus, "show=true moved focus")
-  assert(r and not r.is_error and r.content:find("exit code: 7", 1, true), vim.inspect(r))
+  assert(r and r.is_error and r.content:find("exit code: 7", 1, true), vim.inspect(r))
   assert(r.content:find("started\nfinished", 1, true), vim.inspect(r))
 end)
 
@@ -633,7 +633,7 @@ it("run_in_terminal times out even while the show_terminal guard is waiting", fu
   for _, win in ipairs(vim.fn.win_findbuf(term)) do vim.api.nvim_win_close(win, true) end
   assert(stopped, "terminal did not time out while the guard was waiting")
   local r = results(buf)[1]
-  assert(r and not r.is_error and r.content:match("exit code: %d+ %(stopped: exceeded timeout of 200 ms%)"), vim.inspect(r))
+  assert(r and r.is_error and r.content:match("exit code: %d+ %(stopped: exceeded timeout of 200 ms%)"), vim.inspect(r))
 end)
 
 it("guard log events: one per guard per op, with verdicts", function()

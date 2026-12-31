@@ -27,7 +27,7 @@ Straps sends your API key or login token and the full session transcript to your
 - **Tools use the editor.** Edits respect unsaved buffers and go through undo. The agent reads diagnostics, definitions and references through LSP and tree-sitter.
 - **Tools, hooks and providers are redefinable.** Tools, hooks (functions Straps calls at fixed points such as after a file write), providers and core functions are named entries in a registry that you can change while Neovim runs. You or the agent can inspect and replace any of them, and keep the result in your configuration.
 - **You approve what runs.** Permission requests wait in a small floating window in the editor's corner without taking focus. Review each one, or grant whole categories such as `edit` or `exec` to a session.
-- **Agents delegate and message each other.** An agent can delegate to subagents, message other agents, and watch their runs, all inside one Neovim.
+- **Agents delegate and message each other.** An agent can delegate to subagents, message other agents, and watch their runs, all inside one Neovim. To resume a script after an interruption, use `workflow`. Straps saves each step's result and asks before repeating a step that can write. See `:help straps-workflow`.
 
 ## Requirements
 

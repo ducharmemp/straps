@@ -61,7 +61,7 @@ function M.restore(buf, ctx, confirm)
     local reviewed = false
     if not snap.trusted then
       local prompt = "Review " .. s.path .. ".tools.json before restoring " .. table.concat(names, ", ") .. "?\nSHA-256 " .. snap.revision .. "\nApprove these definitions?"
-      local function present() return vim.fn.confirm(prompt, "&Yes\n&No", 2) end
+      local function present() return require("straps.attention").prompt(ctx, "permission", vim.fn.confirm, prompt, "&Yes\n&No", 2) end
       reviewed = require("straps.relay").confirm(ctx, present, "restore session tools", prompt .. "\n" .. vim.json.encode(snap.tools), "Yes", "No") == 1
       assert(not (ctx.cancelled and ctx.cancelled()), "session tool review cancelled")
     end

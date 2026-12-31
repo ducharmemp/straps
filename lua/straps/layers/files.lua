@@ -557,7 +557,9 @@ end
       .. " every event. A redefined tool that calls vim.fn.bufload directly fires every event.",
     source = [==[
 return function(buf)
-  return require("straps.quiet_load").load(buf)
+  local loaded = require("straps.quiet_load").load(buf)
+  require("straps.run_records").observe(buf)
+  return loaded
 end
 ]==],
   })
@@ -735,6 +737,7 @@ return function(ctx_bufnr, buf)
     return true
   end
   if not vim.api.nvim_buf_is_loaded(buf) then return true end
+  require("straps.run_records").observe(buf, ctx_bufnr)
   local seen = vim.b[ctx_bufnr].straps_seen_ticks
   local seen_tick = type(seen) == "table" and seen[tostring(buf)] or nil
   if seen_tick == nil then return true end -- never observed: no check
@@ -782,6 +785,7 @@ return function(ctx_bufnr, buf, wrote)
   end
   local tick = vim.b[buf].changedtick
   if wrote then
+    require("straps.workflow_observe").written(ctx_bufnr, buf)
     local task = vim.b[ctx_bufnr].straps_task
     vim.b[buf].straps_last_writer = {
       session = ctx_bufnr,

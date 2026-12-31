@@ -3,7 +3,7 @@
 -- No network: fn.provider is scripted per case. Covers waking an idle watcher
 -- on run_end, wake=false, one-shot watches, closed after :bdelete and
 -- :bwipeout, no delivery for a cancelled run, a draft blocking the wake, the
--- :StrapsStop pause, a watch notice waking a watcher blocked in spawn_wait, the blocked event (steering, no wake,
+-- :StrapsStop pause, a watch notice waking a watcher blocked in spawn_wait, the blocked event (steering, wake,
 -- not in the defaults, accepted by watch_agent), no closed on :edit!, one closed across :bunload, reload and
 -- :bwipeout, the label in a wiped target's notice, and no snapshot closed for a watch already removed.
 
@@ -130,7 +130,6 @@ it("an idle watcher is woken by the target's run_end and reads the notice", func
   assert(n == 1, "watcher should have run once, ran " .. n)
   assert(text and text:find("[straps] watched agent", 1, true) and text:find("run_end (ok)", 1, true),
     "the woken run's request should carry the notice: " .. tostring(text))
-  assert(vim.b[watcher].straps_watch_wakes == 1, "one wake counted")
 end)
 
 it("a watch fires once", function()
@@ -216,40 +215,27 @@ it("unsent text in the watcher's prompt blocks the wake", function()
   assert(text_of(watcher):find("[straps] watched agent", 1, true), "the notice should still be appended")
 end)
 
-it("the wake cap stops wakes until the user sends again", function()
-  provider()
-  local prev = straps.config.watch_wake_limit
-  straps.config.watch_wake_limit = 1
-  local target = target_session()
+it("re-armed watches wake the watcher more than 20 times without the user", function()
+  provider(0)
   local watcher = state.new_session()
-  watch(watcher, { to = tostring(target) })
-  run_target(target)
-  wait_idle(watcher)
-  assert(woken_for(watcher) == 1, "first wake under the cap")
-  watch(watcher, { to = tostring(target) })
-  state.append_text(target, "TARGET again")
-  run_target(target)
-  assert(woken_for(watcher) == 1, "second wake must be refused at the cap")
-  assert(not loop.running(watcher))
-  loop.note_user_activity(watcher)
-  assert(vim.b[watcher].straps_watch_wakes == 0, "user activity resets the count")
-  watch(watcher, { to = tostring(target) })
-  state.append_text(target, "TARGET third")
-  run_target(target)
-  wait_idle(watcher)
-  straps.config.watch_wake_limit = prev
-  assert(woken_for(watcher) == 2, "a wake is allowed again after user activity")
+  for _ = 1, 22 do
+    local target = target_session()
+    watch(watcher, { to = tostring(target) })
+    loop.start(target)
+    local before = woken_for(watcher)
+    assert(vim.wait(5000, function() return woken_for(watcher) > before and not loop.running(watcher) end, 5), "wake " .. before + 1)
+  end
+  assert(woken_for(watcher) == 22)
 end)
 
-it("a user start resets the wake count", function()
+it("a user start lifts the pause", function()
   local b = state.new_session()
-  vim.b[b].straps_watch_wakes = 5
   vim.b[b].straps_watch_paused = true
   provider()
   state.append_text(b, "TARGET user typed")
   loop.start(b)
   wait_idle(b)
-  assert(vim.b[b].straps_watch_wakes == 0 and vim.b[b].straps_watch_paused == nil, "user start re-arms wakes")
+  assert(vim.b[b].straps_watch_paused == nil, "user start re-arms wakes")
 end)
 
 it("a session the user stopped is not woken until the user sends to it", function()
@@ -418,7 +404,6 @@ end]]):format(target))
   wait_idle(child)
   assert(_G.readonly_watch_notice and _G.readonly_watch_notice:find("run_end (ok)", 1, true),
     "the readonly auditor's resumed request must contain the unrelated run_end notice")
-  assert(vim.b[child].straps_watch_wakes == 1, "the readonly auditor must wake once")
 end)
 
 it("a readonly spawned child unwatch preserves another unrelated watcher", function()
@@ -567,17 +552,30 @@ it("a blocked target notifies a running watcher as steering", function()
   end_target(target, release)
 end)
 
-it("a blocked event appends to an idle wake=true watcher without starting it", function()
+for _, event in ipairs({ "run_start", "closed" }) do
+  it("a " .. event .. " event starts an idle watcher", function()
+    provider()
+    local target, watcher = target_session(), state.new_session()
+    watch(watcher, { to = tostring(target), events = { event } })
+    if event == "closed" then vim.cmd("bwipeout! " .. target) else loop.start(target) end
+    assert(vim.wait(5000, function() return woken_for(watcher) == 1 and not loop.running(watcher) end, 5),
+      event .. " did not start the watcher")
+  end)
+end
+
+it("a blocked event starts an idle watcher, and wake=false only appends", function()
   blocking_provider()
   local target = target_session()
   local watcher = state.new_session()
-  watch(watcher, { to = tostring(target), events = { "blocked" }, wake = true })
+  local quiet = state.new_session()
+  watch(watcher, { to = tostring(target), events = { "blocked" } })
+  watch(quiet, { to = tostring(target), events = { "blocked" }, wake = false })
   local release = blocked_target(target)
-  assert(vim.wait(3000, function() return blocked_notice(text_of(watcher)) end, 10),
-    "the blocked notice should be appended:\n" .. text_of(watcher))
+  assert(vim.wait(3000, function() return blocked_notice(text_of(watcher)) and blocked_notice(text_of(quiet)) end, 10),
+    "the blocked notice should be delivered:\n" .. text_of(watcher))
+  assert(vim.wait(3000, function() return _G.watcher_calls[watcher] ~= nil end, 10), "a blocked event must start the watcher's run")
   vim.wait(200)
-  assert((vim.b[watcher].straps_watch_wakes or 0) == 0, "a blocked event must not count a wake")
-  assert(_G.watcher_calls[watcher] == nil, "a blocked event must not start the watcher's run")
+  assert(_G.watcher_calls[quiet] == nil, "wake=false must not start the watcher's run")
   end_target(target, release)
 end)
 
@@ -595,15 +593,15 @@ it("a default watch ignores a block and stays armed for run_end", function()
     "run_end should still fire:\n" .. text_of(watcher))
 end)
 
-it("watch_agent accepts blocked and says a blocked event never starts the run", function()
+it("watch_agent accepts blocked and says whether an event starts the run", function()
   provider()
   local target = target_session()
   local watcher = state.new_session()
   local out = watch(watcher, { to = tostring(target), events = { "blocked", "run_end" }, wake = true })
-  assert(out:find("a blocked event never starts it", 1, true), out)
+  assert(out:find("; an event starts this session's run if it is idle", 1, true), out)
   local enum = registry.get("tool.watch_agent").input_schema.properties.events.items.enum
   assert(vim.tbl_contains(enum, "blocked"), "the events enum must list blocked")
-  local only = watch(watcher, { to = tostring(target), events = { "blocked" }, wake = true })
+  local only = watch(watcher, { to = tostring(target), events = { "blocked" }, wake = false })
   assert(only:find("; an event never starts this session's run", 1, true), only)
   local ok, err = pcall(watch, watcher, { to = tostring(target), events = { "bogus" } })
   assert(not ok and tostring(err):find("(run_start, run_end, blocked, closed)", 1, true), tostring(err))

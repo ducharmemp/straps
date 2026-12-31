@@ -14,8 +14,8 @@ function M.register()
     name = "tool.bash",
     kind = "tool",
     capability = "exec",
-    doc = "Run a shell command via `bash -lc` and return its result with"
-      .. " clearly labeled sections: exit code, stdout, stderr. The command"
+    doc = "Run a shell command via `bash -lc`. The result lists exit code, stdout and stderr."
+      .. " On refusal, failed start, nonzero exit or kill, bash raises the full text. Lua pcall receives that text. The command"
       .. " runs in Neovim's global working directory (getcwd(-1, -1)); prefix"
       .. " `cd <dir> &&` only when the project is in another directory. A run killed"
       .. " by its timeout, by the output cap or by a signal ends the exit-code line"
@@ -115,8 +115,7 @@ return function(input, ctx)
   local trimmed = cmd:match("^%s*(.-)%s*$")
   local redirect = redirect_for(trimmed)
   if redirect then
-    return "bash: refusing plain read/search/list command (" .. trimmed ..
-      "). Use " .. redirect .. " instead."
+    error("bash: refusing plain read/search/list command (" .. trimmed .. "). Use " .. redirect .. " instead.", 0)
   end
   local nudge = note_run(ctx.bufnr, trimmed)
 
@@ -165,7 +164,13 @@ return function(input, ctx)
   lines[#lines + 1] = "stderr:"
   lines[#lines + 1] = table.concat(stderr) .. (res.spawn_error and "bash: could not spawn: " .. res.spawn_error or "")
   if nudge then lines[#lines + 1] = nudge end
-  return table.concat(lines, "\n")
+  local text = table.concat(lines, "\n")
+  if res.spawn_error or res.timed_out or res.held or (res.signal or 0) ~= 0 then error(text, 0) end
+  if res.code ~= 0 then
+    if ctx.note_command_exit then ctx.note_command_exit(res.code) end
+    error(text, 0)
+  end
+  return text
 end
 ]==],
   })
@@ -179,7 +184,7 @@ end
     doc = "Run a shell command in a :terminal buffer that has NO window by default,"
       .. " so N agents running terminals do not clutter the user's layout. Use it for"
       .. " test suites, builds, and anything long-running; use bash for quick, quiet"
-      .. " commands. The full terminal output is returned. The buffer is kept after"
+      .. " commands. On a timeout or nonzero exit, the tool raises the result with the full terminal output. The buffer is kept after"
       .. " the job exits (whatever the exit code; a call with no session buffer wipes"
       .. " it unless it is shown) and its number is in the result;"
       .. " this session keeps only its most recent terminal buffer — the next"
@@ -351,10 +356,16 @@ return function(input, ctx)
   end
   if show_err then note = note .. "\n[show=true failed: " .. show_err .. "]" end
 
-  return "exit code: " .. tostring(code)
+  local text = "exit code: " .. tostring(code)
     .. (timed_out and (" (stopped: exceeded timeout of " .. timeout_ms .. " ms)") or "")
     .. "\noutput:\n" .. table.concat(out_lines, "\n")
     .. "\n" .. note
+  if timed_out then error(text, 0) end
+  if code ~= 0 then
+    if ctx.note_command_exit then ctx.note_command_exit(code) end
+    error(text, 0)
+  end
+  return text
 end
 ]==],
   })
@@ -549,7 +560,7 @@ end
       .. " in the session window, and the transcript holds a summary in place of"
       .. " the raw output. Use this instead of bash/run_in_terminal when"
       .. " the command emits compiler/linter-style diagnostics you want the user"
-      .. " to step through. The result the agent sees is a compact summary: exit"
+      .. " to step through. On command failure, the tool raises the full summary. The summary lists the exit"
       .. " code and the parsed entries as `file:line:col: message` (capped),"
       .. " which is far smaller than raw output. Each output stream is capped at"
       .. " 262144 bytes before parsing (a note says when). The command runs in"
@@ -609,7 +620,7 @@ return function(input, ctx)
     }, resolve)
   end)
   if res.spawn_error then
-    return "exit code: " .. tostring(res.code) .. " (could not spawn: " .. res.spawn_error .. ")"
+    error("exit code: " .. tostring(res.code) .. " (could not spawn: " .. res.spawn_error .. ")", 0)
   end
 
   -- Diagnostics land on either stream (compilers use stderr, many test
@@ -707,7 +718,13 @@ return function(input, ctx)
       out[#out + 1] = ("[... %d more; see the %s list]"):format(#valid - cap, list_kind)
     end
   end
-  return table.concat(out, "\n")
+  local text = table.concat(out, "\n")
+  if res.timed_out or res.held or (res.signal or 0) ~= 0 then error(text, 0) end
+  if res.code ~= 0 then
+    if ctx.note_command_exit then ctx.note_command_exit(res.code) end
+    error(text, 0)
+  end
+  return text
 end
 ]==],
   })

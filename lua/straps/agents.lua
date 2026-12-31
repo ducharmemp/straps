@@ -387,7 +387,7 @@ function M.key(buf, key)
     local target = entry.bufnr
     vim.ui.input({ prompt = "Message " .. fit(title(target), 60) .. ": " }, function(text)
       if text and text:match("%S") then
-        require("straps.registry").try_call("fn.session_notify", target, text, { source = "user" })
+        require("straps.registry").try_call("fn.session_notify", target, text, { source = "user", wake = true })
         M.refresh()
       end
     end)
@@ -403,7 +403,7 @@ function M.key(buf, key)
     end
   elseif key == "x" then
     local loop = require("straps.loop")
-    if not entry.bufnr or not loop.running(entry.bufnr) then vim.notify("straps: not a running agent", vim.log.levels.INFO); return end
+    if not entry.bufnr then vim.notify("straps: not a running agent", vim.log.levels.INFO); return end
     local descendants = 0
     for _, child in ipairs(loop.running_sessions()) do
       local seen, current = {}, child
@@ -413,6 +413,7 @@ function M.key(buf, key)
         if current == entry.bufnr then descendants = descendants + 1; break end
       end
     end
+    if descendants == 0 and not loop.running(entry.bufnr) then vim.notify("straps: not a running agent", vim.log.levels.INFO); return end
     if descendants > 0 and vim.fn.confirm("Stop selected agent and " .. descendants .. " running descendants?", "&Stop\n&Cancel", 2) ~= 1 then return end
     loop.user_stop(entry.bufnr)
     M.refresh()

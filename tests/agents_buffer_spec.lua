@@ -380,7 +380,7 @@ it("x on the running row stops it", function()
     "x did not stop the running session")
 end)
 
-it("i on a LOADED row prompts, calls session_notify, and does not start a run", function()
+it("i on a LOADED row prompts and calls session_notify with a start requested", function()
   local buf = ui.open_agents("")
   -- Locate the loaded row for loaded_buf
   local lnum
@@ -393,9 +393,9 @@ it("i on a LOADED row prompts, calls session_notify, and does not start a run", 
   -- Stub vim.ui.input and fn.session_notify
   local orig_input = vim.ui.input
   vim.ui.input = function(opts, cb) cb("hello world") end
-  define("fn.session_notify", "fn", "test: capture notify", [[return function(bufnr, text)
+  define("fn.session_notify", "fn", "test: capture notify", [[return function(bufnr, text, opts)
     _G._notify_calls = (_G._notify_calls or 0) + 1
-    _G._notify_last = { bufnr = bufnr, text = text }
+    _G._notify_last = { bufnr = bufnr, text = text, opts = opts }
   end]])
   -- Ensure not running before
   assert(not require("straps.loop").running(loaded_buf), "precondition: loaded_buf not running")
@@ -406,7 +406,30 @@ it("i on a LOADED row prompts, calls session_notify, and does not start a run", 
   assert((_G._notify_calls or 0) >= 1, "fn.session_notify not called")
   assert(_G._notify_last and _G._notify_last.bufnr == loaded_buf and _G._notify_last.text == "hello world",
     "fn.session_notify wrong args or target")
-  assert(not require("straps.loop").running(loaded_buf), "i must not start a run")
+  assert(vim.deep_equal(_G._notify_last.opts, { source = "user", wake = true }), "i must ask for a start as the user")
+end)
+
+it("x on an idle session stops its running child and pauses both", function()
+  define_parked_provider()
+  local parent, child = state.new_session(), state.new_session()
+  vim.b[child].straps_parent = parent
+  state.append_text(child, "work")
+  loop.start(child)
+  local buf = ui.open_agents("")
+  local lnum
+  for l = 1, vim.api.nvim_buf_line_count(buf) do
+    local e = ui._agents_line(buf, l)
+    if e and e.bufnr == parent then lnum = l break end
+  end
+  assert(lnum, "no row for the idle parent")
+  vim.api.nvim_win_set_cursor(0, { lnum, 0 })
+  local confirm = vim.fn.confirm
+  vim.fn.confirm = function() return 1 end
+  local ok, err = pcall(ui._agents_key, buf, "x")
+  vim.fn.confirm = confirm
+  assert(ok, err)
+  assert(vim.wait(5000, function() return not loop.running(child) end, 10), "x must stop the running child")
+  assert(vim.b[parent].straps_watch_paused == true and vim.b[child].straps_watch_paused == true, "x must pause both sessions")
 end)
 
 it("x on a non-running row notifies without error", function()

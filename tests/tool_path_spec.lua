@@ -193,6 +193,7 @@ describe("every registered tool with a path argument", function()
     patch_file = { path = function(p) return { { path = p, hunks = { { start_line = 1, end_line = 0, new_text = "x" } } } } end },
     path_info = { paths = function(p) return { { paths = { p } } } end },
     read_file = { path = at },
+    workflow = { path = function(p) return { { path = p, models = { "fixture" }, allow = {}, max_tokens = 1 } } end },
     read_findings = { locations = function(p) return { { locations = { p .. ":1" } } } end },
     read_node = { path = position },
     read_symbol = { path = function(p) return { { path = p, name = "needle" } } end },

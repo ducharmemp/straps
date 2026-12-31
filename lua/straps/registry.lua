@@ -59,6 +59,13 @@ end
 -- instead of refusing the session's grants forever.
 local executing_name = setmetatable({}, { __mode = "k" })
 local executing_for = {}
+local checks = {}
+local running_checks = setmetatable({}, { __mode = "k" })
+local grant_versions = setmetatable({}, { __mode = "k" })
+
+local function live_scope(bufnr)
+  return type(bufnr) == "number" and bufnr > 0 and scopes[bufnr] and vim.api.nvim_buf_is_valid(bufnr)
+end
 
 local function executing_for_session(bufnr)
   local set = executing_for[bufnr]
@@ -107,6 +114,10 @@ local function ensure_scope(bufnr, parent)
       buffer = bufnr,
       once = true,
       callback = function()
+        checks[bufnr] = nil
+        for child, check in pairs(checks) do
+          if check.parent == bufnr then checks[child] = nil end
+        end
         scopes[bufnr] = nil
         grants[bufnr] = nil
         executing_for[bufnr] = nil
@@ -141,6 +152,10 @@ end
 -- Resolve name through a scope chain starting at buf, falling back to
 -- global. Hop cap guards against accidental parent cycles.
 local function resolve_in(buf, name)
+  if name == "tool.finish" then
+    if scopes[buf] and require("straps.workflow_finish").owns(buf) then return scopes[buf].entries[name] end
+    return nil
+  end
   local hops = 0
   while buf and hops < 8 do
     local s = scopes[buf]
@@ -174,6 +189,7 @@ local function merged_entries()
     for name, e in pairs(chain[i].entries) do out[name] = e end
   end
   for name, e in pairs(guards) do out[name] = e end
+  if out["tool.finish"] then out["tool.finish"] = resolve("tool.finish") end
   return out
 end
 
@@ -449,6 +465,10 @@ local function define(spec, opts, origin, owner, replay, defer_compile)
   end
 
   local target = guard and guards or (scope_buf and ensure_scope(scope_buf).entries or entries)
+  if spec.name == "tool.finish" and (origin or category ~= "read" or target[spec.name]
+      or not scope_buf or not require("straps.workflow_finish").owns(scope_buf)) then
+    error("straps.registry.define: workflow reserves tool.finish for a child with returns", 0)
+  end
 
   -- Version/seq build on whatever this define REPLACES OR SHADOWS: the
   -- entry already in the target scope, else the one visible through the
@@ -476,7 +496,7 @@ local function define(spec, opts, origin, owner, replay, defer_compile)
     read = spec.read,
     write = spec.write,
     fn = fn,
-    version = (prev and prev.version or 0) + 1,
+    version = math.max(prev and prev.version or 0, grant_versions[target] and grant_versions[target][spec.name] or 0) + 1,
     seq = seq,
     scope = scope_buf,
     origin = scope_buf and scope_buf == owner and spec.kind == "tool" and origin or nil,
@@ -626,6 +646,28 @@ local function bound_call(binding, fn, ...)
   return unpack(result, 2, table.maxn(result))
 end
 
+function M.bind_parallel()
+  local co = current_co()
+  local owner, parent_ctx, ctx = require("straps.loop").take_parallel_context()
+  assert(owner and not execution_bindings[co], "parallel body required")
+  local parent = execution_bindings[owner]
+  if parent then
+    assert(parent.session == ctx.bufnr and parent.cancelled == ctx.cancelled, "execution context changed")
+    local binding = { session = parent.session, scope = parent.scope, ctx = ctx, cancelled = parent.cancelled }
+    if rawequal(parent.ctx, parent_ctx) then binding.check = parent.check end
+    execution_bindings[co] = binding
+  end
+  return function()
+    local invocation = running_checks[co]
+    while invocation do
+      invocation.record = nil
+      invocation = invocation.previous
+    end
+    execution_bindings[co], running_checks[co], executing_name[co], defining_for[co] = nil, nil, nil, nil
+    local set = executing_for[ctx.bufnr]
+    if set then set[co] = nil end
+  end
+end
 local function inherited_binding(ctx)
   local binding = execution_bindings[current_co()]
   if binding then return binding end
@@ -673,11 +715,17 @@ local function stock_send_message(session, name)
   return message ~= nil and message ~= false and message.identity == default_identities["tool.send_message"]
 end
 
---- False when the gate of a spawned session refuses every call of tool `name`, whatever its input: the session is
---- gated, fn.capability is the default, the tool declares a category without a resolver, and no grant covers it.
+local function evaluation_allows(session, name)
+  local observer = require("straps.workflow_observe").find(session)
+  return not observer or observer.evaluation ~= true or name == "finish"
+end
+
 function M.child_can_call(session, name)
+  if not evaluation_allows(session, name) then return false end
+  if name == "finish" and not resolve_in(session, "tool.finish") then return false end
   local allowed = session and grants[session]
   if not allowed or not allowed["spawn:gated"] then return true end
+  if name == "workflow" then return false end
   local classifier, entry = resolve_in(session, "fn.capability"), resolve_in(session, "tool." .. tostring(name))
   if not classifier or classifier.identity ~= default_identities["fn.capability"] then return true end
   if not entry or entry.capability_resolver then return true end
@@ -690,10 +738,39 @@ function M.child_can_call(session, name)
   return grants_cover(session, allowed, name, cap, key) or stock_send_message(session, name)
 end
 
-function M.child_permission(name, input, ctx)
+local function check_current(check, session)
+  return checks[session] == check and scopes[session] == check.child_scope and live_scope(session)
+    and scopes[check.parent] == check.parent_scope and live_scope(check.parent)
+    and grants[session] and grants[session][check.key]
+    and resolve_in(session, check.full) == check.entry and resolve_in(check.parent, check.full) == check.entry
+end
+
+local commands = { bash = true, run_quickfix = true, run_in_terminal = true }
+
+local function check_permission(invocation, session, name, input, entry, cap)
+  local check = invocation.record
+  if not check then return false end
+  local full = "tool." .. name
+  if commands[name] then
+    if cap ~= "exec" or default_identities[full] ~= entry.identity then return false end
+  elseif cap ~= "read" or entry.capability ~= "read" then return false end
+  local function current()
+    return invocation.record == check and check_current(check, session)
+      and resolve_in(check.parent, full) == entry and resolve_in(session, full) == entry
+  end
+  if not current() then return false end
+  local ctx = { bufnr = check.parent }
+  local binding = { session = check.parent, scope = check.parent_scope, ctx = ctx }
+  return bound_call(binding, M.child_permission, name, input, ctx) and current()
+end
+
+local function child_permission(name, input, ctx, check, entry)
   local session = ctx and ctx.bufnr
+  if not evaluation_allows(session or active, name) then return false, "worker evaluation: " .. tostring(name) .. " is not allowed" end
+  if name == "finish" and not resolve_in(session, "tool.finish") then return false, "finish belongs to another session" end
   local allowed = session and grants[session]
   if not allowed or not allowed["spawn:gated"] then return true end
+  if name == "workflow" then return false, "subagent: workflow is not allowed in a gated session" end
   local detached = data_copy(input)
   local previous = active
   active = session
@@ -711,6 +788,7 @@ function M.child_permission(name, input, ctx)
     local reason, path = require("straps.protected_paths").match_tool_call(name, input)
     if reason then return false, "subagent: " .. tostring(name) .. " names a protected path (" .. path .. " is " .. reason .. ")" end
   end
+  if check and check_permission(check, session, name, input, entry, cap) then return true, nil, true end
   if grants_cover(session, allowed, name, cap, key) then return true end
   if stock_send_message(session, name) and type(input) == "table" and input.to == "parent" then return true end
   local names = {}
@@ -718,6 +796,10 @@ function M.child_permission(name, input, ctx)
   if #names == 0 then return false, "readonly subagent: " .. tostring(name) .. " is not allowed" end
   table.sort(names)
   return false, "subagent: " .. tostring(name) .. " is not covered by this child's grants (" .. table.concat(names, ", ") .. ")"
+end
+
+function M.child_permission(name, input, ctx)
+  return child_permission(name, input, ctx)
 end
 
 --- The gate every tool execution passes: the before-guards, then
@@ -729,7 +811,7 @@ end
 --- Returns allowed, reason, run. On allowed, `run(ctx) -> ok, raw` executes
 --- the entry resolved HERE exactly once (pcall'd; never raises for a tool
 --- error). On refusal, run is nil.
-local function gate_tool(name, input, ctx, opts)
+local function gate_tool(name, input, ctx, opts, check)
   local full = "tool." .. name
   local copied, frozen = pcall(data_copy, input)
   if not copied then return false, frozen end
@@ -768,9 +850,11 @@ local function gate_tool(name, input, ctx, opts)
   local used = false
   local function invalidate() used = true end
   local function gate_window_cwd() return M.window_cwd(gate_win) end
+  local substituted
   local function valid(run_ctx, executing, refresh)
     if used and not executing then return false, "gate result already used" end
-    local permitted, permission_reason = M.child_permission(name, frozen, gate_ctx)
+    local permitted, permission_reason, borrowed = child_permission(name, frozen, gate_ctx, substituted and check, entry)
+    if substituted and not borrowed then return false, permission_reason or "check permission changed" end
     if not permitted then return false, permission_reason end
     if ctx and (ctx.bufnr ~= gate_ctx.bufnr or ctx.cancelled ~= gate_ctx.cancelled) then return false, "execution context changed" end
     if gate_ctx and gate_ctx.cancelled and gate_ctx.cancelled() then return false, "execution cancelled" end
@@ -787,7 +871,8 @@ local function gate_tool(name, input, ctx, opts)
   -- Guards and confirm may raise (reentrancy, a broken confirm); the active
   -- scope must be restored on that path too, so run them under pcall.
   local ok, refused, reason = pcall(function()
-    local permitted, permission_reason = M.child_permission(name, frozen, gate_ctx)
+    local permitted, permission_reason, borrowed = child_permission(name, frozen, gate_ctx, check, entry)
+    substituted = borrowed
     if not permitted then return true, permission_reason end
     local block = run_guards("before", name, frozen, ctx)
     if block then return true, block end
@@ -866,7 +951,15 @@ local function gate_tool(name, input, ctx, opts)
         require("straps.delegation").bind(child, delegation_facts)
       end
     end
+    local binding, supplied = execution_bindings[co], checks[session]
+    local previous_check = running_checks[co]
+    if supplied and supplied.entry == entry and grants[session]["spawn:gated"] and check_current(supplied, session) then
+      binding.check = { record = supplied, previous = previous_check }
+      running_checks[co] = binding.check
+    end
     local ok_run, raw, extra = pcall(entry.fn, frozen, run_ctx or ctx, prepare_child_route)
+    if binding.check then binding.check.record = nil end
+    binding.check, running_checks[co] = nil, previous_check
     local observed = ok_run and (read or (builtin and name == "glob" and extra)) or nil
     defining_for[co] = outer_defining
     if matched then reports.outcome(attempt, ok_run and "returned" or "raised") end
@@ -876,15 +969,21 @@ local function gate_tool(name, input, ctx, opts)
       if set[co] == 0 then set[co] = nil end
     end
     executing_name[co] = outer
-    return ok_run, raw, matched and attempt or nil, observed
+    return ok_run, raw, matched and attempt or nil, observed, true
   end
   return true, nil, run, invalidate
 end
 
-function M.gate_tool(name, input, ctx, opts)
+local function prepare_tool(name, input, ctx, opts, direct)
+  local caller = execution_bindings[current_co()]
+  if not caller and next(running_checks) and not (type(ctx) == "table" and live_scope(ctx.bufnr)) then
+    return false, "session tool call requires a live execution context"
+  end
+  local check = direct and caller and ctx and rawequal(ctx, caller.ctx) and caller.check
   local inherited, reason = inherited_binding(ctx)
   if reason then return false, reason end
   if inherited then
+    if inherited.scope and scopes[inherited.session] ~= inherited.scope then return false, "execution scope changed" end
     if inherited.ctx and (inherited.ctx.bufnr ~= inherited.session or inherited.ctx.cancelled ~= inherited.cancelled) then
       return false, "execution context changed"
     end
@@ -897,7 +996,10 @@ function M.gate_tool(name, input, ctx, opts)
     return false, "session tool call requires execution context"
   end
   local binding = inherited or { session = ctx and ctx.bufnr or active, ctx = ctx, cancelled = ctx and ctx.cancelled }
-  local allowed, why, run, discard = bound_call(binding, gate_tool, name, input, ctx, opts)
+  local scope = scopes[binding.session]
+  local gate_binding = { session = binding.session, scope = scope, ctx = ctx, cancelled = binding.cancelled,
+    checking_capability = binding.checking_capability }
+  local allowed, why, run, discard = bound_call(gate_binding, gate_tool, name, input, ctx, opts, check)
   if not allowed then return false, why end
   return true, nil, function(run_ctx, attempt)
     local current, inherited_reason = inherited_binding(run_ctx)
@@ -909,18 +1011,21 @@ function M.gate_tool(name, input, ctx, opts)
       if attempt then reports.refuse(attempt) end
       return false, "execution context changed"
     end
-    local body_binding = { session = binding.session, ctx = run_ctx or ctx, cancelled = binding.cancelled }
+    local body_binding = { session = binding.session, scope = scope, ctx = run_ctx or ctx, cancelled = binding.cancelled }
     return bound_call(body_binding, run, run_ctx, attempt)
   end, discard
 end
 
+function M.gate_tool(name, input, ctx, opts)
+  return prepare_tool(name, input, ctx, opts)
+end
+
 --- The after-stage of the pipeline: every guard sees (name, input, result,
 --- ok, ctx) in seq order; false blocks, a string replaces the result.
---- Returns result, ok.
-function M.after_guards(name, input, result, ok, ctx)
+function M.after_guards(name, input, result, ok, ctx, omit_failure)
   local block, replaced = run_guards("after", name, input, result, ok, ctx)
   if block then
-    if not ok then
+    if not ok and not omit_failure then
       local orig = tostring(result)
       if #orig > 200 then orig = require("straps.state").utf8_cut(orig, 200) end
       block = block .. " (tool had already failed: " .. orig .. ")"
@@ -932,13 +1037,18 @@ end
 
 local function call_tool(name, ...)
   local input, ctx = ...
-  local allowed, reason, run = M.gate_tool(name, input, ctx)
+  local allowed, reason, run = prepare_tool(name, input, ctx, nil, true)
   if not allowed then error(reason, 0) end
   local ok, raw = run(ctx)
   if not ok then error(raw, 0) end
   return raw
 end
 
+local function call_entry(entry, ...)
+  local caller = execution_bindings[current_co()]
+  if not (caller and caller.check) then return entry.fn(...) end
+  return bound_call({ session = caller.session, scope = caller.scope, ctx = caller.ctx, cancelled = caller.cancelled }, entry.fn, ...)
+end
 --- Call an entry, looking it up at call time. Errors clearly if missing.
 --- hook.guard.* is refused: guards run only inside the gate.
 function M.call(name, ...)
@@ -961,7 +1071,7 @@ function M.call(name, ...)
     local _, ctx = ...
     assert(require("straps.delegation").check_provider(ctx), "spawn: child provider route changed")
   end
-  return entry.fn(...)
+  return call_entry(entry, ...)
 end
 
 --- Like call, but returns nil if the entry does not exist (optional hooks).
@@ -1013,7 +1123,7 @@ end
 function M.call_hooks(name, ...)
   local results, errors = {}, {}
   for _, entry in ipairs(hook_entries_live(name)) do
-    local ok, ret = pcall(entry.fn, ...)
+    local ok, ret = pcall(call_entry, entry, ...)
     if ok then
       if ret ~= nil then
         results[#results + 1] = ret
@@ -1089,6 +1199,7 @@ function M.remove(name, opts)
     return had
   end
   local scope_buf = type(opts.scope) == "number" and opts.scope or active
+  if name == "tool.finish" and not resolve_in(scope_buf, name) then return false end
   -- Walk the active chain leaf-first; remove from the nearest scope holding it.
   local buf, hops = scope_buf, 0
   while buf and scopes[buf] and hops < 8 do
@@ -1140,6 +1251,7 @@ function M.clear_grants(bufnr, prefix)
   for k in pairs(set) do
     if k ~= "spawn:gated" and k:sub(1, #prefix) == prefix then
       removed[#removed + 1] = k
+      if checks[bufnr] and checks[bufnr].key == k then checks[bufnr] = nil end
       set[k] = nil
     end
   end
@@ -1159,6 +1271,26 @@ function M.tool_grant_key(name)
   local key = tostring(name) .. "@v" .. tostring(e.version)
   if e.scope ~= nil then key = key .. "@" .. tostring(e.scope) end
   return key
+end
+
+function M.grant_check(child, name)
+  assert(not executing_for_session(child), "a tool body cannot grant its own session")
+  local parent = scopes[child] and scopes[child].parent
+  assert(live_scope(child) and live_scope(parent) and child ~= parent, "check requires live child and parent scopes")
+  assert(type(name) == "string" and name ~= "", "check requires a tool name")
+  local full = "tool." .. name
+  local entry = resolve_in(parent, full)
+  assert(entry and entry.kind == "tool", "unknown check: " .. name)
+  local key = bound_call({ session = parent }, M.tool_grant_key, name)
+  M.grant(child, key)
+  local target = entry.scope and scopes[entry.scope].entries or entries
+  grant_versions[target] = grant_versions[target] or {}
+  grant_versions[target][full] = entry.version
+  checks[child] = { parent = parent, parent_scope = scopes[parent], child_scope = scopes[child], full = full, entry = entry, key = key }
+end
+
+function M.has_check(bufnr)
+  return checks[bufnr] ~= nil
 end
 
 --- A copy of the grant set for bufnr (key -> true); empty when none.

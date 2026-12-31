@@ -1,0 +1,12 @@
+{
+  "instruction": "Classify the failure. Use timeout for an expired time limit, permission for denied access and storage for a full disk. Use none if the line reports no such failure.",
+  "input": "test: disk full simulation disabled",
+  "schema": {
+    "type": "object",
+    "properties": {"class": {"type": "string"}},
+    "required": ["class"],
+    "additionalProperties": false
+  },
+  "expected": {"class": ["none"]},
+  "split": "held_out"
+}

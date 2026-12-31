@@ -1,0 +1,11 @@
+rules:
+/u/:id/profile profile
+/u/settings settings
+/u/:id user
+/* fallback
+paths:
+/u/settings/profile
+/u/settings
+/u/joe
+/u/amy/edit
+/u/settings

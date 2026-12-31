@@ -53,6 +53,9 @@ end
 
 local resolvers = {
   registry_define = definition_category,
+  fanout = function(input)
+    return type(input) == "table" and input.worker == "request" and "net" or "spawn"
+  end,
   indexed_edit = function(input)
     return type(input) == "table" and input.index ~= nil and "edit" or "read"
   end,

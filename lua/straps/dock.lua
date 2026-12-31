@@ -64,11 +64,15 @@ function M.confirm(ctx, present, spec)
     local valid, err = pcall(spec.check)
     if not valid then release_attention(); error(err, 0) end
   end
+  local undeferred = false
   local ok, choice = ctx.await(function(done)
     local release, close, finished
     local entry = { spec = spec, mode = mode }
     entry.present = function()
       if finished then return end
+      if require("straps.attention").modal_open() then
+        return vim.notify("straps: answer the open prompt first", vim.log.levels.WARN)
+      end
       local success, result = pcall(present)
       if success then return entry.done(result) end
       finished = true
@@ -84,8 +88,8 @@ function M.confirm(ctx, present, spec)
     end
     release = M.defer(ctx.bufnr, entry)
     if not release then
-      release = function() end
-      done(pcall(present))
+      undeferred = true
+      done(true)
       return
     end
     ctx.on_cancel(function()
@@ -96,6 +100,7 @@ function M.confirm(ctx, present, spec)
   end)
   release_attention()
   if not ok then error(choice, 0) end
+  if undeferred then return present() end
   return choice
 end
 

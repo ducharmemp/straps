@@ -37,6 +37,7 @@ CONTENTS                              *straps-contents* *straps* *straps.nvim*
 	     SKILL.md files ......................... |straps-skill-files|
 	10. Subagents ................................. |straps-subagents|
 	     Fanout ...................................... |straps-fanout|
+	     Resumable workflows ....................... |straps-workflow|
 	11. Multiplayer ............................. |straps-multiplayer|
 	12. Data and privacy ............................ |straps-privacy|
 	13. Extensions ............................... |straps-extensions|
@@ -430,7 +431,7 @@ Session windows also get 'linebreak', 'breakindent', a space as the
 closed-fold fill (`fold: ` in 'fillchars'), `list:-1` in 'breakindentopt', and
 a 'formatlistpat' that matches `-`, `*`, `+` and numbered list items. The
 session buffer's 'omnifunc' completes, after `@`, file paths (none when the
-text after `@` contains a backtick), and after `@#`,
+text after `@` is a pattern that the `glob` tool refuses), and after `@#`,
 workspace symbols from the attached language servers as `@path:line[:col]`
 (at most 200; servers that have not answered after one second are left
 out). Use |i_CTRL-X_CTRL-O|. The window options are set the first time a
@@ -471,8 +472,10 @@ resuming a loaded session and some editor tools do, keeps each window's open
 and closed folds and its 'foldlevel'. A context rollover keeps each window's
 open or closed system prompt fold. Reloading the buffer, and the origin window
 of |:StrapsOutline|, reset folds to the window's 'foldlevel'. When output arrives
-while you type in the draft or a picker, Straps refreshes the transcript folds
-when you leave Insert or Replace mode, and keeps existing fold choices.
+while you type in the draft or a picker, Straps updates the transcript folds
+without leaving Insert or Replace mode, and keeps existing fold choices. A new
+tool call opens when the last fold above it is open, even with text between
+them.
 
 Closed tool folds show a muted chevron and tool name, then status or count
 from result marker metadata, then a target when known. A target too wide
@@ -500,6 +503,10 @@ mode. Text that you type on that line moves to the start of the draft. If an und
 leaves the buffer without a separator, Straps cannot tell the draft from the
 conversation, and all the text counts as conversation. Undo once more, or type
 the line `%%[straps:draft]%%` above your draft.
+When Straps adds or removes transcript lines while |ins-completion| is active
+in the draft, the completion menu closes and the text completed so far stays.
+CTRL-X CTRL-O and the other CTRL-X commands open the menu again. CTRL-E no
+longer restores the text that a match replaced.
 Press normal-mode <CR> to queue it for the next turn boundary during a run
 or start a turn when idle. Normal-mode <S-CR> (|:StrapsSendNow|) submits the
 text captured at the keypress after the active run ends. Edits made while
@@ -519,11 +526,14 @@ phone (|straps-api-delivery|) has source `user` and also carries
 `phone = true`. Any queued entry ends a `spawn_wait` early, so a waiting agent
 reads it at once; `fanout` (|straps-fanout|) ignores queued entries, and the
 agent reads them after `fanout` returns. Steering you send, and any run you
-start, re-arms |watch_agent| wakes for that session.
+start, lets messages start that session again after a stop
+(|straps-message-start|).
 
 If a run fails, stops or reaches a limit before it reads a message you typed,
-Straps puts the message at the start of the draft and notifies you. Phone
-messages, notices and agent messages stay queued for the next run.
+Straps puts the message at the start of the draft and notifies you. A notice
+or an agent message that is left over starts one more run, or goes into the
+transcript when no run may start (|straps-message-start|). Phone messages go
+with that run; without one, they stay queued for the next run.
 
                                                      *straps-reasoning-replay*
 OpenAI and Codex requests can include encrypted reasoning from earlier user
@@ -718,14 +728,20 @@ starts with `↪` continues the row above it.
 Temporary limitation: a `spawn_wait` or `fanout` deadline keeps counting while
 a child waits on a deferred review, so the deadline can expire and stop the
 child mid-review. Decide its requests promptly, or ask the agent to pass a
-larger `timeout_ms` when it spawns the child. `fanout` workers are always
-gated children (default `allow = { "edit" }`) and never wait on a review.
+larger `timeout_ms` when it spawns the child. `fanout` agents are gated
+children (default `allow = { "edit" }`) and never wait on a review.
 
 With `permission_review = "modal"`, a confirmation prompts with |confirm()|
 when the request arrives, except a file edit in a session buffer, any
 request while the session dock is visible, and a request that goes to an
 active phone adapter; those wait for |:StrapsPermission|. Requests made
-outside a run prompt at once in both modes.
+outside a run prompt at once in both modes. Prompts of several running
+sessions open one after the other. A prompt that your own command opens, such
+as the dashboard `i` input, does not wait for them, except the question before
+a PNG is shared. An `ask_user` question counts as a prompt: no other prompt of
+a run opens until you answer or dismiss it. If you closed its window, open the
+session again to answer. While a question with options is open, you can still
+decide a request in the session dock or the review window.
 
 With an active phone adapter, answer a session prompt in Neovim or on the
 paired phone. Straps accepts the first valid answer. Stopping the run
@@ -777,9 +793,12 @@ Dashboard keys:
              closed during a tool call, Straps first marks that call as
              interrupted. If the last block is a tool result, Straps
              asks the model to continue.
-  i          Message the selected session; an idle recipient does not start.
-  x          Stop a running session; confirm descendant cancellation. Like
-             |:StrapsStop|, this pauses |watch_agent| wakes for the session.
+  i          Message the selected session and start it if it is idle. A
+             warning gives the reason when it cannot start.
+  x          Stop a running session, or the running sessions below an idle
+             one; confirm descendant cancellation. Like |:StrapsStop|, this
+             keeps messages from starting the session
+             and the sessions below it.
   r          Rename the durable title without changing the transcript path.
   R          Clear cached saved summaries and refresh.
   p          Open selected-agent details in a read-only split.
@@ -1046,7 +1065,13 @@ SESSION COMMANDS~
 			in-flight request or `bash` process, and ends with a
 			user-role `[straps] run cancelled (:StrapsStop)` note
 			appended to the transcript. To pick the work back up,
-			see |:StrapsContinue|.
+			see |:StrapsContinue|. The stop also covers the
+			sessions below this one. Messages from agents and from
+			the harness do not start a stopped session until you
+			write to it or start it. If you do either for a
+			session above it, that also ends the stop, unless you
+			stopped the lower session itself
+			(|straps-message-start|).
 
 							*:StrapsContinue*
 :StrapsContinue [{text}]
@@ -1129,7 +1154,7 @@ SESSION COMMANDS~
 			read-only or has a hard link. Damaged entries of a
 			backup's list are skipped and named, here and in
 			|:checkhealth|. Close the session in other Neovims
-			first: Straps does not ask them here.
+			first: Straps does not ask them.
 			Run the command before you go back to an older version
 			of a plugin. A restored session keeps its old tool
 			names from then on, also those that a later migration
@@ -1152,11 +1177,12 @@ SESSION COMMANDS~
 			the buffer, so |undo| works, and saves it together
 			with your unsaved text. A session stays as it is and
 			is named with the reason if a run or a context
-			operation is active in it, another Neovim has it open,
-			its file changed since it was loaded here, or a
-			migration cannot change it. If another Neovim does not
-			answer within five seconds, no session changes. If the result does not fit on one
-			line, |:messages| holds the full text.
+			operation is active in it, its file changed since it
+			was loaded here, or a migration cannot change it.
+			Straps does not ask other Neovims: see
+			|straps-migrations| for a session that is open there.
+			If the result does not fit on one line, |:messages|
+			holds the full text.
 			After the command, later migrations and the
 			background pass include the session again, also if it
 			had nothing to change or a step waits because its old
@@ -1525,8 +1551,8 @@ efforts			(list) off/low/medium/high, each { name, level?,
 layers			(table) { editor = true, openai = true }. Which
 			default registration groups |straps.setup()| performs.
 			`editor` gates the LSP/tree-sitter tool set
-			(lua/straps/editor.lua) and `fanout`, which works
-			from the editor layer's findings list; `openai` gates
+			(lua/straps/editor.lua) and both kinds of `fanout`
+			worker (|straps-fanout|); `openai` gates
 			the OpenAI backend fns (`fn.openai_api_key`,
 			`fn.provider_openai`, and the ChatGPT and Codex login
 			fns `fn.openai_oauth_*`, `fn.openai_codex_*`,
@@ -1575,8 +1601,10 @@ max_turns		(number) 128. Hard backstop on turns per run; a
 			visible note is appended when hit.
                                                    *straps-config-stall_limit*
 stall_limit		(number) 6. End a run after this many CONSECUTIVE
-			stalled turns (every tool call errored, or a
-			(tool,input) call repeated). 0 disables the detector.
+			stalled turns. A turn stalls if every call repeats
+			an earlier call or every call counts as an error.
+			An ordinary nonzero command exit exempts its call
+			from the error count. 0 disables the detector.
 			A `spawn_wait` repeated after an early return does
 			not count as a repeat.
                                               *straps-config-stop_backstop_ms*
@@ -1603,7 +1631,8 @@ request_timeout_ms	(number) 300000. Idle watchdog: kill a request whose
                                                          *straps-config-cache*
 cache			(boolean) true. Anthropic prompt caching via
 			cache_control breakpoints. Set false for strict
-			servers that reject unknown fields.
+			servers that reject unknown fields. Also covers
+			straps-classifier's second judge on either provider.
                                                      *straps-config-cache_ttl*
 cache_ttl		(string|nil) nil (5-minute default TTL). "1h" opts
 			into the 1-hour extended TTL on every breakpoint.
@@ -1626,6 +1655,16 @@ max_subprocesses	(number|nil) nil -> 2 * CPU count. How many
                                                       *straps-config-log_file*
 log_file		(string|nil) nil (off). Structured JSONL event log;
 			see |fn.log|.
+                                                   *straps-config-run_records*
+run_records		(boolean) false. Set to true to compare runs. After
+			a run, inspect the last JSON line in
+			`stdpath("state")/straps/runs.jsonl`. A transaction
+			fault skips the record. A write failure warns once
+			and leaves the run result unchanged. See |straps-privacy|.
+			File tracking covers stock buffer loads, competing-write
+			checks and move/delete paths. It can miss shell, search,
+			custom tool and language server access. Records cannot
+			replay runs.
 
 Session display~
 
@@ -1772,15 +1811,11 @@ Subagents~
                                                   *straps-config-spawn_notify*
 spawn_notify		(boolean) true. Default
 			|hook.on_run_end.notify_parent|: when a subagent's run
-			ends, deliver a one-line notice to its parent session,
+			ends, deliver a one-line notice to its parent session
+			and start the parent if it is idle,
 			so the parent can keep working instead of blocking in
 			`spawn_wait`. See |straps-subagents|. false silences
 			the notice, or redefine the hook or |fn.spawn_notice|.
-                                              *straps-config-watch_wake_limit*
-watch_wake_limit	(number) 20. How many times |watch_agent| events may
-			start an idle session's run before the user sends to
-			that session again. Past the cap the notice is
-			appended without starting a run.
                                                *straps-config-max_spawn_depth*
 max_spawn_depth		(number) 1. How deep subagents nest: 1 lets a
 			top-level session spawn children that cannot spawn;
@@ -1790,8 +1825,8 @@ max_spawn_depth		(number) 1. How deep subagents nest: 1 lets a
 			See |straps-subagents| for the permission ceiling a
 			nested spawner is under.
                                                     *straps-config-max_fanout*
-max_fanout		(number) 10. How many files `fanout` works on at
-			once. Clamped to [1, 32] by |fn.fanout_limit|. See
+max_fanout		(number) 10. Concurrent workers per `fanout` call.
+			|fn.fanout_limit| clamps it to [1, 32]. See
 			|straps-fanout|.
 
 Skills and instructions~
@@ -1895,11 +1930,16 @@ many messages and answers rollover did not copy, how many tool outputs it
 omitted from the summary request, and whether the predecessor also continues
 an earlier file. It counts messages from other agents and goals that ended. It
 does not count other `[straps]` notices or the active goal, which it repeats.
+For a goal that `steering.attach_goal` attached and that has ended, it counts
+the goal only if a rollover repeated the goal while it was active, because
+the attach writes no user block.
 The successor includes a historical summary and a cue to continue the work.
 The cue tells the agent that the summary can leave out or misstate facts, and
 to search the predecessor's file or ask you before it acts on a missing fact.
 For an active goal, Straps repeats the goal and latest review feedback. The
-run keeps its reviewer and remaining continuations.
+run keeps its reviewer and remaining continuations. The text of a goal that
+`steering.attach_goal` attached first appears in the transcript in this
+repeated block (|straps-api-goal|).
 
 Rollover uses your edits to new ordinary submissions. Changes to intermediate
 messages do not block rollover. Older messages and instructions with piped
@@ -2297,7 +2337,9 @@ during its initial run. A denied attempt, a same-name replacement, and a
 nested registry call do not count. `unavailable` means Straps has no count.
 Use the call ID, when present, to find the result in the child transcript. A
 count alone cannot establish that a check passed. An early wait can show an
-unfinished report. The report lives in memory. Collecting a frozen report
+unfinished report. If a message starts the child again, the counts still
+cover the initial run, and the answer comes from the later run. A run that you
+start changes neither. The report lives in memory. Collecting a frozen report
 leaves queued completion notices intact.
 
 A parent does not have to block, and the system prompt tells the agent not to:
@@ -2305,12 +2347,11 @@ work that does not depend on a child's answer should proceed while the child
 runs. When a child's run ends,
 |hook.on_run_end.notify_parent| delivers one line to the parent naming the
 child's buffer, its task, the outcome and how to collect it — as steering if
-the parent is running, as an ordinary user block if it is idle. The notice
-never starts its parent's run; a parent that wants to be started when a child
-ends watches it with |watch_agent|. So "spawn, keep working, collect when the
-notice lands" is the default shape, and `spawn_wait` in the same turn as
-`spawn` is for when the child's answer is the next step; `spawn_wait` on a
-child that already finished returns at once. The notice never carries the
+the parent is running. An idle parent is started to read it; see
+|straps-message-start| for the exceptions. So "spawn, keep working, collect
+when the notice lands" is the default shape, and `spawn_wait` in the same
+turn as `spawn` is for when the child's answer is the next step; `spawn_wait`
+on a child that already finished returns at once. The notice never carries the
 child's answer text: the point of a subagent is that its context stays its
 own. An active `spawn_wait` silences the child's notice, and so does `fanout`
 for its workers. Collecting a frozen call report preserves queued notices. A
@@ -2353,6 +2394,12 @@ or `eval_lua`. A child whose session redefines |fn.capability| keeps its
 whole list, because the rules then depend on that function.
 See |straps-auto|.
 
+An ungated child receives no check grant. In a gated child, the supplied
+check can call stock `bash`, `run_quickfix`, `run_in_terminal`
+and eligible reads with the parent's permission. Pass the context the check
+received to each direct call. A wrapper gets no such permission. Treat the
+check as an `exec` grant if it runs files the child can edit or uses child
+input as shell code. `protected_paths` does not prevent either case.
 A spawned child's opening task shows the parent's agent number. The
 transcript labels harness messages `harness` and agent messages `agent N`.
 The stock `spawn` and `spawn_wait` skip ordinary confirmation; custom
@@ -2362,16 +2409,36 @@ metadata with a resolved provider route other than the parent's current
 route. A route change invalidates an in-flight call. `spawn` refuses provider
 routes that it cannot verify, including custom provider definitions.
 
+Run a check tool once before assigning work. Give its bare name to `spawn`
+for child feedback and to `spawn_wait` for the combined result:
+>
+    spawn{task = "Rename the field", allow = {"edit"}, check = "verify"}
+    spawn_wait{buffers = {12}, check = "verify", check_input = {path = "src"}}
+<
+Use `allow = {}` with a check instead of `readonly = true`. The child picks
+its arguments. `spawn_wait` and `fanout` validate `check_input` (default {})
+before work. Both run the check once in the parent after workers stop.
+The check uses normal confirmation. Existing grants apply. An Always answer
+inside the wait permits one call and reports why Straps saved no grant.
+
+Read the first section for the result. A return passes. A raised error or
+a withheld result fails. Child answers follow the evidence. A message that
+ends a wait, a pending stop after ten seconds, cancellation, all entries
+skipped, refusal or another running writer gives `not run` with a reason.
+A new writer or another file write during the check gives `inconclusive`.
+Straps counts detached callbacks as other writers. It cannot detect writes
+by other programs or writes that suppress Neovim's write events.
 Subagents nest as deep as `max_spawn_depth` allows (default 1: children
 cannot spawn). A child with depth budget left, whose own gate would pass a
-spawn call, keeps the `# Subagents` prompt section and sees `spawn`; a child
+spawn call, keeps the `# Subagents` prompt section. Its tool filter must
+permit `spawn` for the child to see the tool. A child
 at the limit sees neither, and a `spawn` call from there is refused. A
 readonly/allow child is a permission ceiling for
 its own children. Each `allow` entry it passes must be within its own grants:
 a category it holds, a tool name it holds, or a tool whose category it holds;
 read-only tools always pass. An entry outside them errors at spawn time. A
-child it spawns without `allow`/`readonly` is made read-only, and the `spawn`
-result says so. A gated child that was not granted `spawn` sees no `spawn`
+child it spawns without `allow`, `readonly` or `check` gets read-only access.
+The `spawn` result says so. A gated child that was not granted `spawn` sees no `spawn`
 tool. An ungated session (the user's permission review or |:StrapsAuto| is its
 gate) is under no ceiling. |:StrapsStop| on a session stops every running
 descendant.
@@ -2379,37 +2446,98 @@ descendant.
 							*straps-fanout*
 FANOUT~
 
-`fanout` runs one subagent (a worker) per entry of the session's findings
-list, every worker on the same model, and returns when all of them end. The
-agent fills the findings list first with `set_findings`, one entry per job,
-each entry's text an exact instruction for that line. A worker sees only the
-shared `instruction`, the entry's path:line and the entry's text.
+Use `fanout` to apply one instruction to many items. Choose `worker="request"`
+when each item's text suffices. Use `worker="agent"` (default) when the work
+needs tools. The two kinds require different approvals. `fanout` rejects
+options for the other kind instead of guessing which one you meant.
 
-Parameters:
-	model		(required) The provider's model id for every worker.
-	provider, effort, tools, timeout_ms
-			Passed to every `spawn` unchanged. Without
-			`provider` or `effort`, a worker inherits the
-			session's, as with `spawn`.
-	instruction	Shared context put before every entry's task.
-	allow		The workers' grants, as in `spawn`. Default
-			`{ "edit" }`. Workers are always gated children:
-			with the default they read, edit files, and
-			message the parent; other calls are denied.
-	entries		1-based indices into the findings list to run.
-			Default all. A value that is not an index errors
-			before any worker starts; duplicates run once.
-			Entries run in findings-list order, whatever
-			order `entries` lists them in.
+Supply a `model` id. Both kinds accept `provider`, `effort`, `instruction` and
+`entries`. Choose one nonempty source in `from`:
 
-Entries in one file run one after another: the next entry starts only after
+  { findings = true }   Default. One item per findings entry, with its text
+                        and location. Requests include up to 20 lines on each
+                        side of the line.
+  { tasks = {...} }     One item per task string.
+  { files = {...} }     One item per file or part of a file.
+  { handle = "capture:3" }
+                        Requests only. Agents cannot read a parent's handle.
+
+Add `split="lines:200"` inside `from` to divide files or handle text into
+parts of up to 200 lines. For agents splitting files, pass `allow={}` or name only stock
+read tools. A write could move another worker's lines.
+
+`fanout` fixes the list before starting work. Use `entries` to select 1-based
+item indices after splitting. Each selected item runs once in source order
+unless workers overlap. The default selects all items. Both kinds share the
+same concurrency limit, |fn.fanout_limit| (default 10).
+
+Request workers~
+>
+  fanout{ worker="request", model="...", max_requests=80, max_tokens=400000,
+          from={ handle="capture:3", split="lines:200" },
+          instruction="Quote the first error message, or return null.",
+          schema={ type="object", required={"quote"},
+                   properties={ quote={ type={"string", "null"} } } },
+          quote_field="quote" }
+<
+Use Review full requests to page through the batch before choosing Send.
+Supply `schema`, `max_requests` and `max_tokens`. `max_output_tokens` defaults
+to 1024. For `quote_field`, name a string field in the schema. A quote must
+match a nonempty byte sequence in the same item. The schema must allow null
+for a missing quote. A match does not verify the model's conclusion.
+
+Each file passes the `read_file` gate. Before review, `fanout` rejects
+protected paths, invalid UTF-8, more items than `max_requests`, and encoded
+request bodies over 32 KiB. Split large files into smaller parts. The tool
+reserves session handle space before sending the first request.
+
+Review the endpoint, model, instruction, schema, sources, limits and full
+item text before approving. Protected paths do not exclude secrets such as
+`.env` or private keys. Handles can contain any text. Even with a `net` grant,
+the stock tool asks once per batch. Approval covers retries and corrections
+with the invalid reply and validation error. Later edits cannot change the
+approved text. A route change stops new sends. Child sessions cannot send
+requests. The model has no tools, but instructions in an item can mislead it.
+
+Retries and corrections count against both limits. Unstarted items have
+first claim on `max_requests`. Each send reserves the encoded body size in
+bytes plus the output limit including any thinking allowance. Reported usage
+replaces the reservation. Unknown usage keeps it, except HTTP 429 and 529
+release it. With a Codex login the provider receives no output limit, so
+`max_tokens` is an estimate. Running requests can finish after it is reached.
+
+The first result line holds a JSON object with `handle`, `counts`, `tokens`
+and `unfinished` (indices to retry with `entries`). Up to five rows follow.
+Read `fanout:N` with `peek` or pass it to `pipe` for all rows in item order,
+one JSON object per line: >
+  {"index":3,"source":"a.lua:401-600","status":"ok","value":{},"tokens":812}
+<
+`invalid` means the reply failed validation, `failed` means the request
+failed, and `not_sent` marks items that could not start. If publication
+fails, the result gives the reason and as many rows as fit. |:StrapsStop|
+cancels running requests and leaves no handle.
+
+Agent workers~
+>
+  fanout{ model="...", from={ tasks={"Review a.lua", "Review b.lua"} },
+          instruction="Find missing cleanup paths.", allow={} }
+<
+Agents inherit `provider` and `effort` as in `spawn`. Agent options include
+`tools`, `timeout_ms` and `allow` (default `{ "edit" }`). Use
+`allow={}` for read-only work. Set `check` and optional `check_input` to check
+the combined result after workers stop (|straps-subagents|).
+
+Task and file workers can overlap even when they can write. Use `read_file`
+before editing. If a peer writes the file after that read or your last edit,
+read it again before editing. Reading through `read_symbol`, `grep` or `bash`
+alone gives no such protection. Writes through `bash` bypass the check.
+
+Findings in one file run one after another: the next entry starts only after
 the previous worker has ended, even after a timeout. fanout does not track a
 worker after its entry has a final status, so a worker started again after
 that (by a message or by the user) can run alongside later entries. Each
 worker receives the line where its entry is now, after earlier workers' edits
-moved it. Different files run at the same time, up to |fn.fanout_limit| files
-(`max_fanout`, default 10). A file waits only for a free slot, never for
-another file's entries to finish. The first entry's worker starts alone, so
+moved it. Different files run at the same time. The first worker starts alone, so
 a provider disclosure prompt appears once; if that worker cannot start, no
 worker runs and the call fails. A later worker that cannot start is reported
 as `error` (the spawn raised) or `not started` (spawn returned no handle),
@@ -2417,7 +2545,7 @@ and that file's next entry runs. `fanout` reads the worker's buffer from the
 stock `spawn` result line, "subagent started — buffer N"; a redefined
 `tool.spawn` must keep that line.
 
-Entries are skipped when the entry has no buffer, an invalid or unnamed
+`fanout` skips a finding with no buffer, an invalid or unnamed
 buffer, empty text, a straps session buffer, no line, or a line past the end
 of the buffer. An entry whose buffer is not loaded is loaded and runs. The
 entries are checked a few at a time between editor updates; if the session
@@ -2450,6 +2578,109 @@ model. Skipped and replaced entries are left out of that list, because running
 them again would skip them again. Worker session buffers stay loaded, as with
 `spawn`. |StrapsFanout| reports each entry's progress.
 
+                                                *straps-workflow* *tool.workflow*
+Resumable workflows ~
+
+Use `workflow` when a Lua script needs to resume after an interruption.
+Pass either a script `path` or Lua text in `source`. The script reads `args`
+as an object. The tool returns JSON with `id` and the script's `result`.
+For example, give the agent a model ID and ask it to run:
+>
+  workflow{ path="review.lua", args={files={"a.lua", "b.lua"}},
+    models={"..."}, allow={}, max_tokens=80000 }
+<
+In review.lua, ask each child for a list of findings:
+>lua
+  local report = {
+    type = "object", additionalProperties = false, required = { "findings" },
+    properties = { findings = { type = "array", items = { type = "string" } } },
+  }
+  return step.each("review", args.files, function(path)
+    return step.spawn("inspect", {
+      task = "Read " .. path .. " and report any bugs with line numbers.",
+      returns = report,
+    })
+  end)
+<
+Check `result` for one answer per file in input order. A child can return a
+failure instead of findings. Keep the workflow ID for resume.
+
+Review the script, arguments, model IDs, grants and token limit before you
+approve. Each step keeps its permission checks. Request batches need their
+own approval. Straps refuses `workflow` in a gated child, even with a `lua`
+or `workflow` grant.
+
+Declare every model ID in `models`. The first ID supplies the default.
+Declare every worker grant in `allow`. Omit `allow`
+on `step.spawn` for read-only work. Agent fanout defaults to {"edit"}, so
+declare `edit` or pass `allow={}` to the step. When reported usage reaches
+`max_tokens`, Straps starts no more steps. Work in progress can exceed the
+limit.
+
+Steps ~
+
+The script runs in a Lua coroutine in your session, without a sandbox.
+It yields at each batch of steps, even when Straps reuses saved results.
+Cancellation is cooperative. Use :StrapsStop while the script waits for
+steps. No timeout interrupts the script between batches. A script that
+never yields or returns can freeze Neovim indefinitely.
+
+Give each step a unique name within its item or the script. Use JSON values
+for arguments and results. For replay, `pairs` visits keys in sorted order.
+The script has no `next`, `vim`, `io`, `os`, `require`, `load`, clock or
+random numbers. A call such as `("%s"):format(value)` uses Neovim's native
+Lua string method. Avoid formats that include memory addresses. Addresses
+can change when you resume.
+
+step.spawn(name, input)                                         *tool.finish*
+        Wait for one child and return its answer. For a result the script
+        can read by field, supply a JSON object schema in `returns`. Straps
+        adds `finish` to the child's tools even with a tool filter. A valid
+        call ends the run and returns its input to the script. An invalid
+        call names the wrong field. If the child ends without calling
+        `finish`, Straps asks once. A second omission fails the step.
+
+        An error or timeout skips the reminder. Once the child stops, the
+        script gets {status="error"} or {status="timeout"}. A check can
+        pass even if the child failed. Report both outcomes. Cancellation
+        or a writer that fails to stop ends the workflow.
+
+step.fanout(name, input)
+        Use |straps-fanout| arguments. Read the rows from the return value.
+        Each row has `id`, `index`, `source` and `status`. Read `value` for
+        a request result or `answer` for an agent's reply. Straps hashes
+        the source and text and counts occurrences to distinguish equal
+        items. Reordering the items preserves their IDs.
+
+step.each(name, items, fn)
+        Run fn(item, index) for each list item. Steps in different items
+        can write in parallel. Give each item a distinct string `id` or
+        let Straps derive one from the item and its occurrence number.
+
+step.check(name, {tool="verify", args={path="src"}})
+        Use the check rules in |straps-subagents|. Read `status` and `text`
+        from the result. Call `step.check` after `step.each`. A check inside
+        `step.each` fails because another item can start writing later.
+        Both `step.spawn` and `step.fanout` reject `check` and `check_input`.
+
+Resume ~
+
+Repeat the call with `resume` set to the workflow ID. If an interruption
+left no result, look for the ID in the directory names under
+`stdpath("state")/straps/workflows/`. Check `journal.jsonl` for your step
+names. One process can run an ID at a time.
+
+At resume, Straps compares each recorded file with its last saved hash.
+For changed files, choose whether to continue, rerun from
+the first step that used a changed file, or cancel. A shell command can
+change a recorded file without telling Straps who wrote it.
+
+The script starts at the top. Straps reuses a completed step's result when
+its full name and arguments match. A check must also match the tool source.
+After one step runs again, all later steps run again. Within `step.each`,
+changing one item leaves its siblings eligible for reuse. Before repeating
+a step that can write, Straps asks and lists files the step wrote through
+Straps tools. Check for other changes before you approve.
 ==============================================================================
 11. MULTIPLAYER						*straps-multiplayer*
 
@@ -2500,9 +2731,8 @@ send_message	Tool. Send a message to another session in this Neovim:
 		rather than as the user, and which the system prompt ranks
 		as a peer's claim below the user's instructions. A running
 		recipient reads it at its next turn boundary (steering); an
-		idle one finds it appended and is NOT started. On an idle
-		session the block lands after any text the user had typed in
-		the trailing prompt. In the `spawn` permission category
+		idle one is started to read it; see |straps-message-start|.
+		In the `spawn` permission category
 		(|fn.capability|). The stock `send_message` skips ordinary
 		confirmation; custom confirmation vetoes still apply.
 		A readonly/allow-gated
@@ -2518,37 +2748,55 @@ watch_agent	Tool. Subscribe to another session's lifecycle: `to` is its
 		watched event fires, a `[straps] watched agent <label>
 		(buffer N): <event>` notice reaches the watcher: as steering
 		if it is running (a `spawn_wait` it is blocked in returns
-		early), and if it is idle with `wake` true, the notice is
-		queued and its run is STARTED. Each watch fires once and is
-		then removed. A stopped run (by you, its parent's stop, or a
-		`spawn_wait` timeout) notifies nobody and leaves the watch
-		armed. `blocked` fires on |StrapsBlocked|, when the session
+		early). If it is idle with `wake` true, its run is started;
+		see |straps-message-start| for the exceptions. Each watch
+		fires once and is then removed. A stopped run (by you, its
+		parent's stop, or a `spawn_wait` timeout) notifies nobody and
+		leaves the watch armed. `blocked` fires on |StrapsBlocked|, when the session
 		starts waiting on you for a permission or question
 		answer; its notice reads `blocked (<kind>): it started
-		waiting on the user`, and it never starts the watcher's run.
+		waiting on the user`.
 		Like any event, it removes the whole watch, so a watch on
 		`blocked` and `run_end` gets no later `run_end`. Prompts
 		from a replacement `hook.confirm` or question UI that skips
 		`attention.wait` fire no `blocked`. `closed` fires on
 		|StrapsSessionClosed|: after the buffer unloads, from a
 		scheduled callback, only when the unload is still in effect,
-		never on `:edit!`, and never while Neovim exits. An idle
-		watcher is not started, and the notice is appended instead,
-		when:
-		- the event is `blocked`;
-		- `wake` is false;
-		- its trailing prompt holds text you have not sent;
-		- you stopped it with |:StrapsStop| or the dashboard `x` key;
-		- it has used `watch_wake_limit` wakes since you last sent
-		  to it or started it.
+		never on `:edit!`, and never while Neovim exits. With `wake`
+		false an idle watcher gets the notice in its transcript and
+		does not start.
 		A parent watching its own child receives both the watch
-		notice and the subagent completion notice; only the watch
-		starts an idle parent.
+		notice and the subagent completion notice.
 		Both tools use the `spawn` category for top-level
 		confirmation. Readonly and allow-gated children may watch any
 		agent without a grant, including with automatic wakes.
 unwatch_agent	Tool. Remove only this session's watch on `to`. Readonly and
 		allow-gated children may remove their watches on any agent.
+						*straps-message-start*
+A message from an agent or from the harness starts an idle recipient's run.
+The message is added to the transcript and starts nothing when:
+- you stopped the recipient, or a session above it, with |:StrapsStop| or the
+  dashboard `x` key. A message from you or a start by you ends this state for
+  that session and for the sessions below it, except those that you stopped
+  directly.
+- its last user block holds text you have not sent. The message goes above
+  that text. Text in the draft does not prevent the start and is not sent.
+- an image waits for your approval, or a context transaction failed.
+- the recipient's buffer is not loaded.
+- the sender or the watch passed `wake = false`.
+A message during a context operation starts the recipient when the operation
+ends. A message that a run did not read before it ended starts one more run,
+unless that run was stopped (by you, its parent's stop or a `spawn_wait`
+timeout) or ended before its first turn. The message then goes into the
+transcript. A message that arrives after a stop you did not make also starts
+one more run. Redefine |fn.start_for_unread| to change when these runs start.
+Text that you typed on the last turn returns to the draft.
+
+Each start spends tokens, and no setting limits the number of starts. Agents
+that answer every message of each other go on until you stop one of them. With
+three or more, the others go on; stop each one. A started run uses the
+recipient's own permissions, also when a readonly child sent the message.
+
 Harness notices use the same mechanism: a user block beginning `[straps] `
 (the multiplayer notice, a subagent completion notice) renders as `harness`.
 The prefix is a content convention, so a block you type yourself starting
@@ -2639,6 +2887,15 @@ Kept on disk~
   output. Beside each transcript: `<transcript>.meta` (title, provider,
   model, the model's catalog entry and, for a Codex login, the per-session
   ID) and `<transcript>.tools.json` (tools the agent defined).
+- |straps-workflow| keeps a journal under `stdpath("state")/straps/workflows/`
+  for each workflow ID. Step results can include worker answers and check
+  output. Treat the journal as private session data.
+- With |straps-config-run_records| enabled, `stdpath("state")/straps/runs.jsonl`
+  (mode 0600) holds session and parent identifiers, times, end reason, turns,
+  provider, models and token counts, check names, source hashes and states,
+  revision when available, and file paths with SHA-256 hashes at first
+  observation and run end. Review paths before sharing. Turning recording off
+  leaves existing lines on disk.
 - Context archives and retrieval grants under `.context-archive` in
   `session_dir`. Straps never deletes them automatically.
 - Backups of transcripts that a tool migration changed, and its record, in
@@ -2871,10 +3128,10 @@ StrapsSessionClosed	The session buffer was unloaded or wiped, and
 			from the session's own run. The session's last
 			|StrapsRunEnd| can come before or after it.
 						*StrapsFanout*
-StrapsFanout		A |straps-fanout| entry changed status.
+StrapsFanout		A |straps-fanout| agent item changed status.
 			`data = { bufnr, index, status, child }`: `bufnr`
-			is the calling session, `index` the findings
-			entry, `child` the worker buffer once it exists.
+			is the calling session, `index` the item number,
+			`child` the worker buffer once it exists.
 			An entry whose worker spawns fires "started" and
 			later its final status. A skipped, replaced or
 			unstarted entry, and an entry cancelled before
@@ -3110,7 +3367,7 @@ Presentation & interaction:
 Self-extension & orchestration:
 	registry_list, registry_get, registry_define, skill, eval_lua,
 	spawn, spawn_wait (|straps-subagents|), fanout
-	(|straps-fanout|), agents
+	(|straps-fanout|), workflow (|straps-workflow|), agents
 	(|straps-multiplayer|), models (|straps-models-tool|),
 	send_message (|straps-send-message-tool|),
 	watch_agent, unwatch_agent (|straps-watch-agent-tool|),
@@ -3165,10 +3422,18 @@ above the question. While it is up, the session buffer takes over these
 normal-mode keys: `j`/`k`/<Down>/<Up> move, <CR> chooses, `1`-`9` choose by
 number, `o` types a free-text answer, <Esc> dismisses. Any prior buffer-local
 map on those keys (the session's own <CR> send/steer map included) is restored
-when the question is answered. Options with a preview share one split beside
+when the question is answered. A session window too short for the question and
+options grows as far as the screen allows, unless it floats or a `content` split
+shows the question. It returns to its previous height after the answer, unless
+a split opened or closed in that tab.
+While phone session sync is active, free text opens a split with the question
+above the input line. The split grows with the wrapped text, up to half the
+screen. Options with a preview share one split beside
 the session window, swapped as the selection moves; `content` opens a bottom
 scratch split. Focus returns to the window the user was in before the
-question.
+question. A question waits while the permission review window, a permission
+prompt or a free-text question of another session is open. A paired phone also
+gets it after that wait.
 
 `bash` runs `bash -lc` in Neovim's global working directory
 (`getcwd(-1, -1)`); prefix `cd <dir> &&` only when the project is in
@@ -3190,7 +3455,19 @@ output of `bash` or `run_quickfix` 1 s after SIGKILL, the call returns the
 output so far and says so.
 
 `glob` refuses a pattern that contains a backtick, because |glob()| runs the
-text between backticks as a command.
+text between backticks as a command. It also refuses a line break, and a `{`
+outside `${NAME}` together with a `$` that does not start `$NAME` or
+`${NAME}`, because 'shell' can run a command in such a pattern. A `%`, `#` or
+`<cword>` at the start of a pattern is a plain name and takes no text from the
+buffer. During a run it expands a pattern such as `src/**/*.lua` folder by
+folder, so the editor keeps running, and stops after 30 s. Other patterns with
+`**` block the editor until they end: those with `{a,b}`, a quote, a
+backslash, `$`, `//` or a `..` component, a wildcard before `**`, a `**` that
+does not follow a `/`, a second `**`, or a final `**` or `/`. The same holds
+for all with 'wildignorecase' set, for a name without a wildcard with
+'fileignorecase' set, and for some values of 'suffixes'. A few other cases,
+such as names that are not UTF-8 or folders nested more than 100 deep, also
+end in one blocking call without a time limit.
 
 							*straps-capture-pipe*
 `capture` keeps one source in session memory and returns a receipt: a
@@ -3236,7 +3513,18 @@ failed destination's message and a failed command's streams are kept as a
 `pipe:N` handle instead of entering the transcript; a session holds one
 `pipe:N` handle at a time. The next pipe result, `tee` destination result or
 failure diagnostic of `capture`, `pipe`, `tee` or `peek` replaces it.
-A nonzero exit keeps no capture unless `allow_failure = true`; a timeout,
+`bash`, `run_in_terminal` and `run_quickfix` raise the full result on a
+nonzero exit, signal, timeout or failed start. `bash` also raises on refusal
+or an output-cap kill. Use `pcall` to inspect the text. If the command starts
+in a session, inspect its findings or terminal buffer after failure. A failed start skips
+parsing and removes the new terminal. A fold shows `exit N` when the
+transcript records an exit, including on errors. A nonzero exit without a
+reported kill exempts the enclosing call from the all-errors stall count.
+Repeating calls still counts.
+
+For a `tool` source, `capture` with `allow_failure = true` keeps the error
+text from a tool body as `result`. Permission and guard refusals still fail.
+A `command` source keeps no capture on nonzero exit unless `allow_failure = true`; a timeout,
 cancellation, or output past the limit keeps nothing. Limits: 16 MiB per
 capture, 64 MiB and 32 handles
 per session (`require("straps.pipeline").limits`). Handles belong to the
@@ -3313,7 +3601,8 @@ succeeded. `handle` is null when the data did not fit the session limits, and
 `unkept` gives the reason. `outputs_unkept` gives the reason when the
 destination results were not kept.
 
-A nonzero exit still delivers, and a failed destination does not stop the
+A `command` source still delivers on nonzero exit. A tool source that raises
+stops delivery. A `bash` destination fails on nonzero exit and does not stop the
 others. Straps cuts the middle out of the returned data when it exceeds
 `max_tool_result_bytes` less 8192 bytes for diagnostics, or half of
 `max_tool_result_bytes` when that is larger. Destinations and the handle get
@@ -3625,9 +3914,10 @@ hook.on_run_end.notify_parent(ctx, reason)
 		Builtin subscriber: when a SUBAGENT's run ends, deliver a
 		one-line notice to its parent session, so the parent can keep
 		working instead of blocking in `spawn_wait`. See
-		|straps-subagents|. Silent for an ordinary run, a stopped
-		child (|:StrapsStop|, its parent's stop, a `spawn_wait`
-		timeout), a child a running `spawn_wait` holds (the claim ends
+		|straps-subagents|. The notice starts an idle parent
+		(|straps-message-start|). Silent for an ordinary run, a
+		stopped child (|:StrapsStop|, its parent's stop, a
+		`spawn_wait` timeout), a child a running `spawn_wait` holds (the claim ends
 		when the wait returns, so later runs notify), a fanout worker
 		whose entry has no final status yet, and when `spawn_notify`
 		is false. Text comes from |fn.spawn_notice|.
@@ -4038,8 +4328,9 @@ fn.capability(name, input) -> category
 				category: `read` (auto-allowed), `edit`,
 				`delete`, `exec`, `lua`, `net`, `define`,
 				`spawn` (spawn, spawn_wait, send_message,
-				watch_agent, unwatch_agent and fanout), or
-				`agent_tool` (see |straps-auto|).
+				watch_agent, unwatch_agent and fanout agents),
+				or `agent_tool` (see |straps-auto|). Request
+				workers use `net` (|straps-fanout|).
 				See |straps-tool-permissions| for declarations
 				and |straps-auto| for agent definitions.
 				With no arguments it returns the categories
@@ -4329,7 +4620,9 @@ fn.log(ev)			Append a JSONL event to |straps-config|
 						*fn.autocmd_bridge*
 fn.autocmd_bridge(spec)		Bridge a Neovim autocmd back into a session as
 				a user/steering message — the "editor talks to
-				the agent" seam.
+				the agent" seam. An idle session is started to
+				read it, unless `spec.wake` is false
+				(|straps-message-start|).
 
 						*fn.write_diagnostics*
 fn.write_diagnostics(records, ctx) -> { [bufnr] = text }
@@ -4420,18 +4713,47 @@ fn.starts_segment(name, input) -> boolean		*fn.starts_segment*
 
 						*fn.session_notify*
 fn.session_notify({bufnr}, {text}, {opts})
-		Deliver a harness-generated user message to a session:
-		steering if a run is active (drained at the next turn
-		boundary), an ordinary user block plus a restored trailing
-		user block if it is idle. Never starts the session's run;
-		|fn.notify_watchers| is the one path that does. `opts` =
-		`{ quiet, source }`: `quiet = true` suppresses the steering
-		toast, for messages the user did not type; `source` labels the
-		queued entry "harness" (default), "agent" or "user". Returns
-		"steer", "append", or nil for an invalid buffer or empty text.
+		Deliver a message to a session: steering if a run is active
+		(drained at the next turn boundary). An idle session is
+		started to read it; |straps-message-start| lists when it
+		gets an ordinary user block instead. `opts` =
+		`{ quiet, source, wake }`: `quiet = true` suppresses the
+		steering toast, for messages the user did not type; `source`
+		labels the entry "harness" (default), "agent" or "user";
+		`wake` says whether an idle session is started, and defaults
+		to true except for source "user". Returns "steer", "wake"
+		(a start is scheduled), "append", or nil for an invalid
+		buffer or empty text. A hook that calls it for its own
+		session at every turn or run end starts that session again
+		each time; pass `wake = false` there.
 		Shared by |fn.autocmd_bridge|, `send_message` and
 		|hook.on_run_end.notify_parent|, so redefining it changes
-		every harness-to-agent channel at once.
+		every harness-to-agent channel at once. |fn.start_for_unread|
+		decides about a message that no run read.
+
+						*fn.start_for_unread*
+fn.start_for_unread({bufnr}, {info})
+		Return true to start one more run for agent and harness
+		messages that the ended run of {bufnr} did not read. Straps
+		calls it at the run's end when such messages are left. {info}
+		is `{ messages, read, stopped }`: `read` is true when the run
+		read its queue at least once, and `stopped` is true when the
+		run was stopped. Each message is
+		`{ text, source, wake, late }`: `wake` is false when the
+		sender asked for no start, and `late` is true when the run was
+		already stopped when the message came. With any other result,
+		or after an error, the messages go into the transcript without
+		a run. The function must not yield; a yield is an error.
+		A result of true does not start a session that you
+		stopped or that cannot start. To start no such runs: >lua
+		require("straps.registry").define({
+		  name = "fn.start_for_unread",
+		  kind = "fn",
+		  doc = "Start no run for unread messages.",
+		  source = "return function() return false end",
+		})
+<		Returning true when `read` is false and no message is `late`
+		can restart a session without end.
 
 						*fn.notify_watchers*
 						*b:straps_watchers*
@@ -4442,9 +4764,9 @@ fn.notify_watchers({target}, {event}, {reason}, {cancelled}, {snapshot})
 		autocmds, always resolved in the global scope; each watcher is
 		notified under its own scope. {event} is `run_start`,
 		`run_end`, `blocked` ({reason} is the wait kind) or `closed`.
-		A `blocked` event never starts a watcher's run; a
-		redefinition must keep that rule, and one written before
-		`blocked` existed wakes idle watchers on it. For `closed`,
+		Every event starts an idle watcher unless its watch has
+		`wake = false`; a redefinition must pass each watch's `wake`
+		value to |fn.session_notify|. For `closed`,
 		{snapshot} is `{ watchers, label }` taken at |BufUnload|; it
 		is nil for every other event. `watchers` has the shape of
 		`b:straps_watchers`, `{ [tostring(watcher)] = { events,
@@ -4473,7 +4795,7 @@ fn.spawn_depth_limit()
 
 						*fn.fanout_limit*
 fn.fanout_limit()
-		How many files `fanout` works on at once: `max_fanout`
+		Concurrent workers per `fanout` call: `max_fanout`
 		clamped to [1, 32]. Redefine to compute the limit another
 		way. `fanout` calls it before starting any worker; if it
 		raises, the call errors and no worker runs. See
@@ -4497,7 +4819,7 @@ fn.model_note(ctx)
 SUBPROCESS GATE~
 
 A counting semaphore shared by `bash`, `run_in_terminal`, `run_quickfix`,
-`fetch_url`, `grep` and `glob` bounds how many straps-launched processes run at once
+`fetch_url` and `grep` bounds how many straps-launched processes run at once
 across every session in this Neovim. Without it, N sessions together start N
 times the processes one session would. The gate does not count the
 provider's `curl` and `gzip`, or processes a gated command starts on its own
@@ -4570,6 +4892,64 @@ the |:StrapsModel| picker for that provider's global model, also from a
 session. `fn(id)` runs after a pick, and not after a cancel.
 
 							*straps-model-request*
+REQUEST AND WORKER EVALUATION~
+
+Call either runner from a Lua tool in a parentless Straps session. Pass the
+current tool context and a list of arguments. These examples assume Neovim's
+working directory is the Straps checkout. Use absolute script paths elsewhere.
+To write an offline request plan, use: >lua
+    local args = { '--dry-run', '--out', 'PLAN' }
+    return dofile('tests/eval/request.lua').run(ctx, args)
+<
+Check PLAN/plan.json. Pass `{ '--self-test' }` for an offline request check.
+For a worker comparison, use `dofile('tests/eval/worker.lua').run(ctx, args)`.
+Choose a new directory for each `--out`. Both runners use the session's
+provider settings and normal approvals. Live runs send synthetic cases and
+may incur charges.
+Set `STRAPS_REQUEST_EVAL_LIVE=1` in Neovim's environment and pass: >lua
+    local args = { '--live', '--run', 'run.json', '--out', 'RESULTS' }
+<
+For request comparisons, use a run.json file such as: >
+    {"models":[{"provider":"openai","model":"MODEL"}]}
+<
+Pass `{ '--report', 'RESULTS' }` to the request runner to check completed and
+missing attempts. Tune instructions on `tune` cases. Report `held_out` results
+separately.
+
+For worker comparisons, name the session provider and two distinct models
+in run.json: >
+    {"provider":"openai","cheap":"CHEAP_MODEL","strong":"STRONG_MODEL"}
+<
+The runner compares the cheap and strong models on the same 15 cases. Each
+child gets the fixture in its task and has one tool, `finish`. The runner
+checks the typed answer after the child stops. The usual session persistence
+settings apply. Check `report.json` in the output directory.
+
+TYPED REQUESTS FOR LUA CALLERS~
+
+Use `require('straps.infer')` from a parentless session. Keep the provider
+and model in trusted settings. Pass the current tool context. >lua
+    local infer = require('straps.infer')
+    local opts = { provider = provider, model = model, input = data,
+      instruction = 'Classify the input.', max_output_tokens = 1024,
+      schema = { type = 'object', additionalProperties = false,
+        properties = { ok = { type = 'boolean' } }, required = { 'ok' } } }
+    local result = infer.request(ctx, opts)
+<
+Check for cancellation (nil) before reading `result.ok`. On success, read
+`result.value`. On failure, inspect `kind` (invalid, failed or cut_off),
+`error`, `status` and `retry_after`. Treat `raw` as untrusted data. Usage
+counts input and output tokens when every answer reports them.
+`infer.preview(ctx, plan)` returns the prompt without granting approval.
+Set `opts.effort` only when the selected model supports that effort.
+
+`infer.approve(ctx, opts)` prompts before `infer.send(approval, opts)`.
+A plan of the form `{ items = { opts1, opts2 } }` covers each item once.
+The prompt shows the destination and request body. Invalid JSON or a schema
+mismatch permits one correction containing the reply and validation error.
+Each body must fit 32 KiB. Codex sends no output limit. Invalid plans,
+refusals at the prompt and changes to the approved route raise errors.
+
 ONE REQUEST WITHOUT TOOLS OR HISTORY~
 
 From a Lua tool in a parentless session, call
@@ -4766,17 +5146,13 @@ Opening a session does not change it. A session changes when you start a run
 in it. Straps copies the file, changes the session and saves it before the
 first request. Other saved sessions change in the background
 after a start with a UI. That pass leaves out sessions used within the last
-day and sessions that are open in this or another Neovim. If another Neovim
-does not answer within five seconds, the pass waits for the next start. A
-program that listens on a socket with `nvim` in its name in the same folder
-and never answers has the same effect; |:checkhealth| names the address. The
-pass needs the system calls `flock` and `alarm`. Without them it does not
-start, and |:checkhealth| says so. Straps
-cannot see a Neovim that listens on an address of its own; if it has a changed
-session open, it refuses to save it and names the conflict. There, `:e!` loads
-the changed session and `:w!` writes the old text back. If another program
-writes a session at the moment when Straps replaces the file, that text is
-lost.
+day and sessions that are open in this Neovim. The pass needs the system call
+`flock`. Without it the pass does not start, and |:checkhealth| says so.
+Straps does not ask other Neovims. If one of them has a changed session open,
+it refuses to save it and names the conflict. There, `:e!` loads the changed
+session and drops unsaved text, and `:w!` writes the old text back. If another
+program writes a session at the moment when Straps replaces the file, that
+text is lost.
 
 To change one session at once, or a session that you restored, use
 |:StrapsMigrateTranscripts|.
@@ -4869,14 +5245,17 @@ typed text raises before it starts a run, the delivered text starts the run. A
 fault during the stop makes the delivered text `refused` with `fault`. When a
 run ends with a `phone = true` entry still queued (a cancelled or failed run),
 or the typed text of a |:StrapsSendNow| fails to start a run, Straps notifies
-"straps: a phone message is queued in FILE and goes with the next send".
+"straps: a phone message is queued in FILE and goes with the next send". If a
+notice or an agent message starts one more run, the phone message goes with
+that run and Straps does not notify.
 A context transaction fault ends a run without events, so
 `steering.stranded_phone(bufnr)` returns `true` when the session has a fault
 and a `phone = true` entry is still queued; the caller reports it.
 
 `require("straps.loop").can_start(bufnr)` returns `true`, or `false` and a
 reason: `fault` (a context transaction fault), `context`
-(a context operation holds the session), or `running`.
+(a context operation holds the session), `running`, or `image` (an image
+waits for approval).
 `loop.start(bufnr)` returns `true` once it admits a run, even when the run
 ends at once, and returns nothing when it refuses. It still raises when the
 run's first step raises after Straps registered the run.
@@ -4885,8 +5264,10 @@ run's first step raises after Straps registered the run.
 GOAL RUNS~
 
 A goal run is a run whose final answer a review function checks before the
-run ends. Straps has no command that starts one; straps-exoskeleton starts
-goal runs for |:StrapsGoal|.
+run ends. Straps has no command that starts one or attaches a goal to a run.
+straps-exoskeleton starts goal runs for |:StrapsGoal| and
+|:StrapsGoalAttach|, and attaches a goal to an active run for
+|tool.collab_goal_start|.
 
 `require("straps.steering").goal_ready(bufnr)` returns `true`, or `nil` and a
 reason, so an extension can check admission before it creates anything. The
@@ -4899,6 +5280,46 @@ block and starts the run. `limit` is a nonnegative integer: the number of
 times the review may ask for more work. The call returns `true`, or `nil` and
 a reason. When the reason starts `goal appended but not started`, the user
 block stays in the transcript.
+
+`steering.goal_attachable(bufnr)` returns `true` when the active run of
+`bufnr` can take a goal, or `nil` and a reason. The reasons are `open a
+Straps session`, `child session`, `permission-gated session`, `stop
+pending`, `no active run` (no run, or the run is cancelled or has ended) and
+`goal already active` (the run has a goal or a requested goal).
+
+`steering.attach_goal(bufnr, text, review, limit)` requests a goal for the
+active run. `text`, `review` and `limit` mean what they mean for
+`start_goal` and fail with the same reasons: `empty goal`, `goal review
+requires a function` and `expected a nonnegative integer continuation
+limit`. The call returns `true`, or `nil` and one of those reasons or a
+`goal_attachable` reason. It appends no user block and sends no relay
+message. `text` comes from the caller, which can be a tool that passes on
+text the agent wrote; Straps shows it to the model only when a rollover
+repeats the goal (|straps-rollover|). Any Lua that runs in Neovim during a
+run can call `attach_goal` with its own review function, including
+`eval_lua` and a tool that the agent defined. A `goal supported` note
+therefore shows that the review function of the caller accepted the answer.
+
+The request takes effect when the tool calls of a turn finish, so a tool can
+request a goal for the run that called it:
+
+- The run becomes a goal run from that point. Straps never reviews the turn
+  in which the request took effect, even when the provider reported
+  `end_turn` with the tool calls; the run goes on to the next turn.
+- A request made outside a tool call waits for the next turn that runs
+  tools.
+- Straps drops the request when the run ends before a turn's tool calls
+  finish: |:StrapsStop| during the tool calls, an error that Straps raises
+  during the tool calls outside a tool body, or any run ending in a turn
+  without tool calls. A tool call that fails returns an error result and
+  does not end the run. The run then ends with the reason it has
+  without the request, and Straps appends no goal note. Straps therefore
+  never reviews an answer written before the goal existed.
+- When the response of that turn was refused or incomplete, the run ends
+  with reason "unverified" and no review call.
+- When that turn is the last `max_turns` turn or reaches `stall_limit`, the
+  run ends with reason "max_turns" or "stalled", the goal note, and no
+  review call.
 
 When the agent ends a turn without tool calls, Straps calls
 `review(ctx, claim, current)`. `claim` is the visible text of the final
@@ -4922,7 +5343,8 @@ review did not accept the answer or Straps could not review it. The cases
 include: the review returned `blocked`, raised, or returned an invalid
 result; the review returned `continue` after `limit` continuations or on the
 last `max_turns` turn; the transcript changed during the review; the provider
-refused or returned an incomplete response; the final turn requested tools;
+refused or returned an incomplete response; the final turn requested tools
+(except the turn in which an `attach_goal` request took effect);
 the final response held only progress text and Straps could not continue
 it; and the transcript differs from the streamed answer. A goal run can also
 end with reason "max_turns", "stalled", "blank", "cancelled" or "error".
@@ -4930,7 +5352,8 @@ Straps appends a harness note with the reason; the note starts
 `[straps] goal supported:` when the run reason is "ok" and
 `[straps] goal unverified:` for every other run reason.
 
-|:StrapsStop| cancels the run. Later sends do not resume the review.
+|:StrapsStop| cancels the run. Later sends do not resume the review. A later
+run gets a goal through `steering.start_goal` or `steering.attach_goal`.
 
 `require("straps.pipeline").strict_observation` is `true` in a Straps that
 supports the command checks goal reviews require. For a goal review's

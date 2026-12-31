@@ -1,0 +1,12 @@
+{
+  "instruction": "Does the grep hit answer the question? Use relevant if the line gives the answer. Otherwise use not relevant.",
+  "input": "Which environment variable selects the theme?\nstart.sh:14:theme=${APP_THEME:-gray}",
+  "schema": {
+    "type": "object",
+    "properties": {"relevance": {"type": "string"}},
+    "required": ["relevance"],
+    "additionalProperties": false
+  },
+  "expected": {"relevance": ["relevant"]},
+  "split": "held_out"
+}

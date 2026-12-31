@@ -117,6 +117,7 @@ end
 function M.bind(child, record)
   if not record then return end
   records[child] = record
+  record.child = child
   local function discard()
     record.status, record.run, record.blocks, record.answer = "unavailable", nil, nil, nil
     record.rows, record.names = {}, {}
@@ -146,6 +147,12 @@ end
 
 function M.start(child, run, record)
   if vim.b[child].straps_parent or record then answer_after_transcript(child) end
+  local bound = records[child]
+  if bound and run.source == "user" then
+    vim.b[child].straps_spawn_claimed = nil
+  elseif bound and bound.finished_ctx then
+    bound.later = { run = run }
+  end
   if not record or records[child] ~= record or record.status ~= "unavailable" then return end
   record.run, record.status = run, "unfinished"
   record.blocks = setmetatable({}, { __mode = "k" })
@@ -155,9 +162,30 @@ function M.active(record)
   return record ~= nil and record.status == "unfinished"
 end
 
+function M.later(record)
+  return record and record.later or nil
+end
+
+function M.outcome_of(record)
+  local from = M.later(record) or record
+  return from.reason, from.stopped
+end
+
+function M.end_run(record, run, reason, stopped)
+  local ended = record.later
+  if ended and ended.run == run then
+    ended.reason, ended.stopped, ended.ended, ended.answer = reason, stopped, true, M.answer(record.child)
+  elseif M.matches(record, run.ctx) then
+    record.reason, record.stopped = reason, stopped
+  end
+end
+
 function M.can_stop(parent, child, run)
   local record = records[child]
-  return not record or (record.parent == parent and M.active(record) and record.run == run)
+  if not record then return true end
+  if record.parent ~= parent then return false end
+  local later = M.later(record)
+  return (M.active(record) and record.run == run) or (later ~= nil and later.run == run)
 end
 
 function M.attempt(child, run, block)

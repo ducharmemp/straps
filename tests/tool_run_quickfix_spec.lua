@@ -90,10 +90,11 @@ end)
 
 it("captures diagnostics on stderr too", function()
   vim.fn.setqflist({}, "f")
-  local out = run({
+  local ok, out = pcall(run, {
     command = ("printf '%%s\\n' '%s:3:2: from stderr' 1>&2; exit 1"):format(fa),
     errorformat = EFM,
   })
+  assert.is_false(ok)
   local qf = vim.fn.getqflist()
   assert(#qf == 1, "expected 1 entry from stderr, got " .. #qf .. " — " .. out)
   assert(qf[1].lnum == 3, "stderr entry position wrong")
@@ -135,8 +136,10 @@ end)
 
 it("reports the signal that killed the command, and only the timeout for a timed-out run", function()
   vim.fn.setqflist({}, "f")
-  local signal = run({ command = "kill -USR1 $$", errorformat = EFM, open = false })
-  local timeout = run({ command = "sleep 5", errorformat = EFM, open = false, timeout_ms = 300 })
+  local signal_ok, signal = pcall(run, { command = "kill -USR1 $$", errorformat = EFM, open = false })
+  local timeout_ok, timeout = pcall(run, { command = "sleep 5", errorformat = EFM, open = false, timeout_ms = 300 })
+  assert.is_false(signal_ok)
+  assert.is_false(timeout_ok)
   local clean = run({ command = "true", errorformat = EFM, open = false })
   assert(signal:find("^exit code: 0 %(killed by signal 10%)\n"), signal)
   assert(timeout:find("^exit code: 0 %(killed: exceeded timeout of 300 ms%)\n"), timeout)

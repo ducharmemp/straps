@@ -16,7 +16,7 @@ local sessions = scratch .. "/sessions"
 vim.fn.mkdir(sessions, "p")
 sessions = uv.fs_realpath(sessions)
 assert(vim.startswith(vim.fn.stdpath("data"), scratch), "the tests must not touch the real data folder")
-assert(vim.startswith(vim.fn.stdpath("run"), scratch), "the tests must not ask other Neovims")
+assert(vim.startswith(vim.fn.stdpath("run"), scratch), "the tests must use their own run folder")
 
 local straps = require("straps")
 straps.setup({ session_dir = sessions })
@@ -752,45 +752,49 @@ describe("the pass over saved sessions", function()
     assert(#notes == 1 and has(notes[1], "in 1 saved session; 0 sessions"), vim.inspect(notes))
   end)
 
-  it("keeps the counts when Neovim quits during the question to other Neovims", function()
-    put("r.straps", session({}))
+  it("keeps the counts when Neovim quits between two files", function()
+    for i = 1, 2 do put(i .. ".straps", session({})) end
     local folder = vim.fn.stdpath("data") .. "/straps/migrations"
     vim.fn.mkdir(folder, "p")
     vim.fn.writefile({ '{"unreported": {"changed": 7, "failed": 0, "kept": 0}}' }, folder .. "/record.json")
-    local one, answer = fresh(STEP), nil
-    one.ask_peers = function(done) answer = done end
+    local one = fresh(STEP)
     vim.api.nvim_list_uis = function() return { {} } end
     one.run()
     vim.api.nvim_list_uis = uis
     vim.api.nvim_exec_autocmds("VimLeavePre", { group = "straps_migration_pass" })
-    answer(nil, "no answer")
-    assert.are.equal(7, vim.json.decode(get(folder .. "/record.json")).unreported.changed)
+    vim.wait(100)
+    assert.are.equal(8, vim.json.decode(get(folder .. "/record.json")).unreported.changed)
     assert.are.same({}, notes)
   end)
 
+  local function pass_with_gap(action)
+    vim.api.nvim_list_uis = function() return { {} } end
+    migrations.run()
+    assert(migrations.running(), "the pass has no gap between two files")
+    action()
+    assert(vim.wait(5000, function() return not migrations.running() end, 5), "the pass did not end")
+    vim.api.nvim_list_uis = uis
+  end
+
+  local function waiting_file(paths, text)
+    for _, path in ipairs(paths) do if get(path) == text then return path end end
+  end
+
   it("says nothing about a session that is deleted during the pass", function()
-    local path = put("r.straps", session({}))
-    local ask = migrations.ask_peers
-    migrations.ask_peers = function(done)
-      os.remove(path)
-      done({})
-    end
-    pass()
-    migrations.ask_peers = ask
-    assert.are.same({}, notes)
+    local text = session({})
+    local paths = { put("q.straps", text), put("r.straps", text) }
+    pass_with_gap(function() os.remove(waiting_file(paths, text)) end)
+    assert(#notes == 1 and has(notes[1], "in 1 saved session; 0 sessions"), vim.inspect(notes))
     assert.are.same({}, migrations.status().named)
   end)
 
   it("ends after an error that belongs to no file", function()
     local text = session({})
     for i = 1, 3 do put(i .. ".straps", text) end
-    local list, ask = vim.api.nvim_list_bufs, migrations.ask_peers
-    migrations.ask_peers = function(done)
-      vim.api.nvim_list_bufs = function() error("no list") end
-      done({})
-    end
+    local list = vim.api.nvim_list_bufs
+    vim.api.nvim_list_bufs = function() error("no list") end
     pass()
-    vim.api.nvim_list_bufs, migrations.ask_peers = list, ask
+    vim.api.nvim_list_bufs = list
     for i = 1, 3 do assert.are.equal(text, get(sessions .. "/" .. i .. ".straps")) end
     assert(#notes == 1 and has(notes[1], "the migration stopped: no list"), vim.inspect(notes))
   end)
@@ -814,7 +818,7 @@ describe("the pass over saved sessions", function()
     assert(has(get(folder .. "/r.straps"), "org_read"))
   end)
 
-  it("does not start on a system without the calls for the lock and the time limit, and health says so", function()
+  it("does not start on a system without the call for the lock, and health says so", function()
     local text = session({})
     local path, ffi = put("r.straps", text), package.loaded.ffi
     local function missing(_, name) error("missing symbol: " .. name) end
@@ -824,7 +828,7 @@ describe("the pass over saved sessions", function()
     package.loaded.ffi = ffi
     assert.are.equal(text, get(path))
     assert.are.same({}, notes)
-    assert(has(report, "this system cannot ask other Neovims safely: missing symbol: flock"), report)
+    assert(has(report, "this system cannot lock the migration folder: missing symbol: flock"), report)
   end)
 
   it("reads a finished file again only after it changed", function()
@@ -848,11 +852,6 @@ describe("the pass over saved sessions", function()
     assert.are.equal(text, get(recent))
     assert.are.equal(text, get(open))
     assert(uv.fs_unlink(open))
-    local ask = migrations.ask_peers
-    migrations.ask_peers = function() error("a pass without old files asks other Neovims") end
-    pass()
-    migrations.ask_peers = ask
-    assert.are.equal(nil, migrations.status().waiting)
     vim.cmd.enew()
   end)
 
@@ -907,15 +906,12 @@ describe("the pass over saved sessions", function()
   end)
 
   it("runs again when a run is asked for during the pass", function()
-    put("r.straps", session({}))
-    local path, ask = sessions .. "/later.straps", migrations.ask_peers
-    migrations.ask_peers = function(done)
-      migrations.ask_peers = ask
-      put("later.straps", session({}))
-      migrations.run()
-      done({})
-    end
+    for i = 1, 2 do put(i .. ".straps", session({})) end
+    local path = sessions .. "/later.straps"
     vim.api.nvim_list_uis = function() return { {} } end
+    migrations.run()
+    assert(migrations.running())
+    put("later.straps", session({}))
     migrations.run()
     local done = vim.wait(5000, function() return has(get(path), '"name":"org_read"') and not migrations.running() end, 10)
     vim.api.nvim_list_uis = uis
@@ -1089,15 +1085,13 @@ describe("the pass over saved sessions", function()
   end)
 
   it("leaves a file that is saved after the list was made", function()
-    local path = put("a.straps", session({}))
-    local ask = migrations.ask_peers
-    migrations.ask_peers = function(done)
-      put("a.straps", session({}), 5)
-      done({})
-    end
-    pass()
-    migrations.ask_peers = ask
-    assert.are.equal(session({}), get(path))
+    local text, path = session({}), nil
+    local paths = { put("a.straps", text), put("b.straps", text) }
+    pass_with_gap(function()
+      path = waiting_file(paths, text)
+      put(vim.fs.basename(path), text, 5)
+    end)
+    assert.are.equal(text, get(path))
     local time = os.time
     os.time = function(...) return time(...) + (... and 0 or 2 * 86400) end
     pass()
@@ -1167,161 +1161,9 @@ describe("the pass over saved sessions", function()
 end)
 
 describe("another Neovim", function()
-  local peer, address
-  before_each(function()
-    reset()
-    address = scratch .. "/run/nvim.peer"
-    peer = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "--listen", address })
-    assert(vim.wait(5000, function() return uv.fs_stat(address) ~= nil end, 10), "the other Neovim did not start")
-  end)
-  after_each(function()
-    peer:kill(9)
-    peer:wait()
-    os.remove(address)
-  end)
+  before_each(reset)
 
-  local function tell(expression)
-    return vim.system({ vim.v.progpath, "--server", address, "--remote-expr", expression }, { text = true }):wait(5000)
-  end
-
-  it("keeps the sessions that it has open", function()
-    local text = session({})
-    local open, other = put("p.straps", text), put("q.straps", text)
-    tell(("execute('edit %s')"):format(open))
-    pass()
-    assert.are.equal(text, get(open))
-    assert(has(get(other), "org_read"))
-  end)
-
-  it("keeps the session that it has open when a command names it, and lets go of it after that", function()
-    local text = session({})
-    local path = put("p.straps", text)
-    vim.cmd("runtime plugin/straps.lua")
-    local function migrate()
-      notes = {}
-      vim.cmd("StrapsMigrateTranscripts p.straps")
-      assert(vim.wait(9000, function() return #notes > 0 end, 5), "no message")
-      return notes[1]
-    end
-    tell(("execute('edit %s')"):format(path))
-    assert.are.equal("straps: p.straps was not migrated: another Neovim has it open", migrate())
-    assert.are.equal(text, get(path))
-    tell("execute('bwipeout')")
-    assert.are.equal("straps: p.straps has new tool names", migrate())
-  end)
-
-  it("keeps a session whose buffer it unloaded during a run", function()
-    local text = session({})
-    local path = put("p.straps", text)
-    tell(("execute('badd %s')"):format(path))
-    pass()
-    assert(has(get(path), "org_read"), "a listed session that is not loaded and has no run is kept")
-    put("p.straps", text)
-    tell([[execute("lua package.loaded['straps.loop'] = { running_sessions = function() return { vim.fn.bufnr('p.straps') } end }")]])
-    pass()
-    assert.are.equal(text, get(path))
-  end)
-
-  it("keeps a session that it has open through a symbolic link", function()
-    local text = session({})
-    local path, link = put("p.straps", text), scratch .. "/other-name.straps"
-    os.remove(link)
-    assert(uv.fs_symlink(path, link))
-    local names, system = vim.mpack.encode({ link }), vim.system
-    vim.system = function(command, opts, done)
-      return system({ "printf", "%s", "ok " .. vim.base64.encode(names) }, opts, done)
-    end
-    pass()
-    vim.system = system
-    assert.are.equal(text, get(path))
-  end)
-
-  local function ask_child(before, limit)
-    local script = scratch .. "/child.lua"
-    vim.fn.writefile({ before or "", ("dofile(%q)"):format(root .. "/lua/straps/migration_peers.lua") }, script)
-    local command = { vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n", "-l", script }
-    return vim.system(command, { text = true }):wait(limit or 5000)
-  end
-
-  local function names_of(result)
-    return vim.mpack.decode(vim.base64.decode(assert(result.stdout:match("^ok (%S+)$"), vim.inspect(result))))
-  end
-
-  it("does not meet the child of another question", function()
-    local answers = {}
-    for i = 1, 6 do migrations.ask_peers(function(open, problem) answers[#answers + 1] = open and "ok" or i .. ": " .. problem end) end
-    assert(vim.wait(9000, function() return #answers == 6 end, 5), "no answer")
-    assert.are.same({ "ok", "ok", "ok", "ok", "ok", "ok" }, answers)
-  end)
-
-  it("is asked also when the name of a temporary file is too long for a socket", function()
-    local tempname, result = vim.fn.tempname, nil
-    vim.fn.tempname = function() return scratch .. "/" .. ("x"):rep(150) end
-    migrations.ask_peers(function(open, problem) result = open or problem end)
-    vim.fn.tempname = tempname
-    assert(vim.wait(9000, function() return result ~= nil end, 5))
-    assert.are.same({}, result)
-  end)
-
-  it("names only loaded sessions to the child", function()
-    local open, listed = put("p.straps", session({})), put("q.straps", session({}))
-    vim.fn.writefile({ "secret" }, scratch .. "/letter.txt")
-    tell(("execute('edit %s | badd %s | split %s')"):format(open, listed, scratch .. "/letter.txt"))
-    assert.are.same({ open }, names_of(ask_child()))
-  end)
-
-  it("is found among sockets of other programs, which are not asked", function()
-    local other = assert(uv.new_pipe())
-    local asked = 0
-    assert(other:bind(scratch .. "/run/bus"))
-    other:listen(8, function() asked = asked + 1 end)
-    local result = ask_child(nil, 4000)
-    other:close()
-    os.remove(scratch .. "/run/bus")
-    assert.are.same({}, names_of(result))
-    assert.are.equal(0, asked)
-  end)
-
-  it("that ends while the child looks for it does not count", function()
-    local gone = scratch .. "/run/nvim.gone"
-    assert.are.same({}, names_of(ask_child(("vim.fs.find = function() return { %q } end"):format(gone))))
-  end)
-
-  it("is not asked by a child that cannot limit its time", function()
-    local result = ask_child("package.loaded.ffi = { cdef = function() error('no such call') end }")
-    assert(result.stdout:find("^no the system call alarm is missing: .*no such call"), vim.inspect(result))
-    assert.are.equal("", result.stderr)
-  end)
-
-  it("that is stopped does not keep the child alive after this one has quit", function()
-    tell("1")
-    uv.kill(peer.pid, "sigstop")
-    local started = uv.hrtime()
-    local result = ask_child(nil, 9000)
-    uv.kill(peer.pid, "sigcont")
-    assert(result.signal == 14, vim.inspect(result))
-    assert((uv.hrtime() - started) / 1e9 < 8)
-  end)
-
-  it("cannot hold up the pass through a child that does not end", function()
-    local text = session({})
-    local path, system, child = put("s.straps", text), vim.system, nil
-    vim.system = function(_, opts, done)
-      child = { pid = system({ "sh", "-c", "trap '' TERM; echo 'asking /run/nvim.7' >&2; kill -STOP $$" }, opts, done).pid }
-      function child:kill(signal) self.signal = signal end
-      return child
-    end
-    pass()
-    vim.system = system
-    uv.kill(child.pid, "sigkill")
-    assert.are.equal(9, child.signal)
-    assert.are.equal("/run/nvim.7: no answer", migrations.status().waiting)
-    assert.are.equal(text, get(path))
-    pass()
-    assert(has(get(path), "org_read"), "the lock is still held")
-  end)
-
-  it("that is not listed does not write the old text back over a change of the same size", function()
+  it("that has the session open does not write the old text back over a change of the same size", function()
     local text = session({ system = "Hi.", calls = { { "same_old", "{}" } } })
     local path = put("u.straps", text)
     local elsewhere = vim.fn.tempname()
@@ -1347,93 +1189,72 @@ describe("another Neovim", function()
     assert(type(problem) == "string" and has(problem, "changed in another process"), tostring(problem))
     assert.are.equal(changed, get(path))
   end)
+end)
 
-  it("that does not answer stops the pass without blocking this one", function()
-    local text = session({})
-    local path = put("s.straps", text)
-    vim.system({ vim.v.progpath, "--server", address, "--remote-expr", "luaeval('vim.uv.sleep(20000)')" })
-    vim.wait(300)
-    local longest, last = 0, uv.hrtime()
-    local timer = uv.new_timer()
-    timer:start(0, 10, function()
-      longest, last = math.max(longest, uv.hrtime() - last), uv.hrtime()
-    end)
+describe("a pass that fails", function()
+  before_each(reset)
+
+  local function run_once()
     vim.api.nvim_list_uis = function() return { {} } end
-    migrations.run()
-    assert(vim.wait(9000, function() return not migrations.running() end, 10), "the pass did not end")
+    local result = { pcall(migrations.run) }
+    vim.wait(5000, function() return not migrations.running() end, 5)
     vim.api.nvim_list_uis = uis
-    timer:close()
-    assert(longest < 5e8, "blocked for " .. longest / 1e6 .. " ms")
-    assert.are.equal(text, get(path))
-    assert.are.equal(address .. ": no answer", migrations.status().waiting)
-    assert.are.same({}, migrations.backups())
-  end)
+    return result
+  end
 
-  it("is not asked when it is this one", function()
-    local path = put("t.straps", session({}))
-    vim.system({ vim.v.progpath, "--server", address, "--remote-expr", "luaeval('vim.uv.sleep(20000)')" })
-    vim.wait(300)
-    local list = vim.fn.serverlist
-    vim.fn.serverlist = function() return { address } end
+  it("frees the lock and says why when the sessions cannot be listed", function()
+    local path = put("v.straps", session({}))
+    local glob = vim.fn.glob
+    vim.fn.glob = function() error("no folder") end
     pass()
-    vim.fn.serverlist = list
-    assert(has(get(path), "org_read"), tostring(migrations.status().waiting))
-  end)
-
-  it("that answers with an error stops the pass", function()
-    local text = session({})
-    local path = put("s.straps", text)
-    vim.fn.writefile(vim.split(([[
-      local server = vim.uv.new_pipe()
-      server:bind(%q)
-      server:listen(8, function()
-        local client = vim.uv.new_pipe()
-        server:accept(client)
-        client:read_start(function(_, data)
-          if data then client:write(vim.mpack.encode({ 1, vim.mpack.decode(data)[2], { 0, "broken" }, vim.NIL })) end
-        end)
-      end)
-      vim.wait(20000)
-    ]]):format(scratch .. "/run/nvim.broken"), "\n"), scratch .. "/broken.lua")
-    local job = vim.fn.jobstart({ vim.v.progpath, "--headless", "-u", "NONE", "-l", scratch .. "/broken.lua" })
-    assert(vim.wait(5000, function() return uv.fs_stat(scratch .. "/run/nvim.broken") ~= nil end, 10))
+    vim.fn.glob = glob
+    assert(#notes == 1 and has(notes[1], "the migration stopped: no folder"), vim.inspect(notes))
     pass()
-    vim.fn.jobstop(job)
-    os.remove(scratch .. "/run/nvim.broken")
-    assert.are.equal(text, get(path))
-    local waiting = tostring(migrations.status().waiting)
-    assert(has(waiting, "nvim.broken: ") and has(waiting, ": broken"), waiting)
-    pass()
-    assert.are.equal(nil, migrations.status().waiting)
     assert(has(get(path), "org_read"))
   end)
 
-  it("whose session has a name that is not UTF-8 keeps it", function()
-    local text = session({})
-    local path = put("caf\233.straps", text)
-    tell([[execute("edit " .. fnameescape(glob("]] .. sessions .. [[/caf*.straps")))]])
+  it("frees the lock when the message about an error of the pass fails", function()
+    local path, notify, list = put("v.straps", session({})), vim.notify, vim.api.nvim_list_bufs
+    vim.notify = function() error("no notification") end
+    vim.api.nvim_list_bufs = function() error("no list") end
+    run_once()
+    vim.notify, vim.api.nvim_list_bufs = notify, list
+    assert.is_false(migrations.running())
     pass()
-    assert.are.equal(text, get(path))
-    assert.are.equal(nil, migrations.status().waiting)
+    assert(has(get(path), "org_read"))
   end)
 
-  it("that has ended and left its socket does not stop the pass", function()
-    local path = put("g.straps", session({}))
-    peer:kill(9)
-    peer:wait()
-    assert(uv.fs_stat(address), "the socket is gone")
-    pass()
-    assert(has(get(path), "org_read"), tostring(migrations.status().waiting))
+  it("frees the lock when a notification fails during a migration on request", function()
+    local path, notify = put("v.straps", session({})), vim.notify
+    local folder = vim.fn.stdpath("data") .. "/straps/migrations"
+    vim.fn.mkdir(folder, "p")
+    vim.fn.writefile({ "damaged" }, folder .. "/record.json")
+    vim.notify = function() error("no notification") end
+    local results
+    local ok, problem = pcall(migrations.migrate, { { path = path } }, function(found) results = found end)
+    vim.notify = notify
+    assert(ok, problem)
+    assert.is_true(results[1].is_changed)
+    migrations.migrate({ { path = path } }, function(found, reason)
+      assert.is_nil(reason)
+      results = found
+    end)
+    assert.is_nil(results[1].reason)
   end)
 
-  it("cannot be asked: the pass ends and frees the lock", function()
-    local path = put("v.straps", session({}))
-    local system = vim.system
-    vim.system = function() error("ENOENT: no such file or directory (cmd): 'nvim'") end
+  it("frees the lock when a notification fails", function()
+    local path, notify = put("v.straps", session({})), vim.notify
+    local folder = vim.fn.stdpath("data") .. "/straps/migrations"
+    vim.fn.mkdir(folder, "p")
+    vim.fn.writefile({ "damaged" }, folder .. "/record.json")
+    vim.notify = function() error("no notification") end
+    local ran = run_once()
+    vim.notify = notify
+    assert(ran[1] or has(tostring(ran[2]), "no notification"), ran[2])
+    vim.fn.delete(folder .. "/record.json")
+    put("w.straps", session({}))
     pass()
-    vim.system = system
-    assert(has(tostring(migrations.status().waiting), "ENOENT"), migrations.status().waiting)
-    pass()
+    assert(has(get(sessions .. "/w.straps"), "org_read"), "the lock is still held")
     assert(has(get(path), "org_read"))
   end)
 end)
@@ -1742,10 +1563,6 @@ describe("restoring", function()
     local path = put("1.straps", text)
     put("2.straps", (session({}):gsub("go on", "go \255 on")))
     pass()
-    local record = vim.fn.stdpath("data") .. "/straps/migrations/record.json"
-    local data = vim.json.decode(get(record))
-    data.waiting = "/run/nvim.9: no answer"
-    vim.fn.writefile({ vim.json.encode(data) }, record)
     registry.define({ name = "tool.collab_edit", kind = "tool", doc = "old", capability = "read", input_schema = { type = "object" },
       source = "return function() return '' end" })
     vim.fn.mkdir(vim.fn.stdpath("config") .. "/straps", "p")
@@ -1767,7 +1584,7 @@ describe("restoring", function()
     registry.remove("skill.notebooks")
     for _, part in ipairs({ "registered: test/notebooks-1", "names collab_read", "1 backup of changed sessions, 2.0 MB",
       project .. "/.straps.lua names collab_edit", "3.straps.tools.json names collab_read", "skill.notebooks names collab_read",
-      "not every other Neovim answered: /run/nvim.9: no answer", "the tool collab_edit is still defined",
+      "the tool collab_edit is still defined",
       "2.straps keeps old tool names: it holds bytes that are not UTF-8" }) do
       assert(has(report, part), report)
     end
@@ -1870,41 +1687,29 @@ describe("migrating a session on request", function()
     assert(has(shown(buf), '"name":"org_read"') and not vim.bo[buf].modified and has(get(path), "org_read"), shown(buf))
   end)
 
-  it("refuses while a run is active, also one that starts during the question to other Neovims", function()
+  it("refuses while a run is active", function()
     local text = session({})
     local path = restored("1.straps", text)
-    local buf, can_start, ask = open(path), loop.can_start, migrations.ask_peers
+    local buf, can_start = open(path), loop.can_start
     for state_name, part in pairs({ running = "a run is active", context = "a context operation is active",
       fault = "a context transaction requires reconciliation" }) do
-      for _, is_early in ipairs({ true, false }) do
-        local is_active, is_asked = is_early, false
-        loop.can_start = function(one)
-          if one == buf and is_active then return false, state_name end
-          return can_start(one)
-        end
-        migrations.ask_peers = function(done)
-          is_active, is_asked = true, true
-          done({})
-        end
-        local ok, message = pcall(migrate)
-        loop.can_start, migrations.ask_peers = can_start, ask
-        assert(ok and has(message, "1.straps was not migrated: " .. part), message)
-        assert(is_asked ~= is_early, "the other Neovims were asked at the wrong time")
-        assert(get(path) == text and has(shown(buf), '"name":"collab_read"') and marks(path), get(path))
+      loop.can_start = function(one)
+        if one == buf then return false, state_name end
+        return can_start(one)
       end
+      local ok, message = pcall(migrate)
+      loop.can_start = can_start
+      assert(ok and has(message, "1.straps was not migrated: " .. part), message)
+      assert(get(path) == text and has(shown(buf), '"name":"collab_read"') and marks(path), get(path))
     end
   end)
 
-  it("follows the buffer to the name that :saveas gives it during the question to other Neovims", function()
+  it("follows the buffer to the name that :saveas gave it", function()
     local text = session({})
-    local path, ask = restored("1.straps", text), migrations.ask_peers
+    local path = restored("1.straps", text)
     local buf, moved = open(path), sessions .. "/moved.straps"
-    migrations.ask_peers = function(done)
-      vim.cmd("silent saveas " .. vim.fn.fnameescape(moved))
-      done({})
-    end
+    vim.cmd("silent saveas " .. vim.fn.fnameescape(moved))
     local ok, message = pcall(migrate)
-    migrations.ask_peers = ask
     assert(ok and has(message, "moved.straps has new tool names"), message)
     assert(get(path) == text and marks(path) and has(get(moved), '"name":"org_read"') and has(shown(buf), "org_read"))
     assert.are.equal(moved, migrations.backups()[1].entries[1].path)
@@ -2049,19 +1854,6 @@ describe("migrating a session on request", function()
     assert.are.equal("straps: new tool names in 1 of 2 restored sessions. See :messages", migrate("!"))
     assert(has(vim.fn.execute("messages"), "in 1 of 2 restored sessions\n1.straps was not migrated: it is read-only"))
     assert(get(one) == text and marks(one) and has(get(two), "org_read") and marks(two) == nil)
-  end)
-
-  it("leaves a session that another Neovim has open, and all when one does not answer", function()
-    local text, ask = session({}), migrations.ask_peers
-    local path = restored("1.straps", text)
-    local replies = { ["another Neovim has it open"] = { { [path] = true } }, ["/run/nvim.9: no answer"] = { nil, "/run/nvim.9: no answer" } }
-    for reason, reply in pairs(replies) do
-      migrations.ask_peers = function(done) done(reply[1], reply[2]) end
-      local ok, message = pcall(migrate, " 1.straps")
-      migrations.ask_peers = ask
-      assert(ok and has(message, reason), message)
-      assert(get(path) == text and marks(path), reason)
-    end
   end)
 
   it("does nothing while the pass runs or another process holds the lock", function()

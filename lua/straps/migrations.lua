@@ -9,12 +9,10 @@ local NOTE_HEAD = "[straps] Some tools were renamed after this conversation bega
   .. "Call the new names, with the parameters in their present definitions."
 local NOTE_LINE = "- `%s` is now `%s`."
 local DAY = 24 * 60 * 60
-local PEER_TIMEOUT = 5000
 local FILE_GAP = 5
-local SYSTEM_CALLS = "int flock(int fd, int operation); unsigned int alarm(unsigned int seconds);"
+local SYSTEM_CALLS = "int flock(int fd, int operation);"
 local SPARE_BYTES = 64 * 1024 * 1024
 local FILES_PER_RECORD = 200
-local SOCKET_NAME_BYTES = 100
 local BUSY = "sessions are being changed at the moment. Try again later"
 
 local steps = {}
@@ -469,7 +467,6 @@ local function read_record()
       if is_valid(value) then record[name][path] = value else record.damaged[#record.damaged + 1] = vim.fs.basename(tostring(path)) end
     end
   end
-  record.waiting = is_whole and type(data.waiting) == "string" and data.waiting or nil
   local counts = is_whole and data.unreported or nil
   if is_counts(counts) then record.unreported = counts elseif counts ~= nil then record.damaged[#record.damaged + 1] = "unreported" end
   return record
@@ -482,26 +479,26 @@ local function name_damage(record)
 end
 
 local function write_record(record)
-  local filled = { version = 1, waiting = record.waiting, unreported = record.unreported }
+  local filled = { version = 1, unreported = record.unreported }
   for _, name in ipairs({ "files", "restored", "named" }) do
     filled[name] = next(record[name]) and record[name] or vim.empty_dict()
   end
   replace(base() .. "/record.json", vim.json.encode(filled), { mode = 384 })
 end
 
-local function system_calls()
+local function flock_call()
   local ffi = require("ffi")
   ffi.cdef(SYSTEM_CALLS)
-  return ffi.C.flock, ffi.C.alarm
+  return ffi.C.flock
 end
 
 local function missing_call()
-  local ok, err = pcall(system_calls)
+  local ok, err = pcall(flock_call)
   return not ok and reason_of(err) or nil
 end
 
 local function lock()
-  local flock = system_calls()
+  local flock = flock_call()
   vim.fn.mkdir(base(), "p", 448)
   local fd = assert(uv.fs_open(base() .. "/lock", "a", 384))
   if flock(fd, 6) == 0 then return fd end
@@ -713,44 +710,6 @@ function M.check(bufnr)
   if is_changed and kept > 0 then warn_once(path, kept_text(kept)) end
 end
 
-local function peer_command()
-  local script = debug.getinfo(1, "S").source:sub(2):gsub("migrations%.lua$", "migration_peers.lua")
-  local command = { vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n" }
-  local address = vim.fn.tempname()
-  if #address <= SOCKET_NAME_BYTES then vim.list_extend(command, { "--listen", address }) end
-  return vim.list_extend(vim.list_extend(command, { "-l", script }), vim.fn.serverlist())
-end
-
-local function answer_of(result)
-  local encoded = (result.stdout or ""):match("^ok (%S+)$")
-  if result.code == 0 and encoded then
-    local held = {}
-    for _, name in ipairs(vim.mpack.decode(vim.base64.decode(encoded))) do held[uv.fs_realpath(name) or name] = true end
-    return held
-  end
-  return nil, (result.stdout or ""):match("^no (.+)$")
-end
-
-function M.ask_peers(done)
-  local asked, is_settled = "", false
-  local function settle(held, problem)
-    if is_settled then return end
-    is_settled = true
-    local last = asked:match(".*asking ([^\n]+)\n")
-    done(held, problem or last and last .. ": no answer" or "the question to other Neovims failed")
-  end
-  local function note_asked(_, data) asked = asked .. (data or "") end
-  local child = vim.system(peer_command(), { stderr = note_asked }, vim.schedule_wrap(function(result)
-    local ok, held, problem = pcall(answer_of, result)
-    settle(ok and held or nil, ok and problem or not ok and tostring(held) or nil)
-  end))
-  vim.defer_fn(function()
-    if is_settled then return end
-    child:kill(9)
-    settle()
-  end, PEER_TIMEOUT)
-end
-
 local function open_here()
   local out = {}
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -845,19 +804,19 @@ local function handle(path)
   pass.record.named[path] = reason
 end
 
-local function next_file(held)
+local function next_file()
   if pass.is_quitting then return end
   local path = table.remove(pass.files)
   if not path then return finish() end
   local ok, err = pcall(function()
-    if not held[path] and not open_here()[path] then handle(path) end
+    if not open_here()[path] then handle(path) end
     if #pass.files > 0 and #pass.files % FILES_PER_RECORD == 0 then write_progress() end
   end)
   if not ok then
-    vim.notify(state.fitting_notice({ "straps: the migration stopped: " .. reason_of(err) }), vim.log.levels.WARN)
+    pcall(vim.notify, state.fitting_notice({ "straps: the migration stopped: " .. reason_of(err) }), vim.log.levels.WARN)
     pass.files = {}
   end
-  vim.defer_fn(function() next_file(held) end, FILE_GAP)
+  vim.defer_fn(next_file, FILE_GAP)
 end
 
 local function candidates(record, wanted)
@@ -890,7 +849,7 @@ function M.run()
   end
   if not held then return end
   local record = read_record()
-  name_damage(record)
+  pcall(name_damage, record)
   local before = record.unreported or { changed = 0, failed = 0, kept = 0 }
   pass = { lock = held, record = record, changed = before.changed, failed = before.failed, kept = before.kept, files = {} }
   vim.api.nvim_create_autocmd("VimLeavePre", { group = vim.api.nvim_create_augroup("straps_migration_pass", { clear = true }),
@@ -899,21 +858,14 @@ function M.run()
       pass.is_quitting = true
       pcall(write_progress)
     end })
-  record.waiting = nil
-  local function wait_for(problem)
-    if pass.is_quitting then return end
-    record.waiting, pass.files = problem, {}
-    finish()
+  local ok_list, files = pcall(candidates, record, wanted)
+  if ok_list then
+    pass.files = files
+    if #files == 0 then return finish() end
+    return next_file()
   end
-  local started, err = pcall(function()
-    pass.files = candidates(record, wanted)
-    if #pass.files == 0 then return finish() end
-    M.ask_peers(function(open, problem)
-      if not open then return wait_for(problem) end
-      next_file(open)
-    end)
-  end)
-  if not started and pass then wait_for(reason_of(err)) end
+  finish()
+  vim.notify(state.fitting_notice({ "straps: the migration stopped: " .. reason_of(files) }), vim.log.levels.WARN)
 end
 
 function M.running() return pass ~= nil end
@@ -1122,6 +1074,7 @@ local UNAVAILABLE = {
   running = "a run is active. Wait for its end or stop it with :StrapsStop",
   context = "a context operation is active",
   fault = "a context transaction requires reconciliation",
+  image = "an image waits for approval",
 }
 
 local function refuse_unavailable(bufnr)
@@ -1144,12 +1097,11 @@ local function steps_that_wait(path, bufnr, restored)
   end, type(waiting) == "table" and waiting or {})
 end
 
-local function migrate_one(target, record, open)
+local function migrate_one(target, record)
   local bufnr = buffer_of(target)
   if bufnr then target.path = path_of(bufnr) end
   local path = target.path
   refuse_unavailable(bufnr)
-  if open[path] then fail("another Neovim has it open") end
   local _, unknown = split_marks(record.restored[path])
   local restored, result, stat = { [path] = unknown }, { unknown = unknown }, nil
   if bufnr then
@@ -1170,22 +1122,17 @@ end
 
 function M.migrate(targets, done)
   if pass then return done(nil, BUSY) end
-  local function change_all(open, problem)
-    if not open then return done(nil, "not every other Neovim answered: " .. problem) end
-    local ok, held = pcall(function() return not pass and lock() end)
-    if not ok or not held then return done(nil, ok and BUSY or reason_of(held)) end
-    local record = read_record()
-    name_damage(record)
-    local results = vim.tbl_map(function(target)
-      local is_done_here, result = pcall(migrate_one, target, record, open)
-      return is_done_here and result or { reason = reason_of(result) }
-    end, targets)
-    local is_written, err = pcall(write_record, record)
-    uv.fs_close(held)
-    done(results, not is_written and "no migration record: " .. reason_of(err) or nil)
-  end
-  local started, err = pcall(M.ask_peers, change_all)
-  if not started then done(nil, reason_of(err)) end
+  local ok, held = pcall(lock)
+  if not ok or not held then return done(nil, ok and BUSY or reason_of(held)) end
+  local record = read_record()
+  pcall(name_damage, record)
+  local results = vim.tbl_map(function(target)
+    local is_done_here, result = pcall(migrate_one, target, record)
+    return is_done_here and result or { reason = reason_of(result) }
+  end, targets)
+  local is_written, err = pcall(write_record, record)
+  uv.fs_close(held)
+  done(results, not is_written and "no migration record: " .. reason_of(err) or nil)
 end
 
 local function result_text(target, result)
@@ -1278,7 +1225,7 @@ end
 function M.status()
   local record, defined = read_record(), {}
   for _, step in ipairs(steps) do defined[#defined + 1] = still_defined(step) end
-  return { steps = ids(steps), waiting = record.waiting, named = record.named, damaged = record.damaged, defined = defined,
+  return { steps = ids(steps), named = record.named, damaged = record.damaged, defined = defined,
     missing_call = missing_call(), old_names = old_names(), folder = base() .. "/backups" }
 end
 

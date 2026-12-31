@@ -147,7 +147,7 @@ end
 
 function M.omnifunc(findstart, base)
   if findstart ~= 1 then
-    if type(base) ~= "string" or base:find("`", 1, true) then return {} end
+    if type(base) ~= "string" or require("straps.glob").refusal(base) then return {} end
     local ok, items = pcall(vim.fn.getcompletion, base, "file")
     return ok and items or {}
   end

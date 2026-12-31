@@ -1,0 +1,12 @@
+{
+  "instruction": "Does the grep hit answer the question? Use relevant if the line gives the answer. Otherwise use not relevant.",
+  "input": "What is the queue capacity?\nqueue.py:9:jobs = Queue(maxsize=48)",
+  "schema": {
+    "type": "object",
+    "properties": {"relevance": {"type": "string"}},
+    "required": ["relevance"],
+    "additionalProperties": false
+  },
+  "expected": {"relevance": ["relevant"]},
+  "split": "tune"
+}

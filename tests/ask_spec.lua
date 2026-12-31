@@ -322,8 +322,28 @@ it("@ file completion does not expand a backtick command", function()
   vim.fn.mkdir(dir, "p")
   vim.fn.writefile({}, dir .. "/plain.txt")
   assert.same({ dir .. "/plain.txt" }, require("straps.ask").omnifunc(0, dir .. "/pl"))
+  vim.env.ASK_FOLDER = dir
+  for _, base in ipairs({ "$ASK_FOLDER/pl", "${ASK_FOLDER}/pl" }) do assert.are.equal(1, #require("straps.ask").omnifunc(0, base), base) end
+  vim.env.ASK_FOLDER = nil
 end)
 
 it("@ file completion returns nothing for an unbalanced brace", function()
   assert.same({}, require("straps.ask").omnifunc(0, "{a,b"))
+end)
+
+it("@ completion passes no text to Vim that the glob tool refuses", function()
+  local getcompletion, passed = vim.fn.getcompletion, {}
+  vim.fn.getcompletion = function(base)
+    passed[#passed + 1] = base
+    return { base }
+  end
+  local ok, problem = pcall(function()
+    for _, base in ipairs({ "`a`", "a\nb", "${A:-b}", "$\\{A}", "{$,x}{A}", "c${a,b}" }) do
+      assert.same({}, require("straps.ask").omnifunc(0, base), base)
+    end
+    assert.same({}, passed)
+    for _, base in ipairs({ "a", "$A/b", "${A}/b", "c$", "{a,b}" }) do assert.same({ base }, require("straps.ask").omnifunc(0, base), base) end
+  end)
+  vim.fn.getcompletion = getcompletion
+  assert(ok, problem)
 end)

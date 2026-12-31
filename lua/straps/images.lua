@@ -136,7 +136,13 @@ local function submit(buf, source, capture)
         if item.ticket then revoke(buf, item) end
       end
       local relay = require("straps.relay")
-      if not relay.active() then return answer(vim.fn.confirm(prompt, "&Cancel\n&Share once", 1)) end
+      if not relay.active() then
+        item.cancel = require("straps.attention").when_free(function()
+          item.cancel = nil
+          answer(vim.fn.confirm(prompt, "&Cancel\n&Share once", 1))
+        end)
+        return
+      end
       local entry = { mode = "deferred", spec = relay.spec("PNG share", prompt, "Cancel", "Share once") }
       local release = require("straps.dock").defer(buf, entry)
       if not release then return revoke(buf, item) end

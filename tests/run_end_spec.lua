@@ -72,7 +72,7 @@ end
 it("puts typed messages back in the draft when the run fails", function()
   local buf, release = held(function() error("HTTP 529", 0) end)
   loop.steer(buf, "typed one")
-  loop.steer(buf, "from the harness", { source = "harness", quiet = true })
+  loop.steer(buf, "from the harness", { source = "harness", quiet = true, wake = false })
   loop.steer(buf, "typed two")
   loop.steer(buf, "from the phone", { phone = true })
   state.open_draft(buf)
@@ -82,7 +82,8 @@ it("puts typed messages back in the draft when the run fails", function()
   assert.equals("typed one\n\ntyped two\n\nhalf written", state.draft_text(buf))
   local kept = {}
   for _, entry in ipairs(vim.b[buf].straps_steering) do kept[#kept + 1] = entry.text or entry end
-  assert.same({ "from the harness", "from the phone" }, kept)
+  assert.same({ "from the phone" }, kept)
+  assert.is_truthy(text_of(buf):find("\nfrom the harness\n", 1, true))
   assert.equals(1, noticed("back in the draft"))
 end)
 

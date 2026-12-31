@@ -8,6 +8,14 @@ registered from source under `lua/straps/layers/` and
 introduce here is a bug in your own
 machinery.
 
+# Never start a Neovim from plugin code
+
+**PLUGIN CODE RUNNING INSIDE NEOVIM MUST NEVER START ANOTHER NEOVIM TO DO ITS WORK, WITH `vim.v.progpath`, `nvim --headless`, `nvim --embed` OR `nvim -l`. NO REQUIREMENT JUSTIFIES AN EXCEPTION: DO THE WORK IN THE RUNNING NEOVIM, OR ASK MATT. DO NOT REMOVE A FEATURE OR CHANGE ITS RESULTS TO OBEY THIS RULE.**
+
+Call the Neovim function directly first. If it blocks too long, split the work into steps on the main loop, or use asynchronous `vim.uv` calls, `vim.uv.new_work`, or the timeout argument of `searchpos()`.
+
+These may start Neovim: tests, benchmarks, CI, the `straps-org` systemd, launchd and cron jobs with their unattended runs, and commands in docs or skill text.
+
 # Two copies of everything
 
 Every default tool, hook and fn exists twice: as Lua source in this repo,

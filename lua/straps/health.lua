@@ -288,12 +288,8 @@ local function check_migrations()
     health.info("saved sessions wait, because the tool " .. name .. " is still defined")
   end
   if #status.steps > 0 and status.missing_call then
-    health.warn("saved sessions keep old tool names, because this system cannot ask other Neovims safely: " .. status.missing_call,
+    health.warn("saved sessions keep old tool names, because this system cannot lock the migration folder: " .. status.missing_call,
       { "A run in a session changes that session." })
-  end
-  if status.waiting then
-    health.warn("saved sessions wait, because not every other Neovim answered: " .. status.waiting,
-      { "Close it or answer its prompt. The next start tries again. A run in a session changes that session." })
   end
   for path, reason in vim.spairs(status.named) do health.warn(path .. " keeps old tool names: " .. reason) end
   for _, place in ipairs(#status.old_names > 0 and old_name_places(migrations) or {}) do

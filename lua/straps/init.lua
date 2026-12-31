@@ -65,11 +65,8 @@ M.config = {
   -- costs nothing unused.
   default_max_tokens = 32000,
   max_turns = 128,
-  -- Soft stop: end a run after this many CONSECUTIVE stalled turns — a turn is
-  -- stalled when its every tool call errored, or it repeats a (tool,input)
-  -- call already made this run. This is the real spinning-catcher; max_turns
-  -- is only the hard backstop, hence generous. 0 disables the detector.
   stall_limit = 6,
+  run_records = false,
   -- :StrapsStop backstop: after cancel handlers fire, a run coroutine still
   -- suspended on the SAME await this long later (a tool that never resolves —
   -- missing/ineffective cancel handler) is forcibly resumed with no values,
@@ -92,16 +89,12 @@ M.config = {
   after_write_diagnostics_ms = 800,
   -- Default hook.on_run_end.notify_parent behaviour: when a subagent's run
   -- ends, deliver a one-line notice to its parent session (steering if the
-  -- parent is running, an ordinary user block if idle — this notice never
-  -- starts the parent's run; tool.watch_agent does), so a parent can spawn, keep working, and collect the answer
+  -- parent is running; an idle parent is started to read it), so a parent can
+  -- spawn, keep working or end its turn, and collect the answer
   -- when the notice lands instead of blocking in spawn_wait. false silences the
   -- notice; redefining hook.on_run_end.notify_parent or fn.spawn_notice
   -- reshapes it.
   spawn_notify = true,
-  -- How many times a watched event (tool.watch_agent) may start an idle
-  -- session's run before the user sends to that session again. Past the cap
-  -- the notice is appended without starting a run.
-  watch_wake_limit = 20,
   -- How deep subagents may nest. 1 (default): a top-level session spawns
   -- children, children cannot spawn. 2 lets children spawn grandchildren;
   -- each further level adds one generation. 0 hides spawn, spawn_wait and

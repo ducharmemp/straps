@@ -75,9 +75,9 @@ Straps fires these User autocmds; each callback receives the listed fields in ar
 - StrapsSessionClosed {bufnr}. The session buffer was unloaded or wiped and stayed so.
 - StrapsCredentialsChanged {provider, action, kind}. :StrapsLogin stored a credential (action "stored", kind "key",
   "chatgpt" or "codex") or :StrapsLogout deleted one ("deleted"). Token refreshes fire nothing.
-- StrapsFanout {bufnr, index, status, child}. A fanout entry changed status. An entry whose worker spawns fires started
+- StrapsFanout {bufnr, index, status, child}. An agent item changed status. An entry whose worker spawns fires started
   and later its final status; other entries fire only the final status. Final statuses: finished, timed out (stopped),
-  error, cancelled, ended: <run reason>, not started, skipped: <reason>, or findings list replaced. bufnr is the calling session, index the findings entry, child the worker buffer once it exists.
+  error, cancelled, ended: <run reason>, not started, skipped: <reason>, or findings list replaced. bufnr is the calling session, index the item number, child the worker buffer once it exists.
   tool.fanout fires it, so redefining tool.fanout silences it.
 
 Straps fires the run events and StrapsSessionClosed directly, so redefining a hook does not silence them. StrapsBlocked
@@ -93,9 +93,11 @@ stamp. A synchronous prompt (config.permission_review = "modal", the modal vim.f
 layers/permissions.lua) can have ended by the time a scheduled callback runs.
 
 Harness channels: fn.autocmd_bridge delivers any autocmd to a session as a message; fn.session_notify is the delivery
-policy every harness-to-agent channel uses; fn.spawn_notice is the subagent completion text. fn.notify_watchers(target,
+policy every harness-to-agent channel uses, and it starts an idle session unless opts.wake is false;
+fn.start_for_unread(bufnr, info) returns true to start one more run for messages that the ended run did not read;
+fn.spawn_notice is the subagent completion text. fn.notify_watchers(target,
 event, reason, cancelled, snapshot) decides watch_agent delivery and is resolved globally, so a session-scoped
-redefinition does not apply; a redefinition must keep a blocked event from starting a run, and must use
+redefinition does not apply; a redefinition must pass each watch's wake value to fn.session_notify, and must use
 snapshot.watchers for closed once the target buffer is wiped or deleted.
 
 Async tools
@@ -427,9 +429,10 @@ the module, so do not reload a module that calls require("straps").setup().
 ]==]
 
 local RUNNING_CHECKS_SRC = [==[
-This skill covers running builds, tests, linters and typechecks, and reading diagnostics. The core prompt says to
-register the project's command as a tool the first time you run it. When registry_list already shows a tool for the
-command, call that tool. Otherwise give the new tool this source:
+A check passes when it returns and fails when it raises. Straps does not interpret the text. Read the combined status:
+a guard can withhold results and concurrent writes can make them inconclusive. If you cannot define tools,
+use the supplied check or report the command you would run. Otherwise register the project's build, test or lint command
+on first use unless registry_list shows an existing tool for it. Call the stock command tool directly with ctx:
 
   return function(input, ctx)
     return require("straps.registry").call("tool.run_quickfix",
@@ -441,6 +444,16 @@ as %\d that a quoted Lua string rejects. That call keeps the parsed locations in
 opens the findings window when there are entries; add open = false to leave the window layout unchanged. Pick the
 command and errorformat as the sections below describe.
 
+A check can raise its own error instead:
+
+  return function(input, ctx)
+    if vim.fn.filereadable("dist/index.html") == 0 then error("missing dist/index.html", 0) end
+    return "found dist/index.html"
+  end
+
+Try the check before assigning writers. Give spawn and spawn_wait its bare name as check. Only the parent checks the
+combined result. A wrapper around the command tool cannot borrow permission. Treat child-editable tests and shell code
+from a child's input as granting exec.
 errorformat
 
 run_quickfix reads the global errorformat when you pass none. A buffer-local errorformat has no effect on it.
@@ -472,12 +485,16 @@ raise, and the snippet returns the error.
 
 Reading the result
 
+bash, run_in_terminal and run_quickfix raise the full result text on a nonzero exit, signal, timeout or failed start.
+bash raises on refusal or an output cap kill. The wrapper above propagates the error. If you expect a nonzero exit,
+use pcall to receive false and the full text. Check the exit code and raise any unexpected failure with error(text, 0).
 run_quickfix never returns the raw output. It lists at most 100 entries, and it adds a note about an unmatched
 errorformat only when you passed none.
 
-- A run killed by its timeout ends its first line with "(killed: exceeded timeout of N ms)", and a run killed by a
-  signal ends it with "(killed by signal N)". The exit code before either can be 0. Neither run passed. When the
+- In bash and run_quickfix, a run killed by its timeout ends its first line with "(killed: exceeded timeout of N ms)",
+  and a run killed by a signal ends it with "(killed by signal N)". Either failure can show exit code 0. When the
   shell survives a child that a signal killed, the result shows exit 128+N without a note.
+- run_in_terminal marks a timeout with "(stopped: exceeded timeout of N ms)". A signal gives exit 128+N without a note.
 - Exit 0 and no entries: the command printed nothing the errorformat matched. When you passed a compiler's
   errorformat, confirm the command has the makeprg's output flags before telling the user the check passed.
 - A nonzero exit and no entries: the errorformat did not match, or the command failed without printing locations,

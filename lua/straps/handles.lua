@@ -127,14 +127,18 @@ function M.lookup(bufnr, ref)
   return data, id .. "/" .. stream, id, stream
 end
 
-function M.reserve(s, ctx)
+function M.reserve(s, ctx, slot)
+  if slot and s.count >= M.limits.handles then return nil, M.limit_reached() end
   local room = M.limits.session_bytes - s.used - s.reserved
   local cap = math.min(M.limits.capture_bytes, room)
   if cap <= 0 then return nil end
   s.reserved = s.reserved + cap
+  if slot then s.count = s.count + 1 end
   local held = true
   local function free()
-    if held then s.reserved = s.reserved - cap end
+    if not held then return end
+    s.reserved = s.reserved - cap
+    if slot then s.count = s.count - 1 end
     held = false
   end
   local forget = ctx.on_cancel and ctx.on_cancel(free, true)

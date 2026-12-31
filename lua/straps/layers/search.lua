@@ -20,7 +20,14 @@ function M.register()
       .. " matches recursively, ? matches one character, [abc] matches a set,"
       .. " {a,b} matches either alternative (an unbalanced { is an error)."
       .. " A pattern that contains a backtick is refused, because Vim runs the text between backticks as a command."
-      .. " During a run, runs in a separate Neovim process and stops after 30 s."
+      .. " A line break is refused, and so is a { outside ${NAME} together with a $ that does not start $NAME or ${NAME},"
+      .. " because Vim can pass the pattern to 'shell', which can run a command in it."
+      .. " During a run, a pattern of the form FOLDER/**/NAME is expanded in steps and stops after 30 s."
+      .. " Other patterns block the editor until they end: no **, {a,b} alternatives, a quote, backslash or $,"
+      .. " a .. component, //, a wildcard before **, a ** that does not follow a /, a second **, and a final ** or /."
+      .. " Some values of 'wildignorecase', 'fileignorecase' and 'suffixes' have the same effect."
+      .. " A few other cases, such as names that are not UTF-8 or folders nested more than 100 deep,"
+      .. " also end in one blocking call without a time limit."
       .. " Parameters: pattern (required) — e.g. 'lua/**/*.lua'.",
     input_schema = {
       type = "object",
@@ -34,67 +41,10 @@ return function(input, ctx)
   if type(input.pattern) ~= "string" or input.pattern == "" then
     error("glob: pattern must be a non-empty string", 0)
   end
-  if input.pattern:find("`", 1, true) then
-    error("glob: the pattern must not contain a backtick, because Vim runs the text between backticks as a command", 0)
-  end
+  local refusal = require("straps.glob").refusal(input.pattern)
+  if refusal then error("glob: " .. refusal, 0) end
   local cwd = vim.fn.getcwd()
-  local ok, matches
-  local child = [[
-local ran, failure = pcall(function()
-  for _, name in ipairs({ "wildignore", "suffixes", "shell", "shellcmdflag", "shellquote", "shellxquote" }) do
-    vim.o[name] = vim.env["STRAPS_GLOB_" .. name]:sub(2)
-  end
-  vim.o.fileignorecase = vim.env.STRAPS_GLOB_fileignorecase == "1"
-  vim.o.wildignorecase = vim.env.STRAPS_GLOB_wildignorecase == "1"
-  local ok, matches = pcall(vim.fn.glob, io.stdin:read("*a"), false, true)
-  io.stdout:write(vim.json.encode({ ok = ok, matches = ok and matches or tostring(matches) }))
-  io.stdout:flush()
-end)
-if not ran then io.stderr:write(tostring(failure)) end
-os.exit(ran and 0 or 1)
-]]
-  local env = {}
-  for _, name in ipairs({ "wildignore", "suffixes", "shell", "shellcmdflag", "shellquote", "shellxquote" }) do
-    env["STRAPS_GLOB_" .. name] = "=" .. vim.o[name]
-  end
-  env.STRAPS_GLOB_fileignorecase = vim.o.fileignorecase and "1" or "0"
-  env.STRAPS_GLOB_wildignorecase = vim.o.wildignorecase and "1" or "0"
-  local res
-  if ctx and ctx.await then
-    local registry = require("straps.registry")
-    local release = registry.try_call("fn.subprocess_acquire", ctx,
-      { tool = "glob", bufnr = ctx.bufnr, cmd = input.pattern }) or function() end
-    local timed_out = false
-    res = ctx.await(function(resolve)
-      local spawned, proc = pcall(vim.system,
-        { vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "--noplugin", "-n", "--cmd", "lua " .. child },
-        { cwd = cwd, env = env, text = true, stdin = input.pattern },
-        function(out) release(); resolve(out) end)
-      if not spawned then release(); resolve(nil); return end
-      if ctx.on_cancel then ctx.on_cancel(function() pcall(function() proc:kill(9) end) end) end
-      vim.defer_fn(function()
-        if not proc:is_closing() then
-          timed_out = true
-          pcall(function() proc:kill(9) end)
-        end
-      end, 30000)
-    end)
-    if timed_out then
-      error("glob: timed out after 30 s expanding " .. input.pattern .. "; narrow the pattern", 0)
-    end
-  end
-  if res then
-    local decoded, out = pcall(vim.json.decode, res.stdout or "")
-    if not decoded or type(out) ~= "table" then
-      error("glob: the glob process failed (exit " .. tostring(res.code) .. "): " .. vim.trim(res.stderr or ""), 0)
-    end
-    ok, matches = out.ok, out.matches
-  else
-    ok, matches = pcall(vim.fn.glob, input.pattern, false, true)
-  end
-  if not ok then
-    error("glob: invalid pattern " .. input.pattern .. ": " .. tostring(matches):gsub("^Vim:", ""), 0)
-  end
+  local matches = require("straps.glob").expand(input.pattern, ctx)
   if #matches == 0 then
     return "no matches for pattern: " .. tostring(input.pattern)
   end
@@ -724,6 +674,7 @@ return function(input, ctx)
         error(("bulk_replace: could not save %s: %s; it and the files after it in the findings list were not changed"):format(paths[b], tostring(why))
           .. (#saved > 0 and ("\nalready saved with the replacement:\n" .. listing(saved)) or "; no file was written") .. rest, 0)
       end
+      require("straps.workflow_observe").written(ctx and ctx.bufnr, b)
       saved[#saved + 1] = paths[b]
       if why then notes[#notes + 1] = paths[b] .. ": " .. save.autocommand_note(why) end
     end

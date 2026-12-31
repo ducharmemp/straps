@@ -133,7 +133,7 @@ function M.register_spawn()
       .. " standing instructions, prepended to the task; provider (optional) —"
       .. " child backend, inherited from this session/global default when unset. The first spawn"
       .. " on each different resolved provider route requires human approval; tools (optional array"
-      .. " of tool names) — the child sees only these tools (an unknown name is an error); readonly (optional"
+      .. " of tool names) — a nonempty list limits tools except for a supplied check (unknown names error); readonly (optional"
       .. " boolean) — the child may read, watch/unwatch any agent, and message its"
       .. " parent without grants; other writes are denied (equivalent to allow={});"
       .. " allow (optional array) — grant these permission categories (edit,"
@@ -141,9 +141,12 @@ function M.register_spawn()
       .. " granted calls and readonly exceptions run without prompting; other calls are denied"
       .. " (no prompt); a tool-name grant covers the tool's current definition, so"
       .. " a child that shadows that tool, or any redefinition of it, is denied under it;"
+      .. " check (bare tool name) lets a gated child's check call stock bash, run_quickfix and run_in_terminal"
+      .. " with the parent's permission. Treat a check as granting exec if it runs tests or build files the child can edit"
+      .. " or treats child input as shell code. protected_paths does not prevent either case."
       .. " readonly and allow are mutually exclusive — a session"
       .. " that is itself readonly/allow-gated can grant only a subset of its"
-      .. " own grants, and its children default to readonly; nesting depth is"
+      .. " own grants. Its children default to readonly unless given a check; nesting depth is"
       .. " capped by config.max_spawn_depth; show (optional boolean) —"
       .. " open the child's transcript in a split; model (optional) — run the child on this model id"
       .. " instead of the session's; effort (optional) — extended-thinking"
@@ -159,7 +162,7 @@ function M.register_spawn()
         tools = {
           type = "array",
           items = { type = "string" },
-          description = "Restrict the child to these tool names (each must be a registered tool).",
+          description = "A nonempty list restricts the child to the named tools plus any supplied check.",
         },
         report_calls = {
           type = "array",
@@ -176,6 +179,7 @@ function M.register_spawn()
         show = { type = "boolean", description = "Open the child's transcript buffer in a split." },
         model = { type = "string", description = "Model id for the child (default: this session's model)." },
         effort = { type = "string", description = "Extended-thinking effort name for the child (default: this session's effort)." },
+        check = { type = "string", description = "Tool name for child feedback. The child chooses its arguments. Use allow={} instead of readonly." },
         timeout_ms = { type = "integer", description = "Wall-clock cap in milliseconds (default 600000), enforced by spawn_wait and fanout." },
       },
       required = { "task" },
@@ -189,6 +193,7 @@ local function spawn(input, ctx, prepare_route)
   local registry = require("straps.registry")
   local state = require("straps.state")
   local loop = require("straps.loop")
+  local check = require("straps.checks").prepare("spawn", input, ctx)
 
   -- allow: grant permission categories or specific tool names to the child.
   -- readonly is the same mechanism with an empty grant set, so the two are
@@ -206,16 +211,14 @@ local function spawn(input, ctx, prepare_route)
     error("spawn: " .. providers.unknown_provider_error(input.provider), 0)
   end
   -- A gated spawner (itself a readonly/allow child, marked by the spawn:gated
-  -- grant) is a permission ceiling for its own children: it may delegate only
-  -- what it holds, and a child it spawns without allow/readonly is read-only.
+  -- grant) is a permission ceiling for its own children: it may delegate only what it holds.
   -- A grant set with no marker is an ungated session whose gate is the user's
   -- permission review (or :StrapsAuto), so no ceiling applies there.
   local parent_grants = registry.granted(ctx.bufnr)
   local gated = parent_grants["spawn:gated"] == true
   local forced_readonly = false
   if gated and not input.readonly and input.allow == nil then
-    input.readonly = true
-    forced_readonly = true
+    if check then input.allow = {} else input.readonly, forced_readonly = true, true end
   end
   if input.tools ~= nil then
     if type(input.tools) ~= "table" then
@@ -223,7 +226,8 @@ local function spawn(input, ctx, prepare_route)
     end
     local unknown = {}
     for _, t in ipairs(input.tools) do
-      if type(t) ~= "string" or registry.get("tool." .. t) == nil then
+      local finish = ctx.workflow and ctx.workflow.returns and t == "finish"
+      if not finish and (type(t) ~= "string" or registry.get("tool." .. t) == nil) then
         unknown[#unknown + 1] = vim.inspect(t)
       end
     end
@@ -231,11 +235,13 @@ local function spawn(input, ctx, prepare_route)
       error("spawn: unknown tool name(s) in tools: " .. table.concat(unknown, ", "), 0)
     end
   end
-  if type(input.allow) == "table" then
+  if type(input.allow) == "table" or check then
     local grantable = registry.try_call("fn.capability") or {}
     local is_grantable = {}
     for _, c in ipairs(grantable) do is_grantable[c] = true end
-    for _, entry in ipairs(input.allow) do
+    local entries = vim.deepcopy(input.allow or {})
+    if check then entries[#entries + 1] = check.name end
+    for i, entry in ipairs(entries) do
       if not (is_grantable[entry] or registry.get("tool." .. tostring(entry)) ~= nil) then
         error("spawn: allow entry " .. vim.inspect(entry)
           .. " is not a grantable category (" .. table.concat(grantable, ", ")
@@ -247,7 +253,7 @@ local function spawn(input, ctx, prepare_route)
       end
       if gated then
         local within
-        if is_grantable[entry] then
+        if is_grantable[entry] and not (check and i == #entries) then
           within = parent_grants["cap:" .. entry] == true
         else
           -- Classify by the tool's worst-case input: code_action/fix_diagnostic
@@ -292,8 +298,15 @@ local function spawn(input, ctx, prepare_route)
       if e == "spawn" then child_may_spawn = true end
     end
   end
+  if check and input.tools and #input.tools > 0 and not vim.tbl_contains(input.tools, check.name) then
+    input.tools = vim.deepcopy(input.tools)
+    input.tools[#input.tools + 1] = check.name
+  end
   local child_options = {
     subagent = true,
+    can_define = (not child_gated or vim.tbl_contains(input.allow or {}, "lua"))
+      and (not input.tools or #input.tools == 0 or vim.tbl_contains(input.tools, "registry_define")),
+    check = input.check,
     can_spawn = (depth + 1 < max_depth and child_may_spawn) or nil,
     readonly = input.readonly and true or nil,
     tools = (type(input.tools) == "table" and #input.tools > 0) and input.tools or nil,
@@ -363,6 +376,14 @@ local function spawn(input, ctx, prepare_route)
     -- and a tool body cannot grant its own session, so a child cannot forge
     -- or shed it through spawn.
     registry.grant(child, "spawn:gated")
+    if check then
+      local current = registry.get("tool." .. check.name)
+      if not current or current.identity ~= check.identity then
+        vim.api.nvim_buf_delete(child, { force = true })
+        error("spawn: check definition changed", 0)
+      end
+      registry.grant_check(child, check.name)
+    end
   end
 
   local header = task
@@ -375,6 +396,10 @@ local function spawn(input, ctx, prepare_route)
 
   if prepare_route then prepare_route(child) end
   if record then reports.bind(child, record) end
+  if ctx.workflow then
+    ctx.workflow.child(child)
+    if ctx.workflow.returns then require("straps.workflow_finish").install(child, ctx.workflow.returns) end
+  end
   loop.start(child, { source = "agent", submitted = message, call_report = record })
   -- If the parent run is cancelled before the matching spawn_wait, nothing
   -- else would stop this child; register a cancel handler so it is not
@@ -457,17 +482,20 @@ end
       .. " reported as timed out. Cancelling the parent run stops every"
       .. " outstanding child. Returns one section per child: its handle, task,"
       .. " status, and its final answer text. For report_calls children, the answer and dispatcher report"
-      .. " describe the initial run, even if the child starts again. Collecting an ordinary"
+      .. " describe the initial run, even if the user starts the child again; after a run that a message started, the answer is that run's."
+      .. " Collecting an ordinary"
       .. " child here is what silences its completion notice, so a child that"
       .. " already finished is reported once, not twice. A message arriving for"
       .. " this session (from the user, a peer, a child, or the harness) ends the"
       .. " wait early: children still running are listed as 'still running' and"
       .. " the message follows the result; call spawn_wait again to keep waiting."
       .. " Parameters: buffers (required) — array of subagent buffer numbers"
-      .. " returned by spawn.",
+      .. " returned by spawn. Set check to run a parent tool once after the children stop. The first section gives its outcome and evidence.",
     input_schema = {
       type = "object",
       properties = {
+        check = { type = "string", description = "Bare tool name for the combined work." },
+        check_input = { type = "object", description = "Arguments for check. Defaults to {}." },
         buffers = {
           type = "array",
           items = { type = "integer" },
@@ -482,7 +510,11 @@ return function(input, ctx)
   if type(bufs) ~= "table" or #bufs == 0 then
     error("spawn_wait: buffers must be a non-empty array of subagent buffer numbers", 0)
   end
-  local res = require("straps.delegation").wait(ctx, bufs)
+  local checks = require("straps.checks")
+  local check = checks.prepare("spawn_wait", input, ctx)
+  local res = checks.waiting(ctx, function()
+    return require("straps.delegation").wait(ctx, bufs, { check = check })
+  end)
   local out, still, summaries = {}, {}, {}
   for _, r in ipairs(res.children) do
     local task = r.task ~= "" and r.task or "(none)"
@@ -493,7 +525,7 @@ return function(input, ctx)
       local record = require("straps.call_report").lookup(ctx.bufnr, r.child)
       local reason, stopped
       if record then
-        reason, stopped = record.reason, record.stopped
+        reason, stopped = r.reason, r.stopped
       else
         pcall(function() reason, stopped = vim.b[r.child].straps_run_reason, vim.b[r.child].straps_run_stopped end)
       end
@@ -516,7 +548,13 @@ return function(input, ctx)
   end
   if (#still > 0 or res.stop_pending) and ctx.forget_call then pcall(ctx.forget_call, "spawn_wait", input) end
   if #summaries > 0 then table.insert(out, 1, table.concat(summaries, "\n")) end
-  return table.concat(out, "\n\n")
+  local skip
+  if res.early then
+    skip = "a message arrived" .. (#still > 0 and "; still running: " .. table.concat(still, ", ") or "")
+  elseif res.pending_child then
+    skip = "buffer " .. res.pending_child .. " still running after 10 seconds"
+  end
+  return checks.finish(check, "spawn_wait", input, ctx, table.concat(out, "\n\n"), skip)
 end
 ]==],
   })
@@ -674,7 +712,7 @@ end
   -- Framed by state.agent_message rather than sent bare: the recipient's
   -- transcript can then render the block as `agent N` instead of `you`, and
   -- its prompt can rank it as a peer's claim. Delivery goes through
-  -- fn.session_notify so the never-start-the-recipient rule lives in one place.
+  -- fn.session_notify so the rules for starting the recipient live in one place.
   define({
     name = "tool.send_message",
     kind = "tool",
@@ -686,13 +724,16 @@ end
       .. " number), rendered as `agent N`, so it is never mistaken for the"
       .. " user. A running recipient reads it at its next turn boundary"
       .. " (steering), and one blocked in spawn_wait is woken to read it; an"
-      .. " idle one finds it appended, and its run is NOT started. Stock messaging needs no ordinary confirmation. Use it for a"
+      .. " idle one is STARTED to read it, unless the user stopped it, its"
+      .. " transcript ends with unsent text, or it cannot start; the message is"
+      .. " then added to its transcript. Two sessions that answer every message"
+      .. " start each other until the user stops one, so do not reply to a"
+      .. " message that needs no reply. Stock messaging needs no ordinary confirmation. Use it for a"
       .. " note that cannot wait for a final answer: a child reporting a"
       .. " blocker or a collision to its parent, a parent redirecting a running"
       .. " child, a peer asked to stay out of a file. Write it as an"
       .. " instruction or a fact the recipient can act on; the frame already"
-      .. " says who it is from. On an idle session the block lands after"
-      .. " whatever the user has half-typed in the trailing prompt. Parameters:"
+      .. " says who it is from. Parameters:"
       .. " to (required) — the recipient's buffer number as digits, or the"
       .. " word \"parent\"; text (required) — the message, at most 4000 bytes."
       .. " A readonly/allow-gated session may message its parent, its own children,"
@@ -738,9 +779,12 @@ return function(input, ctx)
   if how == "steer" then
     return ("queued as steering for %s (buffer %d); it reads it at its next turn boundary")
       :format(target_label, target)
-  elseif how == "append" then
-    return ("appended to %s (buffer %d); it is idle and its run was not started")
+  elseif how == "wake" then
+    return ("delivered to %s (buffer %d); it was idle, so its run starts to read this unless the user stops it first")
       :format(target_label, target)
+  elseif how == "append" then
+    return ("appended to %s (buffer %d); its run was not started, because the user stopped it, its"
+      .. " transcript ends with unsent text, or it cannot start now"):format(target_label, target)
   end
   error("send_message: delivery failed (the recipient buffer vanished)", 0)
 end
@@ -759,18 +803,16 @@ end
       .. " <label> (buffer N): <event>` notice arrives in this session: as"
       .. " steering if you are running (a spawn_wait in progress returns early"
       .. " to let it through), and, when you are idle and wake is true, it"
-      .. " STARTS your run so you can act on it, except for blocked, which never"
-      .. " starts your run. blocked fires when the session starts waiting on the"
+      .. " STARTS your run so you can act on it. blocked fires when the session starts waiting on the"
       .. " user for a permission or question answer (only for prompts"
       .. " that go through straps.attention). A watch fires once, on its first"
       .. " matching event, and is then removed with all its events, so a"
       .. " blocked event also ends a run_end watch; call watch_agent again to"
       .. " keep watching. A stopped run (by the user, its parent's stop, or a"
       .. " spawn_wait timeout) never notifies, and the watch"
-      .. " stays armed. Wakes are capped per session by"
-      .. " config.watch_wake_limit until the user sends to it, and none happen"
-      .. " after the user stops this session or while the user has unsent text"
-      .. " in its prompt; the notice is then appended without starting a run."
+      .. " stays armed. No event starts this session's run"
+      .. " after the user stops it or while its transcript ends with unsent"
+      .. " text; the notice is then appended without starting a run."
       .. " Parameters: to (required) — the session's buffer number as digits,"
       .. " or \"parent\"; events (optional) — any of run_start, run_end, blocked,"
       .. " closed (default run_end and closed); wake (optional, default true). Readonly"
@@ -786,7 +828,7 @@ end
         },
         wake = {
           type = "boolean",
-          description = "Start this session's run when idle (default true); a blocked event never starts it.",
+          description = "Start this session's run when idle (default true).",
         },
       },
       required = { "to" },
@@ -845,13 +887,7 @@ return function(input, ctx)
 
   local label = "buffer " .. tostring(target)
   pcall(function() label = require("straps.ui").session_label(target) end)
-  local how = "an event never starts this session's run"
-  if wake and not (seen.blocked and #list == 1) then
-    how = "an event starts this session's run if it is idle"
-    if seen.blocked then
-      how = "an event other than blocked starts this session's run if it is idle; a blocked event never starts it"
-    end
-  end
+  local how = wake and "an event starts this session's run if it is idle" or "an event never starts this session's run"
   return ("watching %s (buffer %d) for %s; fires once, then call watch_agent again to keep watching; %s")
     :format(label, target, table.concat(list, ", "), how)
 end
@@ -1136,8 +1172,10 @@ end
       .. " table), bufnr = session buffer number }. Whenever the event fires,"
       .. " the entry runs; if it returns a non-empty string, that string is"
       .. " delivered onto the session as a user message through"
-      .. " fn.session_notify (steering if a run is active, an ordinary user"
-      .. " block otherwise). Returns the autocmd id"
+      .. " fn.session_notify: steering if a run is active; otherwise it starts"
+      .. " the session's run, unless spec.wake = false or the user stopped the"
+      .. " session. A bridge on an event that the session's own run or edits"
+      .. " fire starts it again after every run. Returns the autocmd id"
       .. " (remove with vim.api.nvim_del_autocmd). Example: bridge"
       .. " DiagnosticChanged to a hook that reports new errors, and the agent"
       .. " hears about breakage as the user saves.",
@@ -1162,7 +1200,8 @@ return function(spec)
       end)
       if ok and type(s) == "string" and s ~= "" then
         vim.schedule(function()
-          require("straps.registry").try_call("fn.session_notify", session, s, { source = "harness" })
+          if not vim.api.nvim_buf_is_valid(session) or vim.b[session].straps_session ~= true then return end
+          require("straps.registry").try_call("fn.session_notify", session, s, { source = "harness", wake = spec.wake })
         end)
       end
     end,
@@ -1174,43 +1213,58 @@ end
   -- --------------------------------------------------------- fn.session_notify
 
   -- The "harness speaks to an agent" delivery policy, at ONE late-bound name:
-  -- a running session hears it as steering, an idle one as an ordinary user
-  -- block. fn.autocmd_bridge and hook.on_run_end.notify_parent both route
-  -- through here, so redefining delivery changes every channel at once.
+  -- a running session hears it as steering, an idle one is started to read it.
+  -- Every harness and agent message routes through here, so redefining delivery
+  -- changes every channel at once. The mechanism is in straps.delivery.
+  -- fn.start_for_unread decides about steering that a run left unread.
   define({
     name = "fn.session_notify",
     kind = "fn",
     doc = "Deliver a harness-generated user message to a session. Call as"
       .. " (bufnr, text, opts) with opts = { quiet = true } to suppress the"
-      .. " steering toast (for messages the user did not type) and opts.source"
-      .. " = 'harness' (default), 'agent' or 'user' to label the queued entry."
+      .. " steering toast (for messages the user did not type), opts.source"
+      .. " = 'harness' (default), 'agent' or 'user' to label the queued entry,"
+      .. " and opts.wake to say whether it may start an idle session (default"
+      .. " true, or false for source 'user')."
       .. " A session with an active run gets it as steering, drained into the"
       .. " transcript at the next turn boundary (and a spawn_wait in progress"
-      .. " returns early to let it through); an idle session gets an ordinary"
-      .. " user block plus a restored trailing user block, and is not started"
-      .. " here (fn.notify_watchers is the one path that starts an idle"
-      .. " session, for a watch it asked for). Returns 'steer', 'append', or nil"
+      .. " returns early to let it through); an idle session is started to read"
+      .. " it. The message is added to the transcript without a start when"
+      .. " opts.wake is false, the user stopped the session, its transcript ends"
+      .. " with unsent text (the message goes above that text), or the session"
+      .. " cannot start. During a context operation the start waits for its end."
+      .. " Returns 'steer', 'wake' (a start is scheduled), 'append', or nil"
       .. " for an invalid buffer or empty text.",
     source = [==[
 return function(bufnr, text, opts)
-  if type(bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(bufnr) then return end
-  if type(text) ~= "string" or text == "" then return end
-  local loop = require("straps.loop")
-  local source = opts and opts.source or "harness"
-  local quiet = { quiet = opts and opts.quiet or nil, source = source }
-  if source == "user" then loop.note_user_activity(bufnr) end
-  if loop.steer(bufnr, text, quiet) then return "steer" end
-  vim.schedule(function()
-    pcall(function()
-      if not vim.api.nvim_buf_is_valid(bufnr) then return end
-      if loop.steer(bufnr, text, quiet) then return end
-      local state = require("straps.state")
-      if source == "user" then require("straps.provenance").append(bufnr, text) else state.append(bufnr, "user", nil, text) end
-      if source == "user" or source == "agent" then require("straps.relay").message(bufnr, source, text) end
-      state.ensure_trailing_user(bufnr)
-    end)
-  end)
-  return "append"
+  return require("straps.delivery").notify(bufnr, text, opts)
+end
+]==],
+  })
+
+  -- ------------------------------------------------------- fn.start_for_unread
+
+  define({
+    name = "fn.start_for_unread",
+    kind = "fn",
+    doc = "Decide whether a session starts one more run for agent and harness"
+      .. " messages that its ended run did not read. Called as (bufnr, info) at"
+      .. " the run's end, only when such messages are left; return true to start"
+      .. " the run. info.messages lists { text, source, wake, late }: wake is"
+      .. " false when the sender asked for no start, and late is true when the"
+      .. " run was already stopped when the message came. info.read says whether"
+      .. " the run read its queue at least once, and info.stopped whether it was"
+      .. " stopped. With any other result, or after an error, the messages go"
+      .. " into the transcript without a run. The function must not yield: a yield counts as"
+      .. " an error. true does not start a session that"
+      .. " the user stopped or that cannot start. Returning true when info.read"
+      .. " is false and no message is late can restart a session without end.",
+    source = [==[
+return function(bufnr, info)
+  for _, message in ipairs(info.messages) do
+    if message.wake and (message.late or (info.read and not info.stopped)) then return true end
+  end
+  return false
 end
 ]==],
   })
@@ -1261,9 +1315,9 @@ end
     name = "hook.on_run_end.notify_parent",
     kind = "hook",
     doc = "Subscriber to hook.on_run_end: when a SUBAGENT's run ends, deliver a"
-      .. " one-line notice to its parent session (steering if the parent is"
-      .. " running, an ordinary user block if it is idle — never starting the"
-      .. " parent's run), so the parent can keep working instead of blocking in"
+      .. " notice to its parent session (steering if the parent is"
+      .. " running; an idle parent is started to read it, by the rules of"
+      .. " fn.session_notify), so the parent can keep working instead of blocking in"
       .. " spawn_wait. The notice names the child buffer and how to collect it,"
       .. " never its answer text — the child's context stays isolated. Silent"
       .. " for a non-subagent run, a stopped child (:StrapsStop, its parent's"
@@ -1278,7 +1332,7 @@ return function(ctx, reason)
   -- session has no straps_parent, and nvim_buf_is_valid(nil) raises.
   local parent
   pcall(function() parent = vim.b[child].straps_parent end)
-  if type(parent) ~= "number" then return end
+  if type(parent) ~= "number" or parent == child then return end
   if not vim.api.nvim_buf_is_valid(parent) then return end
   local is_session
   pcall(function() is_session = vim.b[parent].straps_session end)
@@ -1300,9 +1354,6 @@ return function(ctx, reason)
   local claimed
   pcall(function() claimed = vim.b[child].straps_spawn_claimed end)
   if claimed then return end
-  local reports = require("straps.call_report")
-  local record = reports.lookup(parent, child)
-  if record and record.claimed and reports.matches(record, ctx) then return end
 
   local registry = require("straps.registry")
   local ok_body, body = pcall(registry.try_call, "fn.spawn_notice", child, reason, false)
@@ -1336,13 +1387,8 @@ end
       .. " 'cancelled' or a stopped run) is not delivered and leaves the watches armed. Each matching"
       .. " watch is removed (one-shot) and gets a `[straps] watched agent"
       .. " <label> (buffer N): <event>` notice, under the watcher's registry"
-      .. " scope: steering if the watcher is running; if it is idle and its"
-      .. " watch has wake = true and the event is not blocked (a redefinition"
-      .. " must keep that exception), the notice is queued and its run is started,"
-      .. " unless the user stopped that session, its trailing prompt holds"
-      .. " unsent text, or it has used config.watch_wake_limit wakes since the"
-      .. " user last sent to it, in which case the notice is appended without a"
-      .. " start. Returns the number of watchers notified.",
+      .. " scope, through fn.session_notify with the watch's wake value."
+      .. " Returns the number of watchers notified.",
     source = [==[
 return function(target, event, reason, cancelled, snapshot)
   if type(target) ~= "number" then return 0 end
@@ -1366,7 +1412,7 @@ return function(target, event, reason, cancelled, snapshot)
       end
     end
     if match then
-      due[#due + 1] = { bufnr = tonumber(key), wake = w.wake ~= false and event ~= "blocked" }
+      due[#due + 1] = { bufnr = tonumber(key), wake = w.wake ~= false }
     else
       kept[key] = w
     end
@@ -1390,13 +1436,6 @@ return function(target, event, reason, cancelled, snapshot)
     .. " call watch_agent again to keep watching."):format(label, target, what)
 
   local registry = require("straps.registry")
-  local loop = require("straps.loop")
-  local state = require("straps.state")
-  local limit = 20
-  pcall(function()
-    local cfg = require("straps").config
-    if cfg and tonumber(cfg.watch_wake_limit) then limit = tonumber(cfg.watch_wake_limit) end
-  end)
 
   local function is_session(b)
     if type(b) ~= "number" or not vim.api.nvim_buf_is_valid(b) then return false end
@@ -1404,43 +1443,13 @@ return function(target, event, reason, cancelled, snapshot)
     return ok and v == true
   end
 
-  local function wake_or_append(watcher, wake)
-    if not is_session(watcher) then return end
-    local prev = registry.set_active_scope(watcher)
-    local ok = pcall(function()
-      if loop.steer(watcher, notice, { quiet = true, source = "harness" }) then return end
-      local paused, wakes = false, 0
-      pcall(function()
-        paused = vim.b[watcher].straps_watch_paused == true
-        wakes = tonumber(vim.b[watcher].straps_watch_wakes) or 0
-      end)
-      local draft = state.last_user_text(watcher)
-      local blank = draft == nil or not draft:match("%S")
-      if wake and not paused and wakes < limit and blank then
-        local queue = vim.b[watcher].straps_steering
-        if type(queue) ~= "table" then queue = {} end
-        queue[#queue + 1] = { text = notice, source = "harness" }
-        vim.b[watcher].straps_steering = queue
-        vim.b[watcher].straps_watch_wakes = wakes + 1
-        loop.start(watcher, { source = "harness" })
-      else
-        registry.try_call("fn.session_notify", watcher, notice, { quiet = true, source = "harness" })
-      end
-    end)
-    registry.set_active_scope(prev)
-    return ok
-  end
-
   local n = 0
   for _, d in ipairs(due) do
     if d.bufnr ~= target and is_session(d.bufnr) then
       n = n + 1
       local prev = registry.set_active_scope(d.bufnr)
-      local steered = loop.steer(d.bufnr, notice, { quiet = true, source = "harness" })
+      pcall(registry.try_call, "fn.session_notify", d.bufnr, notice, { quiet = true, source = "harness", wake = d.wake })
       registry.set_active_scope(prev)
-      if not steered then
-        vim.schedule(function() wake_or_append(d.bufnr, d.wake) end)
-      end
     end
   end
   return n
@@ -1458,7 +1467,7 @@ function M.register_fanout()
   define({
     name = "fn.fanout_limit",
     kind = "fn",
-    doc = "How many files tool.fanout works on at once: config.max_fanout (default 10) clamped to [1, 32]."
+    doc = "How many workers tool.fanout runs at once: config.max_fanout (default 10) clamped to [1, 32]."
       .. " Redefine to compute the limit some other way.",
     source = [==[
 return function()
@@ -1473,33 +1482,39 @@ end
   define({
     name = "tool.fanout",
     kind = "tool",
-    capability = "spawn",
-    doc = "Run one subagent per entry of this session's findings list, every one on the same model, and"
-      .. " return when all of them end. Fill the findings list first with set_findings: one entry per job,"
-      .. " each entry's text an exact, self-contained instruction for that location. A worker sees only the"
-      .. " shared instruction, the entry's path:line and the entry's text. Entries in one file run one after"
-      .. " another, each worker seeing the line where its entry is now; different files run at the same time"
-      .. " (up to fn.fanout_limit files). The first entry's worker starts alone; if it cannot start, no worker"
-      .. " runs and this call fails. Entries are checked and later workers started a few at a time between"
-      .. " editor updates; if the run stops while the entries are checked, no worker starts and every entry"
-      .. " not already skipped is reported cancelled. Workers are gated: with the default allow they read, edit files and"
-      .. " message the parent, and other calls are denied. A message"
-      .. " for this session waits until fanout returns. The result lists each entry's status and its worker's"
-      .. " final answer, then the indices of unfinished entries (skipped and replaced ones excluded) to pass as"
-      .. " entries, for example"
-      .. " with a stronger model. Parameters: model (required) — the provider's model id for every worker;"
-      .. " provider, effort, tools, timeout_ms (optional) — passed to each spawn; instruction"
-      .. " (optional) — shared context put before every entry's task; allow (optional, default {\"edit\"})"
-      .. " — the workers' grants, as in spawn; entries (optional) — 1-based indices into the findings list"
-      .. " to run, default all; they run in findings-list order whatever order entries lists them in.",
+    capability_resolver = "fanout",
+    doc = "Apply the same instruction to many items. Use worker=request when each item's text suffices."
+      .. " Use worker=agent (default) when workers need tools. Choose one source in from: findings=true (default),"
+      .. " tasks, files or a handle (request only). Select items with entries. Results follow source order."
+      .. " Agents use spawn with allow=[\"edit\"] by default. Only agents accept allow, tools, timeout_ms, check"
+      .. " and check_input. The first agent starts alone. If it cannot start, the call fails. Findings in"
+      .. " one file run in sequence with refreshed line numbers. Other items can run in parallel up to fn.fanout_limit."
+      .. " The result lists agent answers and unfinished indices. Requests need schema, max_requests and max_tokens."
+      .. " Only requests accept quote_field and max_output_tokens. One approval covers the batch, retries and corrections."
+      .. " The result includes counts, sample rows and a JSONL handle.",
     input_schema = {
       type = "object",
       properties = {
+        worker = { type = "string", enum = { "agent", "request" } },
+        from = { type = "object", properties = {
+          findings = { type = "boolean", description = "Use this session's findings list. Requests include 20 lines on each side." },
+          tasks = { type = "array", items = { type = "string" } },
+          files = { type = "array", items = { type = "string" } },
+          handle = { type = "string", description = "Session handle, for example capture:3. Requests only." },
+          split = { type = "string", description = "lines:N for files or a handle. Agents that can write cannot split files." },
+        } },
+        schema = { type = "object", description = "JSON schema for each request worker's answer." },
+        max_requests = { type = "integer", description = "Batch request limit including retries and corrections." },
+        max_tokens = { type = "integer", description = "Batch token budget. With a Codex login the limit is an estimate." },
+        max_output_tokens = { type = "integer", description = "Output tokens per request before thinking allowance (default 1024)." },
+        quote_field = { type = "string", description = "Schema field whose non-null value must be a nonempty verbatim quote from the item." },
         model = { type = "string", description = "The provider's model id for every worker." },
         provider = { type = "string", enum = require("straps.provider").provider_names(),
           description = "Provider for every worker (default: this session's)." },
         effort = { type = "string",
           description = "Extended-thinking effort name for every worker (default: this session's)." },
+        check = { type = "string", description = "Bare tool name to run once in the parent after all workers stop." },
+        check_input = { type = "object", description = "Arguments for check. Defaults to {}." },
         instruction = { type = "string", description = "Shared context put before every entry's task." },
         allow = {
           type = "array",
@@ -1508,29 +1523,42 @@ end
         },
         tools = { type = "array", items = { type = "string" }, description = "Restrict every worker to these tool names." },
         entries = { type = "array", items = { type = "integer" },
-          description = "1-based indices into the findings list to run (default all)." },
+          description = "1-based item indices to run in source order (default all)." },
         timeout_ms = { type = "integer", description = "Wall-clock cap per worker in milliseconds (default 600000)." },
       },
       required = { "model" },
     },
     source = [==[
 return function(input, ctx)
+  local items = require("straps.fanout_items").prepare(input, ctx)
+  local workflow = ctx.workflow
+  if workflow then
+    local from = input.from or { findings = true }
+    for _, path in ipairs(from.files or {}) do workflow.file(path, false) end
+    if from.findings and input.worker == "request" then
+      for _, item in ipairs(items) do workflow.file(item.source:match("^(.*):%d+$"), false) end
+    end
+  end
+  if input.worker == "request" then return require("straps.fanout_request").run(input, ctx, items) end
   local registry = require("straps.registry")
   local findings = require("straps.findings")
   local delegation = require("straps.delegation")
+  local checks = require("straps.checks")
+  local check = checks.prepare("fanout", input, ctx)
   if type(ctx.run_parallel) ~= "function" then error("fanout: needs the run context", 0) end
   if type(input.model) ~= "string" or input.model == "" then error("fanout: model must be a non-empty string", 0) end
 
-  local items = findings.get_locations(ctx.bufnr)
+  local use_findings = not input.from or input.from.findings == true
+  local source_name = use_findings and "the findings list" or "the item list"
   local indices = {}
   if input.entries ~= nil then
     if type(input.entries) ~= "table" or #input.entries == 0 then
-      error("fanout: entries must be a non-empty array of indices into the findings list", 0)
+      error("fanout: entries must be a non-empty array of indices into " .. source_name, 0)
     end
     local seen = {}
     for _, n in ipairs(input.entries) do
       if type(n) ~= "number" or n % 1 ~= 0 or n < 1 or n > #items then
-        error(("fanout: entries value %s is not an index into the findings list (1 to %d)"):format(vim.inspect(n), #items), 0)
+        error(("fanout: entries value %s is not an index into %s (1 to %d)"):format(vim.inspect(n), source_name, #items), 0)
       end
       if not seen[n] then
         seen[n] = true
@@ -1541,7 +1569,7 @@ return function(input, ctx)
   else
     for i = 1, #items do indices[i] = i end
   end
-  if #indices == 0 then error("fanout: the findings list is empty", 0) end
+  if #indices == 0 then error("fanout: " .. source_name .. " is empty", 0) end
 
   local function path_of(b)
     local name = ""
@@ -1567,32 +1595,43 @@ return function(input, ctx)
   end
 
   local entries, runnable = {}, {}
-  local pace = require("straps.findings").pacer(ctx)
+  local function add_entry(i)
+    local e = items[i]
+    local entry = { index = i, text = e.text }
+    if use_findings then
+      entry.bufnr, entry.lnum = e.bufnr, tonumber(e.lnum) or 0
+      if workflow then entry.location = ("%s:%d"):format(path_of(e.bufnr), entry.lnum) end
+    else
+      entry.source = e.source
+    end
+    entries[#entries + 1] = entry
+    return entry
+  end
+  local pace = findings.pacer(ctx)
   local stopped_at
   for position, i in ipairs(indices) do
     if not pace() then
       stopped_at = position
       break
     end
-    local e = items[i]
-    local entry = { index = i, bufnr = e.bufnr, text = e.text, lnum = tonumber(e.lnum) or 0 }
-    entries[#entries + 1] = entry
-    local why = skip_reason(e)
+    local entry = add_entry(i)
+    local why = use_findings and skip_reason(items[i])
     if why then
       entry.status = "skipped: " .. why
       event(entry, entry.status)
     else
+      if workflow and use_findings then workflow.file(vim.api.nvim_buf_get_name(entry.bufnr), false) end
       runnable[#runnable + 1] = entry
     end
   end
 
+  local run_ends, run_starts, children = {}, {}, {}
   local function settle(entry, status, answer)
     if entry.status then return end
     if entry.child then pcall(function() vim.b[entry.child].straps_spawn_claimed = nil end) end
     entry.status, entry.answer = status, answer
     event(entry, status)
   end
-  local run_ends, run_starts, children = {}, {}, {}
   local function record_end(ev)
     local b = type(ev.data) == "table" and ev.data.bufnr
     local parent
@@ -1605,7 +1644,7 @@ return function(input, ctx)
     local run_end = run_ends[entry.child]
     local answer = run_end and run_end.answer or require("straps.call_report").answer(entry.child)
     if entry.timed_out then return "timed out (stopped)", answer end
-    if require("straps.loop").running(entry.child) then return "cancelled" end
+    if require("straps.loop").running(entry.child) or require("straps.delivery").pending(entry.child) then return "cancelled" end
     local reason = run_end and run_end.reason
     if not reason then pcall(function() reason = vim.b[entry.child].straps_run_reason end) end
     if reason == "ok" then return "finished", answer end
@@ -1618,11 +1657,18 @@ return function(input, ctx)
     return tonumber(now.lnum)
   end
   local function start(entry, c)
-    local lnum = current_line(entry)
-    if not lnum then return settle(entry, "findings list replaced") end
-    entry.lnum = lnum
     local head = type(input.instruction) == "string" and input.instruction ~= "" and (input.instruction .. "\n\n") or ""
-    local task = ("%sLocation: %s:%d\nTask: %s"):format(head, path_of(entry.bufnr), lnum, entry.text)
+    local task
+    if use_findings then
+      local lnum = current_line(entry)
+      if not lnum then return settle(entry, "findings list replaced") end
+      entry.lnum = lnum
+      task = ("%sLocation: %s:%d\nTask: %s"):format(head, path_of(entry.bufnr), lnum, entry.text)
+    elseif input.from.tasks then
+      task = head .. entry.text
+    else
+      task = ("%sSource: %s\n%s"):format(head, entry.source, entry.text)
+    end
     local out = tostring(registry.call("tool.spawn", {
       task = task, model = input.model, provider = input.provider, effort = input.effort,
       allow = input.allow or { "edit" }, tools = input.tools, timeout_ms = input.timeout_ms,
@@ -1633,25 +1679,37 @@ return function(input, ctx)
     children[child] = true
     event(entry, "started")
   end
+  local timeout_error
   local function collect(entry, c)
-    local stopped_run
-    delegation.wait(c, { entry.child }, { on_timeout = function()
+    local stopped_run, deadline
+    local function timeout()
       entry.timed_out, stopped_run = true, run_starts[entry.child] or 0
-    end })
+      if workflow then
+        deadline = deadline or vim.uv.now() + ((require("straps").config or {}).stop_backstop_ms or 4000) + 1000
+        local ok, err = pcall(workflow.timeout)
+        if not ok then timeout_error = tostring(err) end
+      end
+    end
+    delegation.wait(c, { entry.child }, { on_timeout = timeout })
     pcall(function() vim.b[entry.child].straps_spawn_claimed = true end)
-    local started, limit = vim.uv.now(), 600000
-    pcall(function()
-      started = vim.b[entry.child].straps_spawn_started_ms or started
-      limit = vim.b[entry.child].straps_spawn_timeout_ms or limit
-    end)
-    while require("straps.loop").running(entry.child) do
+    local collected, limit = vim.uv.now(), 600000
+    pcall(function() limit = vim.b[entry.child].straps_spawn_timeout_ms or limit end)
+    while require("straps.loop").running(entry.child) or require("straps.delivery").pending(entry.child) do
+      if deadline and vim.uv.now() >= deadline then
+        workflow.unsettled = true
+        error("fanout: worker failed to stop", 0)
+      end
       local current = run_starts[entry.child] or 0
+      local started = collected
+      pcall(function() started = vim.b[entry.child].straps_spawn_started_ms or started end)
+      if stopped_run ~= current then entry.timed_out = nil end
       if stopped_run ~= current and vim.uv.now() - started >= limit then
-        entry.timed_out, stopped_run = true, current
-        pcall(require("straps.loop").stop, entry.child)
+        timeout()
+        pcall(require("straps.loop").stop, entry.child, { quiet = true })
       end
       c.await(function(resolve) vim.defer_fn(resolve, 50) end)
     end
+    if stopped_run ~= (run_starts[entry.child] or 0) then entry.timed_out = nil end
     settle(entry, outcome(entry))
   end
   local function finalize()
@@ -1666,6 +1724,12 @@ return function(input, ctx)
   end
 
   local function report()
+    if workflow then
+      if workflow.unsettled then error("fanout: worker failed to stop", 0) end
+      if timeout_error then error(timeout_error, 0) end
+      workflow.rows = require("straps.fanout_request").workflow_rows(input, entries, entries)
+      return "fanout: " .. #entries .. " entries"
+    end
     local counts = { finished = 0, timed = 0, unstarted = 0, errors = 0, cancelled = 0, skipped = 0 }
     local rerun, sections = {}, {}
     for _, entry in ipairs(entries) do
@@ -1681,8 +1745,8 @@ return function(input, ctx)
       end
       local worker = entry.child and (" (worker buffer " .. entry.child .. ")") or ""
       local answer = entry.answer and entry.answer ~= "" and ("\n" .. entry.answer) or ""
-      sections[#sections + 1] = ("## %d. %s:%d %s\n%s%s%s"):format(entry.index, path_of(entry.bufnr), entry.lnum,
-        tostring(entry.text), s, worker, answer)
+      local label = entry.source or ("%s:%d %s"):format(path_of(entry.bufnr), entry.lnum, tostring(entry.text))
+      sections[#sections + 1] = ("## %d. %s\n%s%s%s"):format(entry.index, label, s, worker, answer)
     end
     local out = {
       ("fanout: %d entries on %s: %d finished, %d timed out, %d not started, %d errors, %d cancelled, %d skipped")
@@ -1691,8 +1755,8 @@ return function(input, ctx)
     }
     for _, s in ipairs(sections) do out[#out + 1] = s end
     if #rerun > 0 then
-      out[#out + 1] = ("Did not finish: entries = { %s }. These indices refer to the findings list as it stands now;"
-        .. " a later set_findings changes them."):format(table.concat(rerun, ", "))
+      local note = use_findings and " These indices refer to the findings list as it stands now; a later set_findings changes them." or ""
+      out[#out + 1] = ("Did not finish: entries = { %s }."):format(table.concat(rerun, ", ")) .. note
     end
     return table.concat(out, "\n\n")
   end
@@ -1713,18 +1777,19 @@ return function(input, ctx)
     if not ok_first then abort(first, "the first worker did not start", first_err) end
     if not first.child then abort(first, "the first worker did not start", first.answer or first.status) end
 
-    local files, by_buf = {}, {}
+    local groups, by_key = {}, {}
     for _, entry in ipairs(runnable) do
-      if not by_buf[entry.bufnr] then
-        by_buf[entry.bufnr] = {}
-        files[#files + 1] = entry.bufnr
+      local key = use_findings and entry.bufnr or entry.index
+      if not by_key[key] then
+        by_key[key] = {}
+        groups[#groups + 1] = by_key[key]
       end
-      table.insert(by_buf[entry.bufnr], entry)
+      table.insert(by_key[key], entry)
     end
-    local queue = {}
-    for i = 2, #files do queue[#queue + 1] = files[i] end
-    local function run_file(c, list, first_started)
+    local next_group = 2
+    local function run_group(c, list, first_started)
       for k, entry in ipairs(list) do
+        if timeout_error or (workflow and workflow.unsettled) then return end
         local later = not (k == 1 and first_started)
         if later and not require("straps.findings").wait_turn(clock, c) then return end
         local ok, err = pcall(function()
@@ -1736,30 +1801,27 @@ return function(input, ctx)
     end
     local function body(first_body)
       return function(c)
-        if first_body then run_file(c, by_buf[files[1]], true) end
-        local b = table.remove(queue, 1)
-        while b do
-          run_file(c, by_buf[b], false)
-          b = table.remove(queue, 1)
+        if workflow then c.workflow = workflow end
+        if first_body then run_group(c, groups[1], true) end
+        while next_group <= #groups do
+          local list = groups[next_group]
+          next_group = next_group + 1
+          run_group(c, list, false)
         end
       end
     end
     local bodies = { body(true) }
-    for _ = 2, math.min(limit, #files) do bodies[#bodies + 1] = body(false) end
+    for _ = 2, math.min(limit, #groups) do bodies[#bodies + 1] = body(false) end
     ctx.run_parallel(bodies)
     finalize()
     return report()
   end
   if stopped_at then
     for position = stopped_at, #indices do
-      local i = indices[position]
-      local e = items[i]
-      local entry = { index = i, bufnr = e.bufnr, text = e.text, lnum = tonumber(e.lnum) or 0 }
-      entries[#entries + 1] = entry
-      settle(entry, "cancelled")
+      settle(add_entry(indices[position]), "cancelled")
     end
     for _, entry in ipairs(runnable) do settle(entry, "cancelled") end
-    return report()
+    return checks.finish(check, "fanout", input, ctx, report(), "parent cancelled")
   end
   local group = vim.api.nvim_create_augroup(("straps_fanout_%d_%d"):format(ctx.bufnr, vim.uv.hrtime()), {})
   vim.api.nvim_create_autocmd("User", { group = group, pattern = "StrapsRunEnd", callback = record_end })
@@ -1784,12 +1846,12 @@ return function(input, ctx)
       cleanup()
     end, (cfg.stop_backstop_ms or 4000) + 1000)
   end, true)
-  local ok, result = pcall(run)
+  local ok, result = pcall(checks.waiting, ctx, run)
   returned = true
   if type(unregister) == "function" then unregister() end
   cleanup()
   if not ok then error(result, 0) end
-  return result
+  return checks.finish(check, "fanout", input, ctx, result, not next(children) and "all entries skipped" or nil)
 end
 ]==],
   })

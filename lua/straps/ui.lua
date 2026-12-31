@@ -357,10 +357,10 @@ local function tool_fold_summary(name, target, result, width)
     if type(result.is_error) == "boolean" then
       chunks[#chunks + 1] = { " · ", "StrapsRule" }
       local exit = result.exit
-      if result.is_error then
-        chunks[#chunks + 1] = { "failed", "StrapsToolError" }
-      elseif type(exit) == "number" and exit ~= 0 and math.abs(exit) < math.huge and exit % 1 == 0 then
+      if type(exit) == "number" and exit ~= 0 and math.abs(exit) < math.huge and exit % 1 == 0 then
         chunks[#chunks + 1] = { ("exit %d"):format(exit), "StrapsToolError" }
+      elseif result.is_error then
+        chunks[#chunks + 1] = { "failed", "StrapsToolError" }
       else
         chunks[#chunks + 1] = { "ok", "StrapsRule" }
       end
@@ -3158,6 +3158,7 @@ local fold_snapshots = {}
 M._fold_snapshots = fold_snapshots
 local MARKER_LINE = "^%%%%%[straps:[%w_]+%]%%%%"
 local SYSTEM_MARKER = "%%[straps:system]%%"
+local TOOL_RESULT_MARKER = "%%[straps:tool_result]%%"
 
 local function fold_window(win)
   if not vim.api.nvim_win_is_valid(win) then return nil end
@@ -3245,13 +3246,94 @@ local function editing_mode(mode)
   return mode:match("^[iR]") ~= nil
 end
 
+local editing_window
+
+local function fold_record(buf)
+  fold_pending[buf] = fold_pending[buf] or {}
+  return fold_pending[buf]
+end
+
+local function pending_rows(buf, record)
+  local count = vim.api.nvim_buf_line_count(buf)
+  if record.whole then return 0, count end
+  local function line(row) return vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] end
+  local top = math.min(record.first, count - 1)
+  local bottom = math.max(count - record.below, top)
+  while bottom < count and (not line(bottom):match(MARKER_LINE) or vim.startswith(line(bottom), TOOL_RESULT_MARKER)) do
+    bottom = bottom + 1
+  end
+  return top, math.min(bottom + 1, count)
+end
+
+local function update_window_folds(win, top, bottom, reopen_at_cursor)
+  if vim.api.nvim_get_mode().mode:match("^[cr]") then return vim._foldupdate(win, top, bottom) end
+  vim.api.nvim_win_call(win, function()
+    local row, was_open = vim.fn.winline(), vim.fn.foldclosed(".") == -1
+    vim._foldupdate(win, top, bottom)
+    if reopen_at_cursor and was_open and vim.fn.foldclosed(".") ~= -1 then vim.cmd("normal! zv") end
+    local lost = row - vim.fn.winline()
+    if lost > 0 then
+      local cursor = vim.fn.getcurpos()
+      vim.cmd("normal! " .. lost .. vim.keycode("<C-y>"))
+      vim.fn.setpos(".", cursor)
+    end
+  end)
+end
+
+function M._update_pending_folds(buf)
+  local record = fold_pending[buf]
+  if not record then return end
+  local top, bottom = pending_rows(buf, record)
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    if vim.wo[win].foldmethod == "expr" and vim.wo[win].foldexpr == fold_expr then
+      update_window_folds(win, top, bottom, win == vim.api.nvim_get_current_win() or win == editing_window)
+    end
+  end
+  if record.states then M.restore_system_folds(buf, record.states) end
+  fold_pending[buf] = nil
+end
+
+local function restore_columns(cursors)
+  for win, cursor in pairs(cursors) do
+    local now = vim.api.nvim_win_is_valid(win) and vim.fn.getcurpos(win)
+    if now and now[2] == cursor[2] and not vim.deep_equal(now, cursor) then
+      vim.api.nvim_win_call(win, function() vim.fn.setpos(".", cursor) end)
+    end
+  end
+end
+
+local function schedule_fold_update(buf)
+  local record = fold_record(buf)
+  if record.scheduled then return end
+  record.scheduled = true
+  vim.schedule(function()
+    local current = fold_pending[buf]
+    if not current then return end
+    current.scheduled = nil
+    if not editing_mode(vim.api.nvim_get_mode().mode) then return M._update_pending_folds(buf) end
+    local cursors = { [vim.api.nvim_get_current_win()] = vim.fn.getcurpos() }
+    for _, win in ipairs(vim.fn.win_findbuf(buf)) do cursors[win] = vim.fn.getcurpos(win) end
+    local call = ("<Cmd>lua require('straps.ui')._update_pending_folds(%d)<CR>"):format(buf)
+    pcall(vim.cmd, "noautocmd normal! " .. vim.keycode(call))
+    restore_columns(cursors)
+  end)
+end
+
 local function attach_fold_updates(bufnr)
   if fold_attached[bufnr] then return end
   fold_attached[bufnr] = vim.api.nvim_buf_attach(bufnr, false, {
-    on_lines = function(_, buf, _, first)
-      if editing_mode(vim.api.nvim_get_mode().mode) then
-        local draft = require("straps.state").draft_row(buf)
-        if not draft or first <= draft then fold_pending[buf] = fold_pending[buf] or true end
+    on_lines = function(_, buf, _, first, _, new_last)
+      if not editing_mode(vim.api.nvim_get_mode().mode) then return end
+      local draft = require("straps.state").draft_row(buf)
+      local below = vim.api.nvim_buf_line_count(buf) - new_last
+      local record = fold_pending[buf]
+      if not draft or first <= draft then
+        record = fold_record(buf)
+        record.first = math.min(record.first or first, first)
+        record.below = math.min(record.below or below, below)
+        schedule_fold_update(buf)
+      elseif record and record.below then
+        record.below = math.min(record.below, below)
       end
     end,
     on_detach = function(_, buf)
@@ -3269,8 +3351,8 @@ function M.session_view(buf)
     view.windows[win] = vim.api.nvim_win_call(win, vim.fn.winsaveview)
   end
   view.draft = require("straps.state").draft_row(buf)
-  if type(pending) == "table" then
-    view.folds = pending
+  if pending and pending.states then
+    view.folds = pending.states
   else
     local ok, folds = pcall(M.system_fold_states, buf)
     if ok then view.folds = folds end
@@ -3280,7 +3362,11 @@ end
 
 function M.reattach(buf, view)
   attach_fold_updates(buf)
-  if editing_mode(vim.api.nvim_get_mode().mode) then fold_pending[buf] = next(view.folds) and view.folds or true end
+  if editing_mode(vim.api.nvim_get_mode().mode) then
+    local record = fold_record(buf)
+    record.whole, record.states = true, next(view.folds) and view.folds or nil
+    schedule_fold_update(buf)
+  end
   pcall(M.restore_system_folds, buf, view.folds)
   if view.rendered then M.apply_render(buf) end
   if view.language then
@@ -3305,20 +3391,18 @@ function M.restore_cursors(buf, view, same_text)
       if target then vim.api.nvim_win_call(win, function() vim.fn.winrestview(target) end) end
     end
   end
+  require("straps.completion").finish(buf)
 end
 
 local function refresh_pending_folds()
   if editing_mode(vim.api.nvim_get_mode().mode) then return end
-  for buf, states in pairs(fold_pending) do
-    fold_pending[buf] = nil
-    local last = vim.api.nvim_buf_line_count(buf)
-    for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-      if vim.wo[win].foldmethod == "expr" and vim.wo[win].foldexpr == fold_expr then
-        vim._foldupdate(win, 0, last)
-      end
-    end
-    if type(states) == "table" then M.restore_system_folds(buf, states) end
-  end
+  for _, buf in ipairs(vim.tbl_keys(fold_pending)) do M._update_pending_folds(buf) end
+end
+
+local function update_folds_shown_while_editing(buf)
+  if not editing_mode(vim.api.nvim_get_mode().mode) then return end
+  fold_record(buf).whole = true
+  schedule_fold_update(buf)
 end
 
 local function register_fold_lifecycle()
@@ -3334,12 +3418,18 @@ local function register_fold_lifecycle()
       end
     end,
   })
+  vim.api.nvim_create_autocmd("InsertLeave", { group = group, callback = refresh_pending_folds })
+  vim.api.nvim_create_autocmd({ "InsertEnter", "WinEnter" }, {
+    group = group,
+    callback = function() editing_window = vim.api.nvim_get_current_win() end,
+  })
   vim.api.nvim_create_autocmd({ "BufWinEnter", "WinEnter" }, {
     group = group,
     callback = function(ev)
       local win = vim.api.nvim_get_current_win()
       if vim.api.nvim_win_get_buf(win) == ev.buf and vim.bo[ev.buf].filetype == "straps" then
         M.apply_fold_opts(ev.buf, win)
+        if ev.event == "BufWinEnter" then update_folds_shown_while_editing(ev.buf) end
       end
     end,
   })
@@ -3371,6 +3461,7 @@ function M.apply_fold_opts(bufnr, target_win)
         local restored_ok, restored = pcall(M.restore_folds, win)
         if not (restored_ok and restored) then vim.wo[win][0].foldlevel = expanded and 99 or 0 end
         M.apply_window_opts(win)
+        update_folds_shown_while_editing(bufnr)
         if render_on then
           vim.wo[win][0].conceallevel = 2
           vim.wo[win][0].concealcursor = "nc"

@@ -4,7 +4,7 @@ local ctx = { on_cancel = function() end }
 function ctx.await(start)
   local result
   start(function(meta, err) result = { meta, err } end)
-  if not vim.wait(12000, function() return result end) then error("Worker did not finish") end
+  if not vim.wait(12000, function() return result end) then error("The image check did not finish") end
   return result[1], result[2]
 end
 

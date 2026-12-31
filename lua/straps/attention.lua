@@ -219,10 +219,107 @@ function M.wait(ctx, kind)
   end
 end
 
+local modal
+local modal_waiters = {}
+
+function M.modal_open()
+  return modal ~= nil and not (modal.question and modal.question.in_session)
+end
+
+local function release_modal(token)
+  if modal == token then
+    modal = table.remove(modal_waiters, 1)
+    if modal then modal.grant() end
+    return
+  end
+  for i, waiter in ipairs(modal_waiters) do
+    if waiter == token then return table.remove(modal_waiters, i) end
+  end
+end
+
+local function take_modal(token)
+  if modal then
+    modal_waiters[#modal_waiters + 1] = token
+  else
+    modal = token
+    token.grant()
+  end
+end
+
+function M.when_free(fn)
+  local token = {}
+  token.grant = function()
+    vim.schedule(function()
+      if modal ~= token then return end
+      local ok, err = pcall(fn)
+      release_modal(token)
+      if not ok then vim.notify("straps: " .. tostring(err), vim.log.levels.ERROR) end
+    end)
+  end
+  if modal then
+    take_modal(token)
+    return function() release_modal(token) end
+  end
+  modal = token
+  local ok, err = pcall(fn)
+  release_modal(token)
+  if not ok then error(err, 0) end
+end
+
+local function acquire_modal(ctx)
+  local token = { grant = function() end }
+  if not modal then
+    modal = token
+    return token
+  end
+  if not (ctx and ctx.await and coroutine.running()) then return token end
+  ctx.await(function(resolve)
+    token.grant = function() resolve(true) end
+    take_modal(token)
+    if ctx.on_cancel then
+      ctx.on_cancel(function()
+        release_modal(token)
+        resolve(false)
+      end)
+    end
+  end)
+  if modal == token and not (ctx.cancelled and ctx.cancelled()) then return token end
+  release_modal(token)
+end
+
+function M.hold_modal(ctx)
+  local token = acquire_modal(ctx)
+  return token and function() release_modal(token) end
+end
+
+function M.hold_question(ctx, question)
+  local review = require("straps.permission_review")
+  local function cancelled() return ctx.cancelled and ctx.cancelled() end
+  local opened, release_wait = false, function() end
+  if modal or review.review_window() then
+    release_wait = M.wait(ctx, "question")
+    if ctx.on_cancel then ctx.on_cancel(release_wait) end
+  end
+  local token = acquire_modal(ctx)
+  if not token then return release_wait() end
+  token.question = question
+  if review.review_window() and ctx.on_cancel then
+    ctx.on_cancel(function() if not opened then release_modal(token) end end)
+  end
+  while review.review_window() and not cancelled() do
+    ctx.await(function(resolve) vim.defer_fn(resolve, 50) end)
+  end
+  opened = true
+  release_wait()
+  if cancelled() then return release_modal(token) end
+  return function() release_modal(token) end
+end
+
 function M.prompt(ctx, kind, fn, ...)
   local release
   if ctx then
     release = M.wait(ctx, kind)
+    if modal and ctx.on_cancel then ctx.on_cancel(release) end
   elseif enabled and not stopped then
     serial = serial + 1
     local key = "prompt/" .. serial
@@ -233,7 +330,10 @@ function M.prompt(ctx, kind, fn, ...)
   else
     release = function() end
   end
+  local token = acquire_modal(ctx)
+  if not token then return release() end
   local result = { pcall(fn, ...) }
+  release_modal(token)
   release()
   if not result[1] then error(result[2], 0) end
   return unpack(result, 2)

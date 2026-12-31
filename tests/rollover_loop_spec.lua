@@ -509,3 +509,46 @@ it('dispatches and clears an empty steering queue left on the buffer before the 
   check('empty-queue-no-run-error', has(text, 'straps: run error'), false)
   check('empty-queue-drained', vim.b[buf].straps_steering, nil)
 end)
+
+it('repeats a goal attached by a tool call after the rollover that follows it', function()
+  local buf = fixture_session()
+  local system, summaries, requests, claims, attached = vim.system, 0, {}, {}, nil
+  local goal = 'ATTACHED GOAL TEXT'
+  _G.chain_record = function()
+    attached = { require('straps.steering').attach_goal(buf, goal, function(_, claim)
+      claims[#claims + 1] = claim
+      return { status = 'supported', reason = 'REVIEWED' }
+    end, 1) }
+    return 'RESULT ' .. string.rep('a', 70000)
+  end
+  local ok, err = pcall(function()
+    vim.system = function(_, opts, done)
+      local messages = vim.json.decode(opts.stdin).messages
+      local last = messages[#messages]
+      local tail = last.content[#last.content]
+      local part
+      if last.role == 'user' and tail.type == 'text' and vim.startswith(tail.text, 'Write a historical handoff') then
+        summaries = summaries + 1
+        part = { type = 'text', text = 'short handoff' }
+      else
+        requests[#requests + 1] = messages
+        part = #requests == 1 and { type = 'tool_use', id = 'tool-1', name = 'record', input = { n = 1 } } or { type = 'text', text = 'finished' }
+      end
+      vim.schedule(function() reply(opts, done, part) end)
+      return { kill = function() end }
+    end
+    send(buf, 'ORIGINAL HUMAN REQUEST')
+    assert(vim.wait(5000, function() return not loop.running(buf) end, 5), 'live run hung')
+  end)
+  vim.system, _G.chain_record = system, nil
+  assert(ok, err)
+  local successor = requests[2] or {}
+  local last = successor[#successor] or { content = {} }
+  local cue = last.content[#last.content] or {}
+  check('attached-goal-request', attached, { true })
+  check('attached-goal-rollover', { summaries, #requests }, { 1, 2 })
+  check('attached-goal-repeated', { last.role, vim.startswith(cue.text or '', '[straps] Continue the active goal'), has(cue.text or '', goal) },
+    { 'user', true, true })
+  check('attached-goal-no-unrecorded-sender', has(vim.json.encode(successor), 'without a recorded sender'), false)
+  check('attached-goal-reviewed', { claims, vim.b[buf].straps_run_reason }, { { 'finished' }, 'ok' })
+end)

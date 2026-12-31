@@ -41,7 +41,8 @@ local function bash(cmd)
 end
 
 local function assert_refused(cmd, tool)
-  local out = bash(cmd)
+  local ok, out = pcall(bash, cmd)
+  assert.is_false(ok)
   assert(out:match("^bash: refusing"), cmd .. " was not refused, got: " .. out)
   assert(out:find(tool, 1, true), cmd .. " refusal should point at " .. tool .. ", got: " .. out)
 end
@@ -51,7 +52,7 @@ local function call_tool(name, input)
 end
 
 local function assert_ran(cmd)
-  local out = bash(cmd)
+  local _, out = pcall(bash, cmd)
   assert(out:match("^exit code:"), cmd .. " should have run, got: " .. out)
 end
 
@@ -274,7 +275,8 @@ it("fetch_url takes and releases a subprocess slot", function()
 end)
 
 it("huge output is capped before returning to the loop", function()
-  local out = bash("yes x | head -c 400000")
+  local ok, out = pcall(bash, "yes x | head -c 400000; sleep 5")
+  assert.is_false(ok)
   assert(out:find("output truncated", 1, true), "missing truncation note: " .. out:sub(1, 200))
   assert(#out < 300000, "bash returned too much output: " .. #out)
 end)
@@ -492,9 +494,12 @@ it("registry_list accepts kind=skill", function()
 end)
 
 it("reports the signal that killed the command, and only the cause for a timeout or the output cap", function()
-  local out = bash("kill -USR1 $$")
-  local timeout = registry.call("tool.bash", { command = "sleep 5", timeout_ms = 300 }, ctx)
-  local capped = bash([[head -c 400000 /dev/zero | tr '\0' a; sleep 5]])
+  local signal_ok, out = pcall(bash, "kill -USR1 $$")
+  local timeout_ok, timeout = pcall(registry.call, "tool.bash", { command = "sleep 5", timeout_ms = 300 }, ctx)
+  local cap_ok, capped = pcall(bash, [[head -c 400000 /dev/zero | tr '\0' a; sleep 5]])
+  assert.is_false(signal_ok)
+  assert.is_false(timeout_ok)
+  assert.is_false(cap_ok)
   assert(out:find("^exit code: 0 %(killed by signal 10%)\n"), out)
   assert(timeout:find("^exit code: %d+ %(killed: exceeded timeout of 300 ms%)\n"), timeout)
   assert.is_nil(timeout:find("signal", 1, true))

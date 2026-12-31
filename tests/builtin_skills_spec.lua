@@ -450,12 +450,12 @@ local function wipe_quickfix()
   vim.fn.setqflist({}, "f")
 end
 
-local function run_quickfix(input)
+local function run_quickfix(input, expect_failure)
   local ok, out = pcall(registry.call, "tool.run_quickfix", vim.tbl_extend("force", { open = false }, input),
     await_ctx())
   local names = vim.tbl_map(function(it) return vim.api.nvim_buf_get_name(it.bufnr) end, vim.fn.getqflist())
   wipe_quickfix()
-  assert(ok, out)
+  assert.equals(not expect_failure, ok, out)
   return out, names
 end
 
@@ -1029,7 +1029,7 @@ describe("skill.running_checks", function()
     local ok, out = pcall(registry.call, "tool.skills_check_probe", {}, await_ctx())
     registry.remove("tool.skills_check_probe")
     wipe_quickfix()
-    assert(ok, out)
+    assert.is_false(ok, out)
     assert(out:find("exit code: 1", 1, true), out)
     assert(out:find("1 entry", 1, true), out)
   end)
@@ -1038,7 +1038,7 @@ describe("skill.running_checks", function()
     it("omits the raw output and the note when an explicit errorformat matches nothing", function()
       assert(flat:find("run_quickfix never returns the raw output", 1, true)
         and flat:find("only when you passed none", 1, true), "skill no longer states the zero-entries behavior")
-      local out = run_quickfix({ command = "echo raw-probe-line; exit 1", errorformat = "%f|%l|%m" })
+      local out = run_quickfix({ command = "echo raw-probe-line; exit 1", errorformat = "%f|%l|%m" }, true)
       assert(out:find("exit code: 1", 1, true), out)
       assert(out:find("no entries parsed", 1, true), out)
       assert.is_nil(out:find("raw-", 1, true))
@@ -1048,7 +1048,7 @@ describe("skill.running_checks", function()
     it("adds the note when no errorformat was passed", function()
       local efm = vim.go.errorformat
       vim.go.errorformat = "%f|%l|%m"
-      local ok, out = pcall(run_quickfix, { command = "echo raw-probe-line; exit 1" })
+      local ok, out = pcall(run_quickfix, { command = "echo raw-probe-line; exit 1" }, true)
       vim.go.errorformat = efm
       assert(ok, out)
       assert(out:find("note:", 1, true), out)
@@ -1073,13 +1073,13 @@ describe("skill.running_checks", function()
       assert(flat:find('ends its first line with "(killed: exceeded timeout of N ms)"', 1, true)
         and flat:find('a run killed by a signal ends it with "(killed by signal N)"', 1, true),
         "skill no longer states the timeout and signal results")
-      local timeout = run_quickfix({ command = "sleep 5", timeout_ms = 300, errorformat = "%f:%l:%m" })
-      local signal = run_quickfix({ command = "kill -USR1 $$", errorformat = "%f:%l:%m" })
+      local timeout = run_quickfix({ command = "sleep 5", timeout_ms = 300, errorformat = "%f:%l:%m" }, true)
+      local signal = run_quickfix({ command = "kill -USR1 $$", errorformat = "%f:%l:%m" }, true)
       assert(timeout:find("^exit code: 0 %(killed: exceeded timeout of 300 ms%)\n"), timeout)
       assert(signal:find("^exit code: 0 %(killed by signal 10%)\n"), signal)
       assert(flat:find("When the shell survives a child that a signal killed, the result shows exit 128+N without a"
         .. " note.", 1, true), "skill no longer states the surviving-shell case")
-      local child = run_quickfix({ command = "sh -c 'kill -USR1 $$' 2>&1", errorformat = "%f:%l:%m" })
+      local child = run_quickfix({ command = "sh -c 'kill -USR1 $$' 2>&1", errorformat = "%f:%l:%m" }, true)
       assert(child:find("^exit code: 138\n"), child)
     end)
 

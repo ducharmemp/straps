@@ -3,7 +3,7 @@
 -- Covers: read_file reads only the requested range; the session findings store
 -- loads no buffer and places tracking marks when a buffer loads; set_locations
 -- yields between bufadd calls with a run ctx and refuses a session wiped while
--- it yielded; glob runs glob() in a child Neovim through ctx.await and returns
+-- it yielded; glob yields between folders, starts no process and returns
 -- what vim.fn.glob returns; fn.system_prompt_env starts no process in a git
 -- repository and reads the branch from the git directory's HEAD; findings.pacer
 -- yields after a slice and reports a cancel; findings.wait_turn makes a waiter
@@ -52,8 +52,8 @@ local function drive(thunk, bufnr)
     finished = true
   end)
   local ok, err = coroutine.resume(co)
-  if not ok then error(err) end
-  vim.wait(20000, function() return finished end, 10)
+  if not ok then error(err, 0) end
+  vim.wait(20000, function() return finished end, 1)
   assert(finished, "drive: thunk did not finish")
   if failure then error(failure, 0) end
   return out, slices
@@ -264,57 +264,455 @@ end)
 
 -- -------------------------------------------------------------------- glob
 
-it("glob in a child Neovim returns what vim.fn.glob returns and yields", function()
-  local dir = vim.fn.tempname()
-  for _, name in ipairs({ "a.lua", "b.lua", "c.txt", "sub/d.lua", "sub/deep/e.lua", "sub/x.o", ".hidden.lua", "a.bak", "c.h" }) do
-    write(dir .. "/" .. name, "x")
-  end
-  local cwd, wildignore, suffixes = vim.fn.getcwd(), vim.o.wildignore, vim.o.suffixes
-  finally(function()
-    vim.o.wildignore, vim.o.suffixes = wildignore, suffixes
-    vim.cmd.cd(cwd)
-  end)
+local glob_tree = {
+  "a.lua", "B.lua", "_x.lua", "c.txt", ".hidden.lua", "a.bak", "c.h", "noext", "sub/d.lua", "sub/deep/e.lua", "sub/x.o", "sub/.dot/y.lua",
+  "a-b/f.lua", "a b/f.lua", "we[ird/f.lua", "{a,b}/f.lua", "$HOME/f.lua", "~/f.lua", "it's/f.lua", "b\\s/f.lua", "node_modules/m.lua",
+  "caf\195\169/f.lua",
+}
+
+local function glob_folder(names)
+  local dir, cwd = vim.uv.fs_realpath(vim.fn.fnamemodify(vim.fn.tempname(), ":h")) .. "/" .. vim.uv.hrtime(), vim.fn.getcwd()
+  local kept = {}
+  for _, name in ipairs({ "wildignore", "wildignorecase", "fileignorecase", "suffixes", "shell" }) do kept[name] = vim.o[name] end
+  for _, name in ipairs(names) do write(dir .. "/" .. name, "x") end
   vim.cmd.cd(dir)
-  vim.o.wildignore = "*.o"
-  vim.o.suffixes = ""
-  local results = {}
-  for _, pattern in ipairs({ "*.lua", "**/*.lua", "?.lua", "[ab].lua", "{a,c}.*", "sub/*", "*" }) do
-    local out, slices = drive(function(ctx) return registry.call("tool.glob", { pattern = pattern }, ctx) end)
-    local expected = vim.fn.glob(pattern, false, true)
-    results[#results + 1] = { pattern = pattern, out = out, slices = slices, expected = table.concat(expected, "\n") }
+  finally(function()
+    for name, value in pairs(kept) do vim.o[name] = value end
+    for _, name in ipairs({ "GLOB_FOLDER", "GLOB_NAME", "GLOB_RAN", "GLOB_S", "GLOB_X" }) do vim.env[name] = nil end
+    vim.cmd.cd(cwd)
+    vim.fn.delete(dir, "rf")
+  end)
+  return dir
+end
+
+local function expand(pattern, ctx_change)
+  return drive(function(ctx)
+    if ctx_change then ctx_change(ctx) end
+    return require("straps.glob").expand(pattern, ctx)
+  end)
+end
+
+local function with_eager_yields(run)
+  local hrtime, now = vim.uv.hrtime, 0
+  vim.uv.hrtime = function()
+    now = now + 6e6
+    return now
   end
+  local result = vim.F.pack_len(pcall(run))
+  vim.uv.hrtime = hrtime
+  return vim.F.unpack_len(result)
+end
+
+local GLOB_OPTIONS = {
+  { "the default options", {} },
+  { "wildignore", { wildignore = "*.o,*/node_modules/*" } },
+  { "wildignore on a relative folder", { wildignore = "sub/*" } },
+  { "wildignore on the name of a folder", { wildignore = "sub/" } },
+  { "wildignorecase", { wildignorecase = true } },
+  { "fileignorecase", { fileignorecase = true } },
+  { "no suffixes", { suffixes = "" } },
+  { "suffixes with a space", { suffixes = ".txt, .lua" } },
+  { "suffixes that start with a space", { suffixes = " xt" } },
+  { "suffixes with an empty entry", { suffixes = ".lua,,.txt" } },
+  { "suffixes with a second dot", { suffixes = ".tar.lua" } },
+  { "suffixes with a trailing comma", { suffixes = ".lua," } },
+}
+for _, case in ipairs(GLOB_OPTIONS) do
+  it("glob returns the list of vim.fn.glob with " .. case[1], function()
+    local dir = glob_folder(glob_tree)
+    vim.env.GLOB_FOLDER = dir
+    for name, value in pairs(case[2]) do vim.o[name] = value end
+    for _, pattern in ipairs({ "**/*.lua", "**/*", "sub/**/*.lua", "./sub/**/*", dir .. "/**/*.lua", "**/f.lua", "**/[ad]*", "**/deep/*.lua",
+      "**/.*", "*/**/*.lua", "**/*.{lua,txt}", "**", "sub/**", "**/sub/**/*.lua", "**/sub/", "sub/../**/*.txt", "sub//**/*.lua",
+      "**/\\f.lua", "*.lua", "none/**/*.lua", "$GLOB_FOLDER/**/*.lua" }) do
+      local ok, found = with_eager_yields(function() return (expand(pattern)) end)
+      assert(ok, found)
+      assert.are.same(vim.fn.glob(pattern, false, true), found, pattern)
+    end
+  end)
+end
+
+it("glob follows a symlink loop as Vim does", function()
+  local dir = glob_folder({ "a.lua", "sub/d.lua" })
+  assert(vim.uv.fs_symlink("..", dir .. "/sub/loop"))
+  local wanted = vim.fn.glob("**/*.lua", false, true)
+  assert.is_true(#wanted > 40)
+  assert.are.same(wanted, (expand("**/*.lua")))
+end)
+
+it("glob expands a folder pattern in steps and any other pattern in one call", function()
+  local dir = glob_folder(glob_tree)
+  vim.env.GLOB_FOLDER = dir
+  local function yields(pattern)
+    local ok, found, slices = with_eager_yields(function() return expand(pattern) end)
+    assert(ok, found)
+    return slices > 1
+  end
+  for _, pattern in ipairs({ "**/*.lua", "sub/**/*.lua", "./sub/**/*", dir .. "/**/*.lua", "**/f.lua", "**/deep/*.lua" }) do
+    assert.is_true(yields(pattern), pattern)
+  end
+  for _, pattern in ipairs({ "*/**/*.lua", "**/*.{lua,txt}", "sub/**", "**/sub/**/*.lua", "**/sub/", "sub/../**/*.txt", "sub//**/*.lua",
+    "**/\\f.lua", "$GLOB_FOLDER/**/*.lua", "s**/*.lua", "**/'*'" }) do
+    assert.is_false(yields(pattern), pattern)
+  end
+end)
+
+it("glob works 5 ms between two yields", function()
+  glob_folder(glob_tree)
+  local hrtime, now = vim.uv.hrtime, 0
+  vim.uv.hrtime = function()
+    now = now + 1e6
+    return now
+  end
+  local ok, _, slices = pcall(expand, "**/*.lua")
+  vim.uv.hrtime = hrtime
+  assert.is_true(ok)
+  assert.is_true(slices > 1 and slices < 8, "slices: " .. slices)
+end)
+
+local ODD_LISTS = {
+  { "case under fileignorecase", { "_x.lua", "a.lua", "A.lua", "B.lua", "f.lua", "F.lua", "sub/f.lua" }, { fileignorecase = true }, { "**/*.lua", "**/*", "**/f.lua" } },
+  { "invalid UTF-8", { "caf\233.lua", "\195\40.lua", "\200", "\200.lua", "\255.lua", "\195\137", "\195\137.lua", "z.lua" }, {}, { "**/*.lua", "**/*" } },
+  { "a long suffix", { "a" .. ("x"):rep(29), "b.lua", "z" }, { suffixes = ("x"):rep(40) }, { "**/*" } },
+  { "a suffix with a backslash", { "za,b", "zz.b", "zc", "a\\" }, { suffixes = "a\\,b" }, { "**/*" } },
+  { "a ** inside a name", { "sub/x.lua" }, {}, { "s**/*.lua" } },
+}
+for _, case in ipairs(ODD_LISTS) do
+  it("glob returns the list of vim.fn.glob for " .. case[1], function()
+    glob_folder(case[2])
+    for name, value in pairs(case[3]) do vim.o[name] = value end
+    for _, pattern in ipairs(case[4]) do
+      local wanted = vim.fn.glob(pattern, false, true)
+      assert.is_true(#wanted > 0, pattern)
+      assert.are.same(wanted, (expand(pattern)), pattern)
+    end
+  end)
+end
+
+it("glob finds a home folder pattern", function()
+  local dir, home = glob_folder(glob_tree), vim.env.HOME
+  vim.env.HOME = dir
+  local found, wanted = expand("~/sub/**/*.lua"), vim.fn.glob("~/sub/**/*.lua", false, true)
+  vim.env.HOME = home
+  assert.are.same(wanted, found)
+  assert.are.equal(2, #found)
+end)
+
+it("glob yields between folders and keeps the order of a long list", function()
+  local names = {}
+  for i = 1, 700 do names[i] = ("%s%d/%s%d.%s"):format(i % 2 == 0 and "D" or "d", i % 7, i % 3 == 0 and "F" or "f", i, i % 5 == 0 and "bak" or "lua") end
+  glob_folder(names)
+  for _, is_folded in ipairs({ false, true }) do
+    vim.o.fileignorecase, vim.o.suffixes = is_folded, ".bak"
+    local ok, found, slices = with_eager_yields(function() return expand("**/*.*") end)
+    assert(ok, found)
+    assert.are.equal(700, #found)
+    assert.are.same(vim.fn.glob("**/*.*", false, true), found)
+    assert.is_true(slices > 14, "slices: " .. slices)
+  end
+end)
+
+it("glob takes the direct call for folders nested below the limit of Vim", function()
+  glob_folder({ "f.x" })
+  for i = 1, 106 do
+    write(("d/"):rep(i) .. "f.x", "x")
+    if i > 98 then
+      for _, pattern in ipairs({ "**/f.x", "**/*.x" }) do assert.are.same(vim.fn.glob(pattern, false, true), (expand(pattern)), pattern) end
+    end
+  end
+end)
+
+it("glob stops after 30 s when symlinked folders multiply the paths", function()
+  local dir = glob_folder({ "a/x/y/f.js", "b/x/y/f.js", "c/x/y/f.js" })
+  for _, from in ipairs({ "a", "b", "c" }) do
+    for _, to in ipairs({ "a", "b", "c" }) do
+      if from ~= to then assert(vim.uv.fs_symlink("../../../" .. to, ("%s/%s/x/y/%s"):format(dir, from, to))) end
+    end
+  end
+  local glob, direct_calls = vim.fn.glob, 0
+  vim.fn.glob = function(pattern, ...)
+    if pattern == "**/*.js" then
+      direct_calls = direct_calls + 1
+      return {}
+    end
+    return glob(pattern, ...)
+  end
+  local hrtime, now = vim.uv.hrtime, 0
+  vim.uv.hrtime = function()
+    now = now + 5e7
+    return now
+  end
+  local ok, problem = pcall(expand, "**/*.js")
+  vim.uv.hrtime, vim.fn.glob = hrtime, glob
+  assert.is_false(ok)
+  assert.truthy(tostring(problem):find("glob: timed out after 30 s", 1, true), problem)
+  assert.are.equal(0, direct_calls)
+end)
+
+it("glob expands an absolute pattern when its working directory is gone from the start", function()
+  local dir, gone = glob_folder(glob_tree), vim.fn.tempname()
+  local wanted = vim.fn.glob(dir .. "/**/*.lua", false, true)
+  vim.fn.mkdir(gone, "p")
+  vim.cmd.cd(gone)
+  vim.fn.delete(gone, "d")
+  local ok, found = with_eager_yields(function() return (expand(dir .. "/**/*.lua")) end)
+  vim.cmd.cd(dir)
+  assert(ok, found)
+  assert.are.same(wanted, found)
+end)
+
+it("glob treats a folder that cannot be listed as Vim does", function()
+  local dir = glob_folder({ "open/g.lua", "closed/g.lua", "closed/sub/g.lua", "deep/closed/g.lua" })
+  local function set_mode(mode) for _, name in ipairs({ "/closed", "/deep/closed" }) do assert(vim.uv.fs_chmod(dir .. name, mode)) end end
+  set_mode(201)
+  for _, pattern in ipairs({ "**/g.lua", "**/*.lua", "**/closed/g.lua", "closed/**/g.lua", "closed/**/.", "**/sub/g.lua", "**/closed/*.lua", "**/deep/closed/g.lua", "deep/**/closed/g.lua" }) do
+    local wanted, found = vim.fn.glob(pattern, false, true), expand(pattern)
+    if not vim.deep_equal(wanted, found) then set_mode(448) end
+    assert.are.same(wanted, found, pattern)
+  end
+  set_mode(448)
+end)
+
+local function in_named_buffer(line, run)
+  vim.cmd("split | noswapfile edit a/alternate.lua")
+  local alternate = vim.api.nvim_get_current_buf()
+  vim.cmd("noswapfile edit a/named.lua")
+  local named = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(named, 0, -1, false, { line })
+  assert.are.equal(alternate, vim.fn.bufnr("#"))
+  local ok, result = pcall(run)
+  vim.cmd("close!")
+  for _, buf in ipairs({ alternate, named }) do vim.api.nvim_buf_delete(buf, { force = true }) end
+  return ok, result
+end
+
+it("glob takes no text from the current buffer", function()
+  glob_folder({ "%", "%x/a.lua", "#d/a.lua", "#", "<cWORD>/a.lua", "<cfile>", "a/named.lua", "word/a.lua", "sub/%x/a.lua", "%[ab]/b.md", "%x41b/b.md", "A/b.md" })
+  for pattern, count in pairs({ ["**/*.lua"] = 6, ["**/*"] = 22, ["<*"] = 2, ["**/<*"] = 2, ["%x4*"] = 1, ["**/%x4*"] = 1, ["%[%]*"] = 0, ["%*/*.md"] = 2, ["**/b.md"] = 3, ["**/%*"] = 5, ["**/%x/*.lua"] = 2, ["%x/**/*.lua"] = 1, ["#d/**/a.lua"] = 1,
+    ["<cWORD>/**/*"] = 1, ["%"] = 1, ["#"] = 1, ["%*"] = 4, ["<cfile>"] = 1, ["<cWORD>/*"] = 1 }) do
+    local wanted = vim.fn.glob(pattern:gsub("^[%%#<]", "[%0]"), false, true)
+    for _, has_run in ipairs({ true, false }) do
+      local ok, found = in_named_buffer("word", function()
+        if has_run then return (expand(pattern)) end
+        return require("straps.glob").expand(pattern)
+      end)
+      assert(ok, found)
+      assert.are.same(wanted, found, pattern)
+      assert.are.equal(count, #found, pattern)
+    end
+  end
+end)
+
+it("glob takes a leading %, # or < as a plain name with 'wildignorecase' and with an unset variable", function()
+  glob_folder({ "<x", "<cfile>", "<d/a.lua", "%d/a.lua", "%D/b.lua", "%x~", "%X~", "%x", "%X", "<x*", "<X*", "#d/a.lua", "%y", "#y" })
+  vim.env.GLOB_UNSET, vim.env.GLOB_X = nil, "x"
+  assert.are.same({ "", -1, "" }, { vim.fn.expand("%"), vim.fn.bufnr("#"), vim.api.nvim_get_current_line() })
+  vim.o.wildignorecase = true
+  for _, has_fic in ipairs({ false, true }) do
+    vim.o.fileignorecase = has_fic
+    for _, pattern in ipairs({ "<x", "<cfile>", "<d/a.lua", "<d/*.lua", "%d/*.lua", "%d/a.lua", "%y", "#y", "#d/a.lua", "#d/*.lua", "%x~", "%$GLOB_X", "<x\\*" }) do
+      local wanted = vim.fn.glob(pattern, false, true)
+      assert.is_true(#wanted > 0, pattern)
+      local ok, found = in_named_buffer("word", function() return (expand(pattern)) end)
+      assert(ok, found)
+      assert.are.same(wanted, found, pattern .. " " .. tostring(has_fic))
+    end
+  end
+  assert.are.same(vim.fn.glob("#d/$GLOB_UNSET", false, true), (expand("#d/$GLOB_UNSET")))
+end)
+
+it("glob applies 'wildignore' to a name with a leading % or # as Vim does", function()
+  glob_folder({ "real/a.lua", "real/sub/b.lua", "%d/a.lua", "#d/a.lua", "<d/a.lua", "<d>/a.lua", "z.lua" })
+  assert(vim.uv.fs_symlink("real", "#cur"))
+  local counts = {}
+  for _, ignored in ipairs({ "*/#cur/*", "#cur/*", "./*", "?/*", "%d/*", "*/%d/*", "<d/*", "%d/", "#d/", "./<d>/" }) do
+    vim.o.wildignore = ignored
+    for _, pattern in ipairs({ "**/*.lua", "#cur/*.lua", "#cur/", "#cur/**/*.lua", "%d/*.lua", "%d/**/*.lua", "%d/", "#d/*", "#d/**/*.lua", "<d/*.lua", "<d>/**/*.lua" }) do
+      local wanted = vim.fn.glob(pattern, false, true)
+      local is_prefixed = (ignored == "./*" or ignored == "?/*") and (pattern == "**/*.lua" or pattern:find("^<d>"))
+      local ok, found = in_named_buffer("word", function() return (expand(pattern)) end)
+      assert(ok, found)
+      if is_prefixed then wanted = vim.tbl_filter(function(path) return not vim.startswith(path, "<d>") end, wanted) end
+      assert.are.same(wanted, found, ignored .. " " .. pattern)
+      counts[pattern] = math.max(counts[pattern] or 0, #wanted)
+    end
+  end
+  for pattern, count in pairs(counts) do assert.is_true(count > 0, pattern) end
+end)
+
+it("glob changes no ./ inside a path or from a variable", function()
+  glob_folder({ "<a>/x./y", "<a>/x./<b>", "<a>b", "c" })
+  vim.env.GLOB_S, vim.env.GLOB_UNSET = "b ./c", nil
+  for pattern, wanted in pairs({ ["<a>/*/y"] = { "<a>/x./y" }, ["<a>/*/<b>"] = { "<a>/x./<b>" }, ["<a>$GLOB_S$GLOB_UNSET"] = { "<a>b", "./c" } }) do
+    assert.are.same(wanted, vim.fn.glob(pattern, false, true), pattern)
+    assert.are.same(wanted, (expand(pattern)), pattern)
+  end
+end)
+
+it("glob runs no command from the text under the cursor", function()
+  local dir = glob_folder({ "<cWORD>/a.lua" })
+  for _, pattern in ipairs({ "**/*.lua", "<cWORD>", "<cWORD>/**/*.lua", "<cWORD>/*" }) do
+    for _, run_ctx in ipairs({ true, false }) do
+      local ok, out = in_named_buffer("`touch${IFS}marker`", function()
+        if run_ctx then return (drive(function(ctx) return registry.call("tool.glob", { pattern = pattern }, ctx) end)) end
+        return (registry.call("tool.glob", { pattern = pattern }, { bufnr = 0 }))
+      end)
+      assert(ok, out)
+      assert.truthy(out:find("<cWORD>", 1, true) == 1, out)
+      assert.is_nil(vim.uv.fs_stat(dir .. "/marker"), pattern)
+    end
+  end
+end)
+
+local function glob_tool(pattern)
+  return pcall(registry.call, "tool.glob", { pattern = pattern }, { bufnr = 0 })
+end
+
+it("the glob tool refuses a pattern in which a shell could run a command", function()
+  local dir = glob_folder({ "x" })
+  vim.o.shell = vim.fn.exepath("bash")
+  for _, open in ipairs({ "${", "$\\{", "{$,x}{" }) do
+    local pattern = open .. "GLOB_RAN:=\\$(touch marker)}" .. open .. "GLOB_RAN@P}"
+    vim.env.GLOB_RAN = nil
+    pcall(vim.fn.glob, pattern)
+    assert.is_truthy(vim.uv.fs_stat(dir .. "/marker"), pattern)
+    vim.fn.delete(dir .. "/marker")
+    vim.env.GLOB_RAN = nil
+    local ok, problem = glob_tool(pattern)
+    assert.is_false(ok, pattern)
+    assert.truthy(tostring(problem):find("every $ must start $NAME or ${NAME}", 1, true), problem)
+    assert.is_nil(vim.uv.fs_stat(dir .. "/marker"), pattern)
+  end
+  for _, pattern in ipairs({ "$\n{GLOB_RAN:=\\$(touch marker)}$\n{GLOB_RAN@P}", "$GLOB_UNSET\n{touch,marker}", "'\n{touch,marker}\n" }) do
+    local ok, problem = glob_tool(pattern)
+    assert.is_false(ok, pattern)
+    assert.truthy(tostring(problem):find("must not contain a line break", 1, true), problem)
+    assert.is_nil(vim.uv.fs_stat(dir .. "/marker"), pattern)
+  end
+end)
+
+it("the glob tool accepts variables beside braces and a plain $", function()
+  local dir = glob_folder({ "a.lua", "b.txt", "c$" })
+  vim.env.GLOB_FOLDER, vim.env.GLOB_NAME = dir, "a"
+  for pattern, wanted in pairs({ ["${GLOB_FOLDER}/*.lua"] = dir .. "/a.lua", ["$GLOB_FOLDER/{a,b}.*"] = dir .. "/a.lua\n" .. dir .. "/b.txt",
+    ["${GLOB_NAME}.{lua,txt}"] = "a.lua", ["c$"] = "c$" }) do
+    local ok, out = glob_tool(pattern)
+    assert(ok, out)
+    assert.are.equal(wanted, out, pattern)
+  end
+end)
+
+it("glob runs no command from a folder name", function()
+  local dir = glob_folder({ "`touch marker`/f.lua" })
+  assert.are.same({ "`touch marker`/f.lua" }, (expand("**/*.lua")))
+  assert.is_nil(vim.uv.fs_stat(dir .. "/marker"))
+end)
+
+local function on_first_yield(action)
+  return function(ctx)
+    local await, count = ctx.await, 0
+    ctx.await = function(start)
+      count = count + 1
+      if count == 1 then action(ctx) end
+      return await(start)
+    end
+  end
+end
+
+it("glob stays in its working directory and leaves the new one alone", function()
+  local dir = glob_folder(glob_tree)
+  local wanted = vim.fn.glob("**/*.lua", false, true)
+  local ok, found = with_eager_yields(function()
+    return (expand("**/*.lua", on_first_yield(function() vim.cmd("vsplit | lcd /") end)))
+  end)
+  local after = vim.uv.cwd()
+  vim.cmd.close()
+  assert(ok, found)
+  assert.are.same(wanted, found)
+  assert.are.equal("/", after)
+  assert.are.equal(dir, vim.uv.cwd())
+end)
+
+it("glob says that its working directory is gone", function()
+  local dir = glob_folder(glob_tree)
+  local ok, problem = with_eager_yields(function()
+    return expand("**/*.lua", on_first_yield(function()
+      vim.cmd.cd("/")
+      vim.fn.delete(dir, "rf")
+    end))
+  end)
+  assert.is_false(ok)
+  assert.truthy(tostring(problem):find("glob: cannot return to the working directory " .. dir .. ": ENOENT", 1, true), problem)
+  assert.are.equal("/", vim.uv.cwd())
+end)
+
+it("glob follows an option that changes while it yields", function()
+  glob_folder(glob_tree)
+  for name, value in pairs({ wildignore = "*/sub/*", suffixes = ".tar.gz", fileignorecase = not vim.o.fileignorecase, wildignorecase = true }) do
+    local kept = vim.o[name]
+    local ok, found = with_eager_yields(function()
+      return (expand("**/*.lua", on_first_yield(function() vim.o[name] = value end)))
+    end)
+    local wanted = vim.fn.glob("**/*.lua", false, true)
+    vim.o[name] = kept
+    assert(ok, found)
+    assert.are.same(wanted, found, name)
+  end
+end)
+
+it("glob stops when the run is cancelled, also during the sort", function()
+  local dir = glob_folder(glob_tree)
+  for _, last in ipairs({ 1, 15 }) do
+    local yields = 0
+    local ok, problem = with_eager_yields(function()
+      return expand("**/*.lua", function(ctx)
+        local await = ctx.await
+        ctx.await = function(start)
+          yields = yields + 1
+          return await(start)
+        end
+        ctx.cancelled = function() return yields >= last end
+      end)
+    end)
+    assert.are.same({ false, last }, { ok, yields })
+    assert.truthy(tostring(problem):find("glob: the run was cancelled", 1, true), problem)
+    assert.are.equal(dir, vim.uv.cwd())
+  end
+end)
+
+it("glob stops after 30 s", function()
+  glob_folder(glob_tree)
+  local hrtime, now = vim.uv.hrtime, 0
+  vim.uv.hrtime = function()
+    now = now + 4e9
+    return now
+  end
+  local ok, problem = pcall(expand, "**/*.lua", on_first_yield(function() vim.cmd("vsplit | lcd /") end))
+  vim.uv.hrtime = hrtime
+  local after = vim.uv.cwd()
+  vim.cmd.close()
+  assert.is_false(ok)
+  assert.truthy(tostring(problem):find("glob: timed out after 30 s expanding **/*.lua; narrow the pattern", 1, true), problem)
+  assert.are.equal("/", after)
+end)
+
+it("the glob tool starts no process and reports an invalid pattern alike with and without a run", function()
+  glob_folder(glob_tree)
+  local system, started = vim.system, 0
+  vim.system = function(...)
+    started = started + 1
+    return system(...)
+  end
+  local out = drive(function(ctx) return registry.call("tool.glob", { pattern = "**/*.lua" }, ctx) end)
+  assert.is_false((pcall(expand, "**/a}")))
   local ok, err = pcall(drive, function(ctx) return registry.call("tool.glob", { pattern = "{a" }, ctx) end)
   local sync_ok, sync_err = pcall(registry.call, "tool.glob", { pattern = "{a" }, { bufnr = 0 })
-  for _, r in ipairs(results) do
-    assert.are.equal(r.expected, r.out, "pattern " .. r.pattern)
-    assert.is_true(r.slices > 1, "glob did not yield for " .. r.pattern)
-  end
-  assert.is_false(ok)
-  assert.is_false(sync_ok)
-  assert.are.equal(tostring(sync_err), tostring(err))
-end)
-
-it("glob runs in place when the child cannot start", function()
-  local system = vim.system
-  vim.system = function() error("no spawn") end
-  finally(function() vim.system = system end)
-  local ok, out = pcall(drive, function(ctx) return registry.call("tool.glob", { pattern = "lua/straps/*.lua" }, ctx) end)
   vim.system = system
-  assert(ok, out)
-  assert.are.equal(table.concat(vim.fn.glob("lua/straps/*.lua", false, true), "\n"), out)
-  assert.are.equal(0, registry.subprocess_state().in_flight)
-end)
-
-it("glob reports a child that was killed and releases its subprocess slot", function()
-  local ok, err = pcall(drive, function(ctx)
-    local cancels = {}
-    ctx.on_cancel = function(fn) cancels[#cancels + 1] = fn end
-    vim.schedule(function() for _, fn in ipairs(cancels) do fn() end end)
-    return registry.call("tool.glob", { pattern = "**/*" }, ctx)
-  end)
-  assert.is_false(ok)
-  assert.truthy(tostring(err):find("glob: the glob process failed", 1, true), tostring(err))
-  assert.are.equal(0, registry.subprocess_state().in_flight)
+  assert.are.equal(table.concat(vim.fn.glob("**/*.lua", false, true), "\n"), out)
+  assert.are.equal(0, started)
+  assert.are.same({ false, false }, { ok, sync_ok })
+  assert.truthy(tostring(err):find("^glob: invalid pattern .*E220"), err)
+  assert.are.equal(tostring(sync_err), tostring(err))
 end)
 
 -- ---------------------------------------------------------- env prompt git

@@ -3529,6 +3529,8 @@ your tool calls and streamed text live as you work.
   if subagents_section then
     parts[#parts + 1] = [[# Subagents
 
+- Before spawning writers, define a check tool if your grants permit it. Run it once to confirm it passes or fails as expected.
+  Pass its bare name as check to spawn for feedback and spawn_wait for the combined result. Read the reported status: guards can withhold results and concurrent writes can make them inconclusive.
 - spawn launches a subagent in its own session buffer and returns
   IMMEDIATELY with a handle (its buffer number); the child runs
   concurrently. spawn_wait{ buffers = {...} } then blocks until the named
@@ -3554,19 +3556,21 @@ your tool calls and streamed text live as you work.
 - send_message{to=<child bufnr>, text} redirects a running child (it
   arrives as steering at the child's next turn boundary); a child uses
   send_message{to="parent"} for a blocker or a collision that cannot wait
-  for its final answer. Neither starts the recipient's run.
+  for its final answer. Both start an idle recipient's run, unless the user
+  stopped it. Do not answer a message that needs no reply: two sessions that
+  always answer keep starting each other.
 - watch_agent{to=<bufnr>} subscribes you to another session's run_end and
   closed; events= replaces that list with any of run_start, run_end,
   blocked, closed. When an event fires, a [straps] notice reaches you, and
   starts your run if you are idle. Each watch fires once, on its first
   matching event, and is then removed with all its events; call it again
   to keep watching. A run_end watch on your own child sends a notice beside
-  the subagent completion notice; only the watch starts you when idle.
+  the subagent completion notice; each starts you when idle.
   blocked means the session started waiting on the user for a permission
-  or question answer, and does not start your run; the wait may
+  or question answer; the wait may
   have ended by the time you read the notice. On a blocked notice, tell
-  the user which agent waits and on what; do not send_message it to retry
-  or work around the prompt.
+  the user in text which agent waits and on what; do not call ask_user for
+  that, and do not send_message it to retry or work around the prompt.
 - The child sees NONE of this conversation: write the task complete and
   self-contained, including every path, constraint, and the exact shape
   of the answer you want back.
@@ -3589,12 +3593,21 @@ your tool calls and streamed text live as you work.
     if require("straps.registry").get("tool.fanout") then
       parts[#parts] = parts[#parts] .. [[
 
-- fanout runs many small, independent, exactly specified edits on a
-  cheaper model: put one entry per edit in the findings list with
-  set_findings, each entry's text a complete instruction for that line,
-  then call fanout{model=...}. Each worker sees only instruction, the
-  entry's path:line and its text. It returns every entry's status and
-  the entries to re-run, for example with a stronger model.]]
+- Use fanout to apply the same instruction to many items. Choose
+  worker="request" when each item's text suffices: supply schema,
+  max_requests and max_tokens. Review the JSONL rows with peek. Choose
+  worker="agent" (default) when the work needs tools. Use from.tasks or
+  from.files, or put one task per location in set_findings and
+  then call fanout{model=...}. Agents default to edit access; pass
+  allow={} for read-only work. Use entries to retry unfinished items.]]
+    end
+    if not opts.subagent and require("straps.registry").get("tool.workflow") then
+      parts[#parts] = parts[#parts] .. [[
+
+- Use workflow for a Lua script that must resume after an interruption.
+  Keep step names stable. Pass returns to step.spawn for a typed answer.
+  Run step.check after step.each. Report a child's error or timeout even
+  when the check passes.]]
     end
   end
 
@@ -3809,10 +3822,13 @@ Extend on these triggers, as they happen:
   sessions; for a hook or fn, offer to add it to .straps.lua.
 - A tool failed the same way twice: redefine the tool so the failure
   cannot recur, instead of working around it again.
+]] .. (opts.can_define == false and [[- Use the check you were given. If you were given none, report the command you would run.
+]] or [[
 - You ran the project's build, test or lint command for the first time:
   register it as a tool right then (tool.run_tests, tool.lint) instead of
   retyping bash strings for the rest of the session. Learn these commands
   from the task you are doing — do not survey the repo just to find them.
+]]) .. [[
 - Something took visibly more steps than it should have -- a build that
   needed an env var you found by reading CI config, an API whose real
   behavior contradicts its docs: store what you learned as a skill so the
@@ -3898,14 +3914,17 @@ your grants, and a child spawned without allow is read-only.]]
     if opts.readonly then
       sub[#sub + 1] = [[This is a READ-ONLY session: every write tool is denied without
 prompting, except send_message{to="parent"}, which is allowed so you can
-report a blocker to the session that spawned you (it is appended there if
-that session is idle, and read at its next turn if it is running, ending a
-spawn_wait it is blocked in), and watch_agent / unwatch_agent for any agent.
+report a blocker to the session that spawned you (an idle parent is started
+to read it unless the user stopped it, and a running one reads it at its next
+turn, ending a spawn_wait it is blocked in), and watch_agent / unwatch_agent for any agent.
 Watches may wake this session to audit another agent. Session skill definitions
 through registry_define are classified read and are also permitted, although
 they change the session registry. Investigate and report; do not attempt other
 writes or workarounds, and mark
 conclusions you could not verify empirically as such.]]
+    end
+    if opts.check then
+      sub[#sub + 1] = "Call " .. opts.check .. " to check your work before you finish. Other agents may be editing the same files, so a failure can come from their unfinished work."
     end
     if type(opts.tools) == "table" and #opts.tools > 0 then
       sub[#sub + 1] = "Your tool set is restricted to: "
@@ -4024,10 +4043,10 @@ Handing off, when you genuinely need a peer to do something:
 - send_message{to=<peer bufnr>, text="<message>"} delivers it onto that
   session, framed with your label so it renders as `agent N` there and is
   never read as the user. A running peer sees it at the top of its next turn;
-  an idle peer finds it appended and is NOT started — it reads it when the
-  user next sends. Write it as an instruction or a fact the peer can act on.
-- In an ungated session each send goes through the confirm gate unless the
-  spawn category is granted. A readonly/allow-gated session may message only
+  an idle peer is started to read it, unless the user stopped it, its
+  transcript ends with unsent text, or it cannot start; the message then waits
+  in its transcript. Write it as an instruction or a fact the peer can act on.
+- An ungated session's sends need no confirmation. A readonly/allow-gated session may message only
   its parent, its own children, or immediate siblings sharing a valid session
   parent when granted; to="parent" always goes through. Readonly and
   allow-gated sessions may watch and unwatch any agent without a grant.

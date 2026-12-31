@@ -2022,6 +2022,9 @@ return function(input, ctx)
     end
     error(msg, 0)
   end
+  local workflow = require("straps.workflow_observe")
+  workflow.written(ctx and ctx.bufnr, from_full)
+  workflow.written(ctx and ctx.bufnr, to_full)
   local extras = {}
   if applied then
     local files
@@ -2216,6 +2219,9 @@ return function(input, ctx)
       ok_rn, rn_err = false, "file was not moved"
     end
     if ok_rn then
+      local workflow = require("straps.workflow_observe")
+      workflow.written(ctx and ctx.bufnr, e.from)
+      workflow.written(ctx and ctx.bufnr, e.to)
       moved[#moved + 1] = string.format("%s -> %s", relname(e.from), relname(e.to))
     else
       failed[#failed + 1] = string.format("%s -> %s: %s", relname(e.from), relname(e.to), tostring(rn_err))
@@ -2358,6 +2364,7 @@ return function(input, ctx)
     end
     error(msg, 0)
   end
+  require("straps.workflow_observe").written(ctx and ctx.bufnr, full)
   local extras = {}
   if applied then
     local files
@@ -2537,6 +2544,7 @@ return function(input, ctx)
   for _, e in ipairs(entries) do
     local ok_rm, succ, rm_err = pcall(os.remove, e.path)
     if ok_rm and succ == true then
+      require("straps.workflow_observe").written(ctx and ctx.bufnr, e.path)
       deleted[#deleted + 1] = relname(e.path)
       wipe_buf_keep_windows(e.buf)
     else

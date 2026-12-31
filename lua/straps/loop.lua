@@ -11,6 +11,9 @@ local unpack = unpack or table.unpack
 -- a later package.loaded / require substitution made from inside a run.
 local registry = require("straps.registry")
 local reports = require("straps.call_report")
+local records = require("straps.run_records")
+local delivery = require("straps.delivery")
+local workflow_finish = require("straps.workflow_finish")
 
 -- bufnr -> { cancelled, cancel_fns, await_seq, done }
 local runs = {}
@@ -18,6 +21,41 @@ local operation
 local child_ctx, start_body
 local transaction_faults = {}
 local context_reservations, context_consumer = {}, nil
+local parallel_contexts = {}
+local parallel_owners = setmetatable({}, { __mode = "k" })
+
+function M.in_body(owner)
+  local function belongs(co)
+    while co and co ~= owner do co = parallel_owners[co] end
+    return co == owner
+  end
+  if belongs(coroutine.running()) then return true end
+  for co in pairs(parallel_owners) do
+    if coroutine.status(co) == "normal" and belongs(co) then return true end
+  end
+  return false
+end
+
+function M.stopping(bufnr)
+  return runs[bufnr] and runs[bufnr].cancelled == true
+end
+
+function M.take_parallel_context()
+  local co = coroutine.running()
+  local record = parallel_contexts[co]
+  if not record then return end
+  parallel_contexts[co] = nil
+  return record.owner, record.parent, record.ctx
+end
+
+local function release_parallel(run)
+  for co, release in pairs(run.parallel or {}) do
+    if coroutine.status(co) == "suspended" or coroutine.status(co) == "dead" then
+      release()
+      run.parallel[co] = nil
+    end
+  end
+end
 
 local function transaction_fault(bufnr, run, status)
   transaction_faults[bufnr] = status
@@ -28,6 +66,7 @@ local function transaction_fault(bufnr, run, status)
     active.transaction_terminal = true
     active.pending_emissions = nil
     active.done, active.cancelled = true, true
+    release_parallel(active)
     active.await_seq = active.await_seq + 1
     for _, fn in ipairs(active.cancel_fns) do handlers[#handlers + 1] = fn end
     active.cancel_fns = {}
@@ -35,6 +74,7 @@ local function transaction_fault(bufnr, run, status)
   if main then reports.finish(bufnr, main) end
   if main and main.after_stop then vim.schedule(main.after_stop.abort) end
   runs[bufnr], context_reservations[bufnr] = nil, nil
+  delivery.context_ended(bufnr)
   for active in pairs(affected) do
     if active.diag_teardown then pcall(active.diag_teardown) end
   end
@@ -73,11 +113,6 @@ local function get_config()
   local cfg = (ok and type(straps) == "table" and rawget(straps, "config")) or {}
   return {
     max_turns = cfg.max_turns or 128,
-    -- Soft stop: end the run after this many CONSECUTIVE stalled turns (a turn
-    -- is stalled when every tool call in it errored, or it repeats a
-    -- (tool,input) call already made this run). This is the real
-    -- spinning-catcher; max_turns is only the hard backstop, so it can be
-    -- generous. 0 disables the detector (max_turns alone bounds the run).
     stall_limit = cfg.stall_limit or 6,
     -- A turn that ends (no tool_use) with no visible text after a tool call is
     -- the "runs a command then goes silent" symptom. Nudge the model up to
@@ -173,11 +208,12 @@ end
 
 local function record_reason(bufnr, reason, run)
   local record = reports.lookup(vim.b[bufnr].straps_parent, bufnr)
-  if record and reports.matches(record, run.ctx) then record.reason, record.stopped = reason, run.cancelled == true end
+  if record then reports.end_run(record, run, reason, run.cancelled == true) end
 end
 
 local function finish_events(bufnr, reason, run)
   if transaction_faults[bufnr] then return end
+  records.finish(run, reason)
   require("straps.attention").finish(bufnr, run, reason)
   pcall(function() vim.b[bufnr].straps_status = "idle" end)
   pcall(function() vim.b[bufnr].straps_run_reason, vim.b[bufnr].straps_run_stopped = reason, run.cancelled == true end)
@@ -198,13 +234,16 @@ local function crashed(bufnr, run, err)
     if run.image then run.image.revoke(); run.image = nil end
     reports.finish(bufnr, run)
     run.done = true
+    release_parallel(run)
   end
   runs[bufnr] = nil
   if run then
     pcall(pair_turn, bufnr, run)
+    pcall(function() require("straps.state").ensure_trailing_user(bufnr) end)
     pcall(return_steering, bufnr, run)
   end
   finish_events(bufnr, "error", run or {})
+  if run then delivery.run_ended(bufnr, run) end
   vim.notify("straps: run crashed: " .. tostring(err), vim.log.levels.ERROR)
 end
 
@@ -372,6 +411,7 @@ parallel_runner = function(ctx, bufnr, run)
     local results, pending, resolve_all = {}, #bodies, nil
     if not run.cancelled then
       for i, body in ipairs(bodies) do
+        if run.cancelled or run.done then break end
         local function finish(ok, value)
           if results[i] then return end
           results[i] = { ok = ok, value = value }
@@ -654,6 +694,20 @@ local function finish_tool(ctx, block, cfg, run, attempt)
   return post_tool(ctx, block, cfg, ok, normalize_result(ok, result), matched, observed)
 end
 
+function M.workflow_call(name, input, ctx)
+  if name ~= "spawn" and name ~= "fanout" then error("workflow: invalid tool", 0) end
+  local block = { name = name, input = input }
+  local allowed, reason, execute, discard = gate_tool(ctx, block)
+  if not allowed then error(reason, 0) end
+  if ctx.cancelled() then discard(); error("workflow cancelled", 0) end
+  local ok, raw = execute(ctx)
+  local text = normalize_result(ok, raw)
+  local passed, result = post_tool(ctx, block, { max_tool_result_bytes = #text }, ok, text)
+  if not passed then error(result, 0) end
+  if result ~= text then error("workflow: a hook changed the " .. name .. " result", 0) end
+  return result
+end
+
 local command_tools = { bash = true, run_in_terminal = true, run_quickfix = true }
 
 local handle_tools = { tee = true, peek = true }
@@ -708,7 +762,7 @@ local function append_tool_result(bufnr, block, ok, result, run, attempt, observ
     management.release(bufnr)
   end
   require("straps.state").append(bufnr, "tool_result",
-    { id = block.id, is_error = not ok, exit = ok and exit_code(block.name, tostring(result)) or nil }, tostring(result))
+    { id = block.id, is_error = not ok, exit = exit_code(block.name, tostring(result)) }, tostring(result))
   if attempt then reports.appended(attempt) end
   if run and run.turn_appended then run.turn_appended[block] = true end
   if observed and run and not run.cancelled then
@@ -740,6 +794,7 @@ end
 
 local function fire_cancel_handlers(run)
   run.cancelled = true
+  release_parallel(run)
   run.pending_emissions, run.partial = nil, nil
   if run.stream then
     for _, item in pairs(run.stream.items) do item.partial = nil end
@@ -783,7 +838,9 @@ operation = function(bufnr, fn)
     end)
     if not ok then err = err or failure end
     run.done = true
+    release_parallel(run)
     if context_reservations[bufnr] == run then context_reservations[bufnr] = nil end
+    delivery.context_ended(bufnr)
     if err then vim.notify("straps: context operation failed: " .. tostring(err), vim.log.levels.ERROR) end
   end
   run.fail = done
@@ -844,6 +901,7 @@ child_ctx = function(parent_ctx, bufnr, finish, run)
     cancelled = parent_ctx.cancelled,
     activity = parent_ctx.activity,
     forget_call = parent_ctx.forget_call,
+    note_command_exit = parent_ctx.note_command_exit,
     parent_ctx = parent_ctx,
   }
   ctx.await = function(start)
@@ -864,6 +922,7 @@ child_ctx = function(parent_ctx, bufnr, finish, run)
         local prev_scope = registry.set_active_scope(bufnr)
         local ok, err = coroutine.resume(co, unpack(args, 1, args.n))
         registry.set_active_scope(prev_scope)
+        if run.cancelled or run.done then release_parallel(run) end
         if not ok then finish(false, tostring(err)) end
       end)
     end)
@@ -873,13 +932,25 @@ child_ctx = function(parent_ctx, bufnr, finish, run)
 end
 
 start_body = function(parent_ctx, bufnr, run, finish, body)
+  local owner = coroutine.running()
   local co = coroutine.create(function()
+    local self = coroutine.running()
     local cctx = child_ctx(parent_ctx, bufnr, finish, run)
-    body(cctx)
+    parallel_contexts[self] = { owner = owner, parent = parent_ctx, ctx = cctx }
+    parallel_owners[self] = owner
+    local release = registry.bind_parallel()
+    run.parallel = run.parallel or {}
+    run.parallel[self] = release
+    local ok, err = pcall(body, cctx)
+    release()
+    parallel_owners[self] = nil
+    run.parallel[self] = nil
+    if not ok then error(err, 0) end
   end)
   local prev_scope = registry.set_active_scope(bufnr)
   local ok_resume, err = coroutine.resume(co)
   registry.set_active_scope(prev_scope)
+  if run.cancelled or run.done then release_parallel(run) end
   if not ok_resume then finish(false, err) end
 end
 
@@ -948,6 +1019,15 @@ local function begin_diagnostics(ctx, run, bufnr)
   return d
 end
 
+local function command_recorder(item)
+  return function(code)
+    if type(code) == "number" and code ~= 0 then item.command_exit = code end
+  end
+end
+
+local function counts_as_stall_error(ok, item)
+  return not ok and not (item and item.command_exit)
+end
 local function run_segments(bufnr, ctx, run, cfg, blocks)
   local state = require("straps.state")
   local out = { n_calls = 0, n_errors = 0 }
@@ -961,7 +1041,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
     end
     append_tool_result(bufnr, block, ok, text, run, matched, observed)
     finish_image(run, image, ok, text, run.turn_appended[block])
-    if not ok then
+    if counts_as_stall_error(ok, items[block]) then
       out.n_errors = out.n_errors + 1
       out.last_error = text
     end
@@ -969,7 +1049,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
     progress(bufnr, ctx, { type = "tool_done", name = block.name, is_error = not ok })
   end
   local i = 1
-  while i <= #blocks and not run.cancelled do
+  while i <= #blocks and not run.cancelled and not out.finished do
     local seg, preview = {}, {}
     ctx.batch_preview = function(path)
       return preview[state.path_key(path)]
@@ -1003,7 +1083,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
       else
         item.final = reason
       end
-      if ends_gate_run(block) then break end
+      if ends_gate_run(block) or (block.name == "finish" and workflow_finish.owns(bufnr)) then break end
     end
     ctx.batch_preview = nil
 
@@ -1017,7 +1097,9 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
         diag.current = block
         local t0 = vim.uv.hrtime()
         item.image = begin_image(run, ctx, block)
+        ctx.note_command_exit = command_recorder(item)
         item.ok, item.raw, item.matched, item.observed = item.run(ctx, item.attempt)
+        ctx.note_command_exit = nil
         if item.image then dispatches[coroutine.running()] = nil end
         item.executed = true
         item.ms = math.floor((vim.uv.hrtime() - t0) / 1e6)
@@ -1040,6 +1122,13 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
         if texts[block] then text = text .. "\n" .. texts[block] end
         local observed
         ok, text, item.matched, observed = post_tool(ctx, block, cfg, ok, text, item.matched, item.observed)
+        if ok and block.name == "finish" and workflow_finish.owns(bufnr) and not run.cancelled then
+          if text == s and workflow_finish.accept(bufnr, item.raw) then
+            out.finished = true
+          else
+            ok, text = false, "finish: Straps could not confirm the answer after processing the result"
+          end
+        end
         record(block, ok, text, item.ms, item.matched, observed)
       else
         record(block, false, item.final or CANCELLED_TEXT, 0)
@@ -1048,7 +1137,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
   end
   for j = i, #blocks do
     out.n_calls = out.n_calls + 1
-    record(blocks[j], false, CANCELLED_TEXT, 0)
+    record(blocks[j], false, out.finished and "Straps skipped this call after finish" or CANCELLED_TEXT, 0)
   end
   run.turn_blocks, run.turn_items, run.turn_appended = nil, nil, nil
   out.cancelled = run.cancelled
@@ -1056,7 +1145,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
 end
 
 --- A steering queue entry as (text, source). Entries are { text, source }
---- tables, plus phone = true for a phone message; a legacy plain string is
+--- tables, plus phone, wake and late (see M.steer); a legacy plain string is
 --- the user's.
 function M.steering_entry(entry)
   if type(entry) == "string" then return entry, "user" end
@@ -1066,34 +1155,77 @@ function M.steering_entry(entry)
   return nil, nil
 end
 
---- User activity on a session re-arms watch wakes: the wake count returns to
---- zero and a :StrapsStop pause is lifted.
+local function each_descendant(bufnr, visit)
+  local children = {}
+  for _, child in ipairs(vim.api.nvim_list_bufs()) do
+    local parent = vim.b[child].straps_parent
+    if type(parent) == "number" then
+      children[parent] = children[parent] or {}
+      table.insert(children[parent], child)
+    end
+  end
+  local seen = { [bufnr] = true }
+  local function walk(parent)
+    for _, child in ipairs(children[parent] or {}) do
+      if not seen[child] then
+        seen[child] = true
+        if visit(child, parent) ~= false then walk(child) end
+      end
+    end
+  end
+  walk(bufnr)
+end
+
+function M.user_activity(bufnr)
+  return vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].straps_user_activity or 0
+end
+
+--- User activity on a session lifts its :StrapsStop pause and the pauses its
+--- descendants inherited from a stop above them.
 function M.note_user_activity(bufnr)
-  if transaction_faults[bufnr] then return end
-  pcall(function()
-    vim.b[bufnr].straps_watch_wakes = 0
-    vim.b[bufnr].straps_watch_paused = nil
+  if transaction_faults[bufnr] or not vim.api.nvim_buf_is_valid(bufnr) then return end
+  vim.b[bufnr].straps_user_activity = M.user_activity(bufnr) + 1
+  vim.b[bufnr].straps_watch_paused, vim.b[bufnr].straps_pause_inherited = nil, nil
+  each_descendant(bufnr, function(child)
+    if vim.b[child].straps_watch_paused ~= true then return end
+    if vim.b[child].straps_pause_inherited ~= true then return false end
+    vim.b[child].straps_watch_paused, vim.b[child].straps_pause_inherited = nil, nil
   end)
 end
 
---- The user's stop: cancel the run and pause watch wakes for the session
---- until the user sends to it again. Cascaded and timeout stops call M.stop.
-function M.user_stop(bufnr)
+--- The user's stop: cancel the run and every run below it, and pause wakes for
+--- the whole tree until the user sends to it again. A report_calls child that
+--- the user restarted keeps its run and the runs below it. Cascaded and timeout
+--- stops call M.stop.
+function M.user_stop(bufnr, opts)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
-  if transaction_faults[bufnr] then return end
-  pcall(function() require("straps.context_ui").cancel(bufnr) end)
-  pcall(function() vim.b[bufnr].straps_watch_paused = true end)
-  return M.stop(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) then return end
+  if not transaction_faults[bufnr] then pcall(function() require("straps.context_ui").cancel(bufnr) end) end
+  vim.b[bufnr].straps_watch_paused, vim.b[bufnr].straps_pause_inherited = true, nil
+  local below, kept = {}, {}
+  each_descendant(bufnr, function(child, parent)
+    if vim.b[child].straps_watch_paused ~= true then
+      vim.b[child].straps_watch_paused, vim.b[child].straps_pause_inherited = true, true
+    end
+    kept[child] = kept[parent]
+      or (runs[child] ~= nil and runs[child].source == "user" and not reports.can_stop(parent, child, runs[child]))
+    if runs[child] and not runs[child].cancelled and not kept[child] then below[#below + 1] = child end
+  end)
+  local stopped = M.stop(bufnr, { quiet = #below > 0 or (opts and opts.quiet) })
+  for _, child in ipairs(below) do
+    if runs[child] and not runs[child].cancelled then M.stop(child) end
+  end
+  return stopped
 end
 function M.stop_then(bufnr, finish, abort)
   local run = runs[bufnr]
   if not run or run.after_stop or transaction_faults[bufnr] then return abort() end
   run.after_stop = {
     finish = function()
-      if runs[bufnr] or transaction_faults[bufnr] then return abort() end
-      finish()
+      if runs[bufnr] or transaction_faults[bufnr] then return abort(run.drained) end
+      finish(run.drained)
     end,
-    abort = abort,
+    abort = function() abort(run.drained) end,
   }
   M.user_stop(bufnr)
 end
@@ -1188,7 +1320,8 @@ local function review_goal(bufnr, ctx, run, tick, content, last_turn)
   local ok, verdict = pcall(goal.review, ctx, table.concat(claim, "\n"), current)
   local valid, why = current()
   if not valid then
-    if not run.cancelled and runs[bufnr] == run and vim.api.nvim_buf_is_loaded(bufnr) and drain_steering(bufnr) then return end
+    local active = not run.cancelled and runs[bufnr] == run and vim.api.nvim_buf_is_loaded(bufnr)
+    if active and not last_turn and drain_steering(bufnr) then return end
     return run.cancelled and "cancelled" or "unverified", why
   end
   if not ok then return "unverified", "review failed: " .. tostring(verdict) end
@@ -1255,10 +1388,6 @@ local function run_turns(bufnr, ctx, run)
     max_turns = vim.b[bufnr].straps_max_turns or max_turns
   end)
 
-  -- Stall detection state: run.stall counts CONSECUTIVE stalled turns (reset
-  -- by any productive turn); seen_calls records (tool.name .. input) of every
-  -- tool call so far, so a repeat is a stall signal. A turn is stalled when it
-  -- issued tool calls AND every one errored, OR any was an exact repeat.
   run.stall = 0
   run.seen_calls = {}
   local stall_limit = cfg.stall_limit or 0
@@ -1282,6 +1411,7 @@ local function run_turns(bufnr, ctx, run)
     run.turns = turn
     state.ensure_loaded(bufnr)
     if drain_steering(bufnr) then continuation = nil end
+    run.drained = true
     -- Per-turn seam, before the parse that builds this turn's request: the
     -- default notice tells the agent which model/effort it is running on and
     -- re-announces a mid-run switch (the pickers write vim.b between turns).
@@ -1424,6 +1554,7 @@ local function run_turns(bufnr, ctx, run)
       ctx.continue_guard = function(route) return can_continue() == true and vim.deep_equal(route, continuation.route) end
     end
     local dispatched, resp, observation
+    local tokens = records.dispatch(bufnr, run)
     local steered = false
     local rollover = require("straps.rollover")
     rollover.clear(bufnr)
@@ -1458,6 +1589,7 @@ local function run_turns(bufnr, ctx, run)
       ctx.rollover_observe = nil
       ctx.rollover_guard = nil
     end
+    if dispatched then records.usage(tokens, resp) end
     ctx.continue_guard = nil
     continuation = nil
     flush_emissions(bufnr, run)
@@ -1648,6 +1780,7 @@ local function run_turns(bufnr, ctx, run)
             if pending == 0 and resolve_batch then resolve_batch() end
           end
           start_body(ctx, bufnr, run, finish, function(cctx)
+            cctx.note_command_exit = command_recorder(job)
             finish(finish_tool(cctx, block, cfg, job.run, job.attempt))
             if run.turn_items then run.turn_items[block] = { executed = true } end
           end)
@@ -1667,7 +1800,7 @@ local function run_turns(bufnr, ctx, run)
           ok, result = false, "run cancelled before this tool executed"
         end
         append_tool_result(bufnr, block, ok, result, run, job.matched, job.observed)
-        if not ok then
+        if counts_as_stall_error(ok, job) then
           n_errors = n_errors + 1
           last_error = result
         end
@@ -1682,14 +1815,17 @@ local function run_turns(bufnr, ctx, run)
       if outcome.any_repeat then any_repeat = true end
       if outcome.any_new then any_new = true end
       if outcome.cancelled then return cancelled_note() end
+      if outcome.finished then return "ok" end
     end
 
-    -- Classify the turn for the stall detector. A turn with no tool calls is
-    -- never a stall (it is either the final answer or steering). A turn that
-    -- did work is stalled when every call errored, or when every call was an
-    -- exact repeat of an earlier one (no new distinct call this turn) — a
-    -- turn that also made progress on something new is not spinning.
-    -- Consecutive stalls accumulate; a productive turn resets.
+    if run.requested_goal and n_calls > 0 then
+      run.goal, run.requested_goal = run.requested_goal, nil
+      run.goal.attached_turn = turn
+      if resp.refused or resp.complete ~= true or (resp.stop_reason ~= "tool_use" and resp.stop_reason ~= "end_turn") then
+        return "unverified", resp.refused and "provider refused the request" or "incomplete response: " .. tostring(resp.stop_reason)
+      end
+    end
+
     if stall_limit > 0 and n_calls > 0 then
       local stalled = (n_errors == n_calls) or (any_repeat and not any_new)
       run.stall = stalled and (run.stall + 1) or 0
@@ -1738,7 +1874,11 @@ local function run_turns(bufnr, ctx, run)
         end
       end
       local refused = resp.refused or resp.stop_reason == "refusal"
-      if n_calls == 0 and not has_text and not refused then
+      if workflow_finish.owns(bufnr) and not refused and resp.stop_reason == "end_turn" and resp.complete ~= false
+        and not resp.progress_only then
+        local reason = workflow_finish.remind(bufnr)
+        if reason then return reason end
+      elseif n_calls == 0 and not has_text and not refused then
         if resp.stop_reason == "max_tokens" then
           harness_note(bufnr,
             "the model hit max_tokens without producing a visible answer"
@@ -1764,7 +1904,7 @@ local function run_turns(bufnr, ctx, run)
           log(bufnr, { ev = "blank_end", cause = "end_turn", turn = turn })
           return "blank"
         end
-      elseif not drain_steering(bufnr) then
+      elseif turn == max_turns or not drain_steering(bufnr) then
         -- A steering message typed while the model streamed its final answer
         -- still gets acted on: drain, and if anything arrived, keep looping.
         if refused then
@@ -1780,6 +1920,7 @@ local function run_turns(bufnr, ctx, run)
           and n_calls == 0 and not image_request and route_current(resp.continue_route) then
           state.persist(bufnr)
           continuation = { tick = rendered_tick, route = resp.continue_route }
+        elseif run.goal and run.goal.attached_turn == turn then
         elseif run.goal then
           if resp.progress_only then return "unverified", "invalid progress continuation" end
           if stream.differs or not original_history or rendered_tick ~= text_version(bufnr) then
@@ -1804,8 +1945,8 @@ local function run_turns(bufnr, ctx, run)
 end
 
 --- Start a run for bufnr (default: current buffer). One active run per buffer.
---- opts.source names who started it ("user" by default, "harness" for a
---- watch wake); a user start re-arms watch wakes.
+--- opts.source names who started it ("user" by default, "agent" or "harness"
+--- for a run that a message started); a user start lifts a :StrapsStop pause.
 function M.start(bufnr, opts)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if require('straps.image_commands').pending(bufnr) then
@@ -1837,15 +1978,16 @@ function M.start(bufnr, opts)
   registry.freeze_guards()
   local state = require("straps.state")
 
-  pcall(function() vim.b[bufnr].straps_run_reason, vim.b[bufnr].straps_run_stopped = nil, nil end)
+  pcall(function() vim.b[bufnr].straps_run_reason, vim.b[bufnr].straps_run_stopped, vim.b[bufnr].straps_run_timed_out = nil, nil, nil end)
   if source == "user" then M.note_user_activity(bufnr) end
 
-  local run = { cancelled = false, cancel_fns = {}, await_seq = 0, done = false, turns = 0 }
+  local run = { cancelled = false, cancel_fns = {}, await_seq = 0, done = false, turns = 0, source = source }
   if type(opts) == "table" and opts.goal then
     run.goal = { text = opts.goal.text, review = opts.goal.review, remaining = opts.goal.remaining }
   end
   run.image = require("straps.images").begin(bufnr, type(opts) == "table" and opts.image_ticket)
   runs[bufnr] = run
+  records.start(bufnr, run)
   reports.start(bufnr, run, type(opts) == "table" and opts.call_report or nil)
   local ctx = new_ctx(bufnr, run)
   run.ctx = ctx
@@ -1869,6 +2011,7 @@ function M.start(bufnr, opts)
     pcall(vim.api.nvim_buf_clear_namespace, bufnr, stream_ns, 0, -1)
     if run.image then run.image.revoke(); run.image = nil end
     run.done = true
+    release_parallel(run)
     if transaction_faults[bufnr] then
       if run.diag_teardown then pcall(run.diag_teardown) end
       runs[bufnr] = nil
@@ -1904,6 +2047,7 @@ function M.start(bufnr, opts)
     pcall(return_steering, bufnr, run)
     runs[bufnr] = nil
     finish_events(bufnr, reason, run)
+    delivery.run_ended(bufnr, run)
     -- all windows: subagent finishing updates the parent's count
     pcall(function() require("straps.ui").redraw_status(true) end)
   end)
@@ -1921,18 +2065,34 @@ function M.start(bufnr, opts)
   return true
 end
 
+function M.goal_attachable(bufnr)
+  local run = runs[bufnr]
+  if not run or run.done or run.cancelled then return nil, "no active run" end
+  if run.goal or run.requested_goal then return nil, "goal already active" end
+  return true
+end
+
+function M.attach_goal(bufnr, goal)
+  local ready, reason = M.goal_attachable(bufnr)
+  if not ready then return nil, reason end
+  runs[bufnr].requested_goal = { text = goal.text, review = goal.review, remaining = goal.remaining }
+  return true
+end
+
 function M.can_start(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if transaction_faults[bufnr] then return false, "fault" end
   if context_reservations[bufnr] then return false, "context" end
   if runs[bufnr] then return false, "running" end
+  if require("straps.image_commands").pending(bufnr) then return false, "image" end
   return true
 end
 
 --- Request cancel: flip the flag and invoke registered cancel handlers.
 --- The run notices between turns / tool calls and ends with a note.
-function M.stop(bufnr)
+function M.stop(bufnr, opts)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
+  delivery.cancel(bufnr)
   require("straps.images").cancel(bufnr)
   require('straps.image_commands').cancel(bufnr)
   if transaction_faults[bufnr] then return end
@@ -1940,7 +2100,7 @@ function M.stop(bufnr)
   local pending = context_reservations[bufnr]
   if pending then cancel_operation(pending) end
   if not run then
-    if pending then return true end
+    if pending or (opts and opts.quiet) then return pending ~= nil end
     vim.notify("straps: no active run for this buffer", vim.log.levels.WARN)
     return
   end
@@ -1955,6 +2115,7 @@ function M.stop(bufnr)
   -- descend again (which also bounds a straps_parent cycle).
   if first_stop then
     for _, b in ipairs(vim.api.nvim_list_bufs()) do
+      if not runs[b] and vim.b[b].straps_parent == bufnr then delivery.cancel(b) end
       if b ~= bufnr and runs[b] and not runs[b].cancelled then
         local parent
         pcall(function() parent = vim.b[b].straps_parent end)
@@ -2024,17 +2185,20 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
 --- if no run is active (callers fall back to M.start) — so the return value
 --- is also the atomic "is a run active" test, with no window between the check
 --- and the enqueue. The queue lives in vim.b straps_steering as { text, source }
---- entries, plus phone = true for opts.phone; vim.b tables are snapshots, so
---- copy-modify-write. opts is { quiet, source, phone }: source is "user"
---- (default), "harness" or "agent", and quiet suppresses only the user-facing
---- toast. A legacy boolean opts is quiet, and a quiet legacy caller is the
+--- entries, plus phone = true for opts.phone and wake = false for a message
+--- that must not start a run after this one ends, and late = true when the
+--- run was already stopped; vim.b tables are snapshots,
+--- so copy-modify-write. opts is { quiet, source, phone, wake }: source is
+--- "user" (default), "harness" or "agent", and quiet suppresses only the
+--- user-facing toast. A legacy boolean opts is quiet, and a quiet legacy caller is the
 --- harness.
 function M.steer(bufnr, text, opts)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if transaction_faults[bufnr] then return false end
-  local quiet, source, phone
+  local quiet, source, phone, wake
   if type(opts) == "table" then
     quiet, source, phone = opts.quiet, opts.source or "user", opts.phone or nil
+    if opts.wake == false then wake = false end
   else
     quiet, source = opts, opts and "harness" or "user"
   end
@@ -2046,7 +2210,7 @@ function M.steer(bufnr, text, opts)
   if type(queue) ~= "table" then
     queue = {}
   end
-  queue[#queue + 1] = { text = text, source = source, phone = phone }
+  queue[#queue + 1] = { text = text, source = source, phone = phone, wake = wake, late = run.cancelled or nil }
   vim.b[bufnr].straps_steering = queue
   if source == "user" then M.note_user_activity(bufnr) end
   progress(bufnr, run.ctx, { type = "steer_queued" })
@@ -2054,6 +2218,11 @@ function M.steer(bufnr, text, opts)
     vim.notify("straps: steering queued", vim.log.levels.INFO)
   end
   return true
+end
+
+function M.run_record(bufnr)
+  local run = runs[bufnr]
+  return run and run.record
 end
 
 function M.running(bufnr)

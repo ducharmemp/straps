@@ -186,7 +186,7 @@ function M.approve(ctx, facts, validate)
   end
   if ctx.on_cancel then ctx.on_cancel(clear_pending) end
   local ok_review, choice = pcall(require("straps.dock").confirm, ctx, function()
-    return vim.fn.confirm(title, "&Yes\n&No", 2)
+    return require("straps.attention").prompt(ctx, "permission", vim.fn.confirm, title, "&Yes\n&No", 2)
   end, { relay = true, name = "spawn provider disclosure", title = title, target = label,
     choices = { { key = "y", label = "Yes", index = 1 }, { key = "n", label = "No", index = 2 } } })
   if pending[ctx.bufnr] ~= ticket then return false, "spawn: provider disclosure review expired" end
@@ -239,6 +239,19 @@ function M.wait(ctx, buffers, opts)
   opts = opts or {}
   local loop = require("straps.loop")
   local reports = require("straps.call_report")
+  local delivery = require("straps.delivery")
+  local function busy(child)
+    return loop.running(child) or delivery.pending(child)
+  end
+  local function halt(child)
+    if loop.running(child) then pcall(loop.stop, child) else delivery.cancel(child) end
+  end
+  local function follow_up(record, child)
+    local _, source = delivery.pending(child)
+    if source == "agent" then return true end
+    local later = reports.later(record)
+    return later ~= nil and not later.ended
+  end
 
   local children, records, waiting, bad = {}, {}, {}, {}
   for _, b in ipairs(buffers) do
@@ -247,21 +260,20 @@ function M.wait(ctx, buffers, opts)
     if ok_valid then
       children[#children + 1] = child
       records[child] = record
-      if not record or reports.active(record) then waiting[#waiting + 1] = child end
+      if not record or reports.active(record) or follow_up(record, child) then waiting[#waiting + 1] = child end
     else
       bad[#bad + 1] = child
     end
   end
+  if opts.check and #bad > 0 then error("spawn_wait: invalid child handle", 0) end
+  local pending_child
 
   local function in_run(child)
-    return not records[child] or reports.active(records[child])
+    local record = records[child]
+    return not record or reports.active(record) or follow_up(record, child)
   end
   local function claim(child, value)
-    if records[child] then
-      records[child].claimed = value
-    else
-      pcall(function() vim.b[child].straps_spawn_claimed = value end)
-    end
+    pcall(function() vim.b[child].straps_spawn_claimed = value end)
   end
   for _, c in ipairs(waiting) do claim(c, true) end
   pcall(function()
@@ -289,42 +301,53 @@ function M.wait(ctx, buffers, opts)
   end)
 
   local timed_out = {}
+  if opts.check then
+    for _, child in ipairs(children) do
+      local record = records[child]
+      if record then timed_out[child] = (reports.later(record) or record).timed_out
+      elseif vim.api.nvim_buf_is_valid(child) then timed_out[child] = vim.b[child].straps_run_timed_out end
+    end
+  end
   local woken = false
   local function steering_queued()
+    if opts.workflow then return false end
     local queue
     pcall(function() queue = vim.b[ctx.bufnr].straps_steering end)
     return type(queue) == "table" and #queue > 0
   end
   local unregister
   local ok_wait, wait_err = pcall(function()
-    if #waiting == 0 then return end
+    if #waiting == 0 and not opts.check then return end
     if ctx.on_cancel then
       unregister = ctx.on_cancel(function()
         for _, c in ipairs(waiting) do
-          if in_run(c) and loop.running(c) then pcall(loop.stop, c) end
+          if in_run(c) and busy(c) then halt(c) end
           claim(c, nil)
         end
       end, true)
     end
+    ::wait_for_runs::
     ctx.await(function(resolve)
-      local starts = {}
-      for _, c in ipairs(waiting) do
-        local started = vim.uv.now()
-        pcall(function() started = vim.b[c].straps_spawn_started_ms or started end)
-        starts[c] = started
+      local wait_started = vim.uv.now()
+      local function started_at(c)
+        local ok, started = pcall(function() return vim.b[c].straps_spawn_started_ms end)
+        return ok and started or wait_started
       end
       local function poll()
         local pending = false
         for _, c in ipairs(waiting) do
-          if in_run(c) and loop.running(c) then
+          if in_run(c) and busy(c) and not (opts.check and loop.stopping(c)) then
+            claim(c, true)
             local limit = 600000
             pcall(function() limit = vim.b[c].straps_spawn_timeout_ms or 600000 end)
-            if vim.uv.now() - starts[c] >= limit then
+            if vim.uv.now() - started_at(c) >= limit then
               timed_out[c] = true
+              if records[c] then (reports.later(records[c]) or records[c]).timed_out = true end
+              if vim.api.nvim_buf_is_valid(c) then vim.b[c].straps_run_timed_out = true end
               if opts.on_timeout then pcall(opts.on_timeout, c) end
-              pcall(loop.stop, c)
+              halt(c)
             else
-              pending = true
+              pending, timed_out[c] = true, nil
             end
           end
         end
@@ -339,7 +362,25 @@ function M.wait(ctx, buffers, opts)
       end
       poll()
     end)
-    ctx.await(function(resolve) vim.defer_fn(resolve, 200) end)
+    if not opts.check then
+      ctx.await(function(resolve) vim.defer_fn(resolve, 200) end)
+      if not woken and not (ctx.cancelled and ctx.cancelled()) then
+        for _, c in ipairs(waiting) do
+          if in_run(c) and busy(c) and not timed_out[c] then goto wait_for_runs end
+        end
+      end
+    elseif not woken then
+      local deadline = vim.uv.now() + 10000
+      while not (ctx.cancelled and ctx.cancelled()) do
+        pending_child = nil
+        for _, child in ipairs(children) do
+          if busy(child) then pending_child = child; break end
+        end
+        if not pending_child or vim.uv.now() >= deadline then break end
+        if steering_queued() then woken = true; break end
+        ctx.await(function(resolve) vim.defer_fn(resolve, 50) end)
+      end
+    end
   end)
   if type(unregister) == "function" then unregister() end
   for _, c in ipairs(waiting) do claim(c, nil) end
@@ -354,20 +395,28 @@ function M.wait(ctx, buffers, opts)
     pcall(function() task = vim.b[child].straps_task or "" end)
     local record = records[child]
     local result = { child = child, task = task, where = where, answer = "" }
-    if not timed_out[child] and woken and in_run(child) and loop.running(child) then
+    if not timed_out[child] and woken and in_run(child) and busy(child) then
       result.status = "still running"
     else
-      result.answer = record and (record.answer or "") or reports.answer(child)
+      local later = reports.later(record)
+      if record and not later then
+        result.answer = record.answer or ""
+      else
+        result.answer = later and later.ended and later.answer or reports.answer(child)
+      end
+      if record then result.reason, result.stopped = reports.outcome_of(record) end
       result.status = timed_out[child] and "timed out (stopped)" or "finished"
       if record and record.status == "unavailable" then result.status = "initial run unavailable" end
-      if timed_out[child] and record and reports.active(record) then
+      if opts.check and busy(child) then
+        result.status, stop_pending = timed_out[child] and "timed out (stop pending)" or "still running", true
+      elseif timed_out[child] and record and reports.active(record) then
         result.status, stop_pending = "timed out (stop pending)", true
       end
     end
     if record then result.report = reports.render(record) end
     results[#results + 1] = result
   end
-  return { children = results, bad = bad, early = woken, stop_pending = stop_pending }
+  return { children = results, bad = bad, early = woken, stop_pending = stop_pending, pending_child = pending_child }
 end
 
 return M

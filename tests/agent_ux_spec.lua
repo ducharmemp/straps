@@ -290,7 +290,7 @@ end)
 it("run_in_terminal reports a nonzero exit code and keeps the buffer without a window", function()
   local wins_before = #vim.api.nvim_list_wins()
   local sb = session_buf()
-  local out = drive(function(ctx)
+  local out = drive_err(function(ctx)
     return registry.call("tool.run_in_terminal", { command = "exit 3" }, ctx)
   end, 15000, { bufnr = sb })
   assert(out:find("exit code: 3", 1, true), "expected exit code 3:\n" .. out:sub(1, 200))
@@ -304,7 +304,7 @@ it("run_in_terminal stops a job that exceeds timeout_ms", function()
   local wins_before = #vim.api.nvim_list_wins()
   local sb = session_buf()
   local t0 = vim.uv.hrtime()
-  local out = drive(function(ctx)
+  local out = drive_err(function(ctx)
     return registry.call("tool.run_in_terminal",
       { command = "sleep 30", timeout_ms = 400 }, ctx)
   end, 15000, { bufnr = sb })
@@ -326,7 +326,7 @@ it("run_in_terminal is killed by cancellation", function()
     for _, fn in ipairs(cancel_fns) do pcall(fn) end
   end, 300)
   local t0 = vim.uv.hrtime()
-  local out = drive(function(ctx)
+  local out = drive_err(function(ctx)
     return registry.call("tool.run_in_terminal", { command = tag }, ctx)
   end, 15000, {
     on_cancel = function(fn) cancel_fns[#cancel_fns + 1] = fn end,
@@ -517,7 +517,7 @@ it("bash cancel kills the whole process tree", function()
       for _, fn in ipairs(cancel_fns) do pcall(fn) end
     end, 200)
     local t0 = vim.uv.hrtime()
-    local out = drive(function(ctx)
+    local out = drive_err(function(ctx)
       return registry.call("tool.bash",
         { command = pat .. "; echo done-marker-straps-a" }, ctx)
     end, 15000, {
@@ -537,7 +537,7 @@ it("bash timeout kills a surviving process tree", function()
   local pat = "sleep 88." .. kill_tag
   local ok, err = pcall(function()
     local t0 = vim.uv.hrtime()
-    local out = drive(function(ctx)
+    local out = drive_err(function(ctx)
       return registry.call("tool.bash",
         { command = pat .. "; echo never", timeout_ms = 500 }, ctx)
     end, 15000)
@@ -1247,9 +1247,16 @@ end)
 
 -- -------------------------------------------------------------- autocmd_bridge
 
-it("autocmd_bridge queues a hook's string onto the session buffer", function()
-  local session = state.new_session()
+it("autocmd_bridge starts an idle session with a hook's string, unless spec.wake is false", function()
+  local loop = require("straps.loop")
+  local session, quiet = state.new_session(), state.new_session()
+  local requests = {}
+  _G.bridge_request = function(ctx) requests[#requests + 1] = ctx.bufnr end
   local prev = registry.set_active_scope(session)
+  registry.define({ name = "fn.provider", kind = "fn", doc = "test", source = [=[return function(req, ctx)
+    _G.bridge_request(ctx)
+    return { stop_reason = "end_turn", content = { { type = "text", text = "ok" } } }
+  end]=] })
   registry.define({
     name = "hook.bridge_test",
     kind = "hook",
@@ -1264,6 +1271,12 @@ it("autocmd_bridge queues a hook's string onto the session buffer", function()
     bufnr = session,
   })
   assert(type(id) == "number", "bridge should return an autocmd id")
+  registry.set_active_scope(quiet)
+  registry.define({ name = "hook.bridge_test", kind = "hook", doc = "test", source = [=[return function() return "BRIDGE-QUIET" end]=] })
+  registry.set_active_scope(prev)
+  local quiet_id = registry.call("fn.autocmd_bridge", {
+    event = "User", pattern = "StrapsBridgeTest", entry = "hook.bridge_test", bufnr = quiet, wake = false,
+  })
 
   vim.api.nvim_exec_autocmds("User", { pattern = "StrapsBridgeTest" })
   local found = vim.wait(2000, function()
@@ -1272,10 +1285,15 @@ it("autocmd_bridge queues a hook's string onto the session buffer", function()
   end, 20)
   assert(found, "bridged message never landed in the session buffer")
 
-  -- No run is active, so it must have landed as an ordinary user block.
+  assert(vim.wait(2000, function()
+    return #requests > 0 and not loop.running(session)
+      and table.concat(vim.api.nvim_buf_get_lines(quiet, 0, -1, false), "\n"):find("BRIDGE-QUIET", 1, true) ~= nil
+  end, 20), "the bridged messages were not delivered")
+  assert(vim.deep_equal(requests, { session }), "only the bridge without wake = false starts a run: " .. vim.inspect(requests))
   local text = table.concat(vim.api.nvim_buf_get_lines(session, 0, -1, false), "\n")
   assert(text:find("BRIDGE-MSG-42 (User)", 1, true), "autocmd args not passed to the hook")
   vim.api.nvim_del_autocmd(id)
+  vim.api.nvim_del_autocmd(quiet_id)
 end)
 
 -- --------------------------------------------------------------- running agents

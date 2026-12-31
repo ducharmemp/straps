@@ -310,6 +310,15 @@ it("stops running workers when the parent stops, without warning about finished 
   end
 end)
 
+it("lets the parent choose the model and gives children no tool to change it", function()
+  assert.is_nil(registry.get("tool.escalate"))
+  for _, name in ipairs({ "spawn", "fanout" }) do
+    local fields = registry.get("tool." .. name).input_schema.properties
+    assert.equals("string", fields.model.type, name)
+    assert.is_nil(fields.escalate, name)
+  end
+end)
+
 it("hides fanout at the depth limit and from gated sessions without spawn, and lists it last otherwise", function()
   local names = {}
   for _, t in ipairs(registry.call("fn.build_tools")) do names[#names + 1] = t.name end
@@ -851,4 +860,165 @@ it("keeps a skipped entry's status when the parent stops while entries are check
   assert.same({ "cancelled" }, events_for(2))
   assert.same({ "cancelled" }, events_for(3))
   assert.is_false(vim.api.nvim_buf_is_loaded(vim.fn.bufnr(c)), "checked an entry after the stop")
+end)
+
+local function use_worker(fn)
+  local saved = worker
+  worker = fn
+  finally(function() worker = saved end)
+end
+
+local function tool_result(buf)
+  local messages = state.parse(buf).messages
+  for i = #messages, 1, -1 do
+    for _, part in ipairs(messages[i].content) do
+      if part.type == "tool_result" then return part end
+    end
+  end
+  error("missing tool result in " .. text_of(buf))
+end
+
+it("overlaps edit tasks, requires a fresh read after a competing write and checks after both workers end", function()
+  local parent, path = session({}), file({ "alpha", "beta" })
+  local turns, held, results, checked = {}, {}, {}, {}
+  _G.fanout_check = function()
+    local stopped = 0
+    for _, child in ipairs(children_of(parent)) do
+      if not loop.running(child) then stopped = stopped + 1 end
+    end
+    checked[#checked + 1] = { stopped, vim.fn.readfile(path) }
+    return "verified"
+  end
+  finally(function() _G.fanout_check = nil end)
+  registry.define({ name = "tool.verify_edits", kind = "tool", capability = "read", doc = "Check both edits",
+    input_schema = { type = "object", properties = {} }, source = "return function() return _G.fanout_check() end" }, { scope = parent })
+  use_worker(function(ctx)
+    local b = ctx.bufnr
+    local word = text_of(b):match("capitalize (%a+)")
+    local turn = (turns[word] or 0) + 1
+    turns[word] = turn
+    if turn > 1 then results[word .. turn] = tool_result(b) end
+    if turn == 2 then ctx.await(function(resolve) held[word] = resolve end) end
+    if turn == 3 and word == "alpha" or turn == 5 then return reply(ctx, "edited " .. word) end
+    local read = turn == 1 or turn == 3
+    return { content = { { type = "tool_use", id = word .. turn, name = read and "read_file" or "edit_file",
+      input = read and { path = path } or { path = path, old_string = word, new_string = word:upper() } } }, stop_reason = "tool_use" }
+  end)
+  start(parent, { model = "m", from = { tasks = { "capitalize alpha", "capitalize beta" } }, allow = { "edit" }, check = "verify_edits" })
+  assert.is_true(vim.wait(5000, function() return held.alpha ~= nil and held.beta ~= nil end, 10))
+  held.alpha()
+  assert.is_true(vim.wait(5000, function() return results.alpha3 ~= nil end, 10))
+  held.beta()
+  wait_done(parent)
+  for _, word in ipairs({ "alpha", "beta" }) do
+    assert.matches("alpha.*beta", results[word .. 2].content)
+  end
+  assert.is_false(results.alpha3.is_error)
+  assert.is_true(results.beta3.is_error)
+  assert.matches("modified by another agent", results.beta3.content)
+  assert.matches("ALPHA.*beta", results.beta4.content)
+  assert.is_false(results.beta5.is_error)
+  assert.same({ "ALPHA", "BETA" }, vim.fn.readfile(path))
+  assert.same({ { 2, { "ALPHA", "BETA" } } }, checked)
+  assert.matches("check verify_edits: passed", result_text())
+end)
+
+local function hold_workers()
+  local held = {}
+  use_worker(function(ctx)
+    ctx.await(function(resolve) held[#held + 1] = resolve end)
+    return reply(ctx, "reviewed")
+  end)
+  return held
+end
+
+it("limits five tasks to two concurrent agents and returns all five answers", function()
+  local parent, held = session({}), hold_workers()
+  config.max_fanout = 2
+  start(parent, { model = "m", from = { tasks = { "one", "two", "three", "four", "five" } } })
+  for i = 1, 5 do
+    assert.is_true(vim.wait(5000, function() return #held >= math.min(i + 1, 5) end, 10))
+    held[i]()
+  end
+  wait_done(parent)
+  local count, peak = 0, 0
+  for _, event in ipairs(events) do
+    count = count + (event.status == "started" and 1 or -1)
+    peak = math.max(peak, count)
+  end
+  assert.equals(2, peak)
+  for i = 1, 5 do assert.same({ "started", "finished" }, events_for(i)) end
+  assert.equals(5, select(2, result_text():gsub("reviewed", "")))
+end)
+
+it("reruns a task by its original index and includes the shared instruction", function()
+  local parent = session({})
+  local input = { model = "m", instruction = "report omissions", from = { tasks = { "review docs", "review tests" } } }
+  use_worker(function(ctx) return reply(ctx, "done") end)
+  start(parent, input)
+  wait_done(parent)
+  events = {}
+  input.entries = { 2 }
+  start(parent, input)
+  wait_done(parent)
+  assert.equals(2, #events)
+  assert.same({ "started", "finished" }, events_for(2))
+  assert.matches("report omissions.*review tests", text_of(events[1].child))
+end)
+
+it("selects the second line range of a file for a read-only agent", function()
+  local path, parent = file({ "a", "b", "c", "d", "e" }), session({})
+  use_worker(function(ctx) return reply(ctx, "done") end)
+  start(parent, { model = "m", from = { files = { path }, split = "lines:2" }, entries = { 2 }, allow = { "read_file" }, instruction = "review" })
+  wait_done(parent)
+  assert.equals(1, #children_of(parent))
+  assert.same({ "started", "finished" }, events_for(2))
+  assert.truthy(text_of(events[1].child):find(path .. ":3-4", 1, true))
+end)
+
+it("runs duplicate file items in parallel even with edit grants", function()
+  local path, parent, held = file({ "a" }), session({}), hold_workers()
+  start(parent, { model = "m", from = { files = { path, path } }, allow = { "edit" }, instruction = "review" })
+  assert.is_true(vim.wait(5000, function() return #held == 2 end, 10))
+  for _, resolve in ipairs(held) do resolve() end
+  wait_done(parent)
+  for i = 1, 2 do assert.same({ "started", "finished" }, events_for(i)) end
+end)
+
+local function rejected(input)
+  local parent = session({ { file({ "x" }), 1, "replace x with X" } })
+  input.model = "m"
+  start(parent, input)
+  wait_done(parent)
+  local result = tool_result(parent)
+  assert.is_true(result.is_error, result.content)
+  assert.equals(0, #children_of(parent), result.content)
+  return result.content
+end
+
+it("rejects malformed or unavailable agent sources before starting a worker", function()
+  local path = file({ "a", "b" })
+  for _, from in ipairs({ { tasks = { "review" }, files = { path } }, { unknown = true }, {}, { tasks = {} }, { files = {} },
+    { handle = "capture:3" } }) do
+    rejected({ from = from })
+  end
+  for _, allow in ipairs({ { "edit" }, { "edit_file" }, { "exec" }, { "code_action" }, { "fix_diagnostic" } }) do
+    rejected({ from = { files = { path }, split = "lines:1" }, allow = allow })
+  end
+  rejected({ from = { files = { path }, split = "lines:1" } })
+end)
+
+it("names every field given to the wrong worker kind", function()
+  local schema = { type = "object", properties = { quote = { type = "string" } }, required = { "quote" }, additionalProperties = false }
+  local requests = { schema = schema, max_requests = 1, max_tokens = 10000, quote_field = "quote", max_output_tokens = 100 }
+  local agents = { allow = {}, tools = { "read_file" }, timeout_ms = 5000, check = "read_file", check_input = {} }
+  for field, value in pairs(requests) do
+    local err = rejected({ from = { tasks = { "review" } }, [field] = value })
+    assert.truthy(err:find(field, 1, true), err)
+  end
+  for field, value in pairs(agents) do
+    local input = vim.tbl_extend("force", requests, { worker = "request", from = { tasks = { "review" } }, instruction = "quote", [field] = value })
+    local err = rejected(input)
+    assert.truthy(err:find(field, 1, true), err)
+  end
 end)

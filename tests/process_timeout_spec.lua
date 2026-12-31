@@ -57,7 +57,8 @@ for _, tool in ipairs({ "bash", "run_quickfix", "run_in_terminal" }) do
   it(tool .. " kills a process that ignores SIGTERM after its shell exited", function()
     if not tracks_groups then pending("needs Linux 6.9 or later"); return end
     local path, read = pid_file()
-    local out = registry.call("tool." .. tool, { command = ignores_term(path), timeout_ms = 500 }, context())
+    local ok, out = pcall(registry.call, "tool." .. tool, { command = ignores_term(path), timeout_ms = 500 }, context())
+    assert.is_false(ok)
     assert.truthy(out:find("exceeded timeout of 500 ms", 1, true), out)
     local pid = read()
     assert.is_true(alive(pid))
@@ -66,7 +67,7 @@ for _, tool in ipairs({ "bash", "run_quickfix", "run_in_terminal" }) do
 end
 
 for _, tool in ipairs({ "bash", "run_quickfix" }) do
-  it(tool .. " returns the output so far when a detached process holds it open", function()
+  it(tool .. " raises the output so far when a detached process holds it open", function()
     local path, read = pid_file()
     local command = ("echo started; setsid bash -c 'echo $$ > %s; exec sleep 30' & while [ ! -s %s ]; do sleep 0.01; done; exit 3")
       :format(path, path)
@@ -77,7 +78,7 @@ for _, tool in ipairs({ "bash", "run_quickfix" }) do
     local pid = read()
     local survived = alive(pid)
     if survived then vim.uv.kill(pid, 9) end
-    assert.is_true(ok, out)
+    assert.is_false(ok, out)
     assert.is_true(survived)
     assert.is_true(elapsed < 300 + process_group.grace_ms + process_group.held_ms + 2000, "took " .. elapsed)
     assert.truthy(out:find("exit code: unknown (killed: exceeded timeout of 300 ms)", 1, true), out)
@@ -120,7 +121,8 @@ it("cancelling run_in_terminal kills a process that ignores SIGTERM and SIGHUP",
     vim.wait(3000, function() return read() ~= nil end, 5)
     ctx.cancel()
   end, 50)
-  registry.call("tool.run_in_terminal", { command = ignores_term(path) }, ctx)
+  local ok = pcall(registry.call, "tool.run_in_terminal", { command = ignores_term(path) }, ctx)
+  assert.is_false(ok)
   local pid = read()
   assert.is_true(alive(pid))
   assert.is_true(dies(pid, process_group.grace_ms + 1000))
@@ -210,7 +212,7 @@ for name, run in pairs(calls) do
     local pid = read()
     local survived = alive(pid)
     if survived then vim.uv.kill(pid, 9) end
-    assert.is_true(ok, err)
+    assert.equals(name == "a pipeline command", ok, err)
     assert.is_true(survived)
     assert.equals(before + 1, during)
     assert.equals(before, after)
@@ -223,7 +225,7 @@ for name, run in pairs({
     return require("straps.pipeline").run_command(command, nil, context(), { cap = 262144, timeout_ms = 8000, tool = "capture" })
   end,
 }) do
-  it(name .. " that prints too much returns when a detached process holds its output open", function()
+  it(name .. " that prints too much finishes when a detached process holds its output open", function()
     local path, read = pid_file()
     local command = ("setsid bash -c 'echo $$ > %s; exec sleep 30' & while [ ! -s %s ]; do sleep 0.01; done; head -c 600000 /dev/zero | tr '\\0' x; sleep 30")
       :format(path, path)
@@ -235,7 +237,7 @@ for name, run in pairs({
     local pid = read()
     local survived = alive(pid)
     if survived then vim.uv.kill(pid, 9) end
-    assert.is_true(ok, result)
+    assert.equals(name == "a pipeline command", ok)
     assert.is_true(survived)
     assert.is_true(elapsed < process_group.held_ms + 3000, "took " .. elapsed)
     if name == "bash" then

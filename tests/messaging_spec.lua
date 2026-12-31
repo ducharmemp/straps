@@ -184,16 +184,17 @@ end]])
     "drained steering must be its own user block with the frame on line 1")
 end)
 
-it("to an IDLE peer: appended as a user block, trailing prompt restored, run NOT started", function()
+it("to an IDLE peer the user stopped: appended as a user block, trailing prompt restored, run NOT started", function()
   local peer = state.new_session()
   local me = state.new_session()
+  loop.user_stop(peer)
   _G.provider_calls = 0
   define("fn.provider", "fn", "test: counts calls", [[
 return function() _G.provider_calls = _G.provider_calls + 1; error("must not run") end]])
   local out = send(me, { to = tostring(peer), text = "fyi: tests moved" })
   assert(out:find("run was not started", 1, true), "idle delivery wording: " .. out)
   vim.wait(300)
-  assert(not loop.running(peer), "send_message must never start the recipient's run")
+  assert(not loop.running(peer), "a message must not start a session the user stopped")
   assert(_G.provider_calls == 0, "the provider ran: send_message started the idle session")
   local txt = text_of(peer)
   assert(txt:find("[straps] from agent ", 1, true) and txt:find("fyi: tests moved", 1, true),
@@ -221,6 +222,7 @@ it("validates its target and its text", function()
   fails({ to = "1e999", text = "x" }, "buffer number")
   fails({ to = tostring(other), text = "   " }, "non-empty")
   fails({ to = tostring(other), text = string.rep("x", 4001) }, "cap is 4000")
+  loop.user_stop(other)
   local out = send(me, { to = tostring(other), text = string.rep("y", 4000) })
   assert(out:find("appended", 1, true), out)
 end)
@@ -229,6 +231,7 @@ it("to=\"parent\" resolves through b:straps_parent", function()
   local parent = state.new_session()
   local child = state.new_session()
   vim.b[child].straps_parent = parent
+  loop.user_stop(parent)
   local out = send(child, { to = "parent", text = "blocked on a collision in loop.lua" })
   assert(out:find("appended", 1, true), out)
   vim.wait(200) -- the idle append is vim.schedule'd behind any pending delta
@@ -241,7 +244,7 @@ end)
 local function gated_provider(stranger)
   define("fn.provider", "fn", "test: readonly child sends two messages", ([[
 return function(req, ctx)
-  local n = #req.messages
+  local n = vim.b[ctx.bufnr].straps_parent and not req.messages[1].content[1].text:find("SIBLING-RECIPIENT", 1, true) and #req.messages or 0
   ctx.await(function(resolve) vim.defer_fn(resolve, 5) end)
   if n == 1 then
     return { stop_reason = "tool_use", content = {
@@ -340,8 +343,9 @@ end]])
       local framed = text_of(recipient):match("%[straps%] from agent [^\n]*GATED%-OUT")
       local notice = state.notice_of(framed)
       assert(notice and notice.from == "agent" and notice.bufnr == sender, "sibling message must identify its sender")
-      assert(text_of(sender):find("run was not started", 1, true), "sender must receive the idle delivery result")
-      assert(not loop.running(recipient), "sibling delivery must leave the recipient idle")
+      assert(text_of(sender):find("its run starts to read this", 1, true), "sender must receive the idle delivery result")
+      wait_idle(recipient)
+      assert(text_of(recipient):find("GATED%-OUT.*gated%-done"), "the message must start the idle sibling")
     else
       assert(not text_of(recipient):find("GATED-OUT", 1, true), "readonly child must not reach its sibling")
       assert(text_of(sender):find("readonly subagent: send_message is not allowed", 1, true),

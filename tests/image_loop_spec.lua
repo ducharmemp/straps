@@ -38,7 +38,6 @@ it("sends a native tool image and replays the saved bytes after reopening withou
   file:close()
   vim.fn.confirm = function() return 2 end
   vim.system = function(argv, opts, done)
-    if argv[1] == vim.v.progpath then return system(argv, opts, done) end
     requests[#requests + 1] = vim.json.decode(opts.stdin)
     local function send(event) opts.stdout(nil, "data: " .. vim.json.encode(event) .. "\n\n") end
     if #requests == 1 then

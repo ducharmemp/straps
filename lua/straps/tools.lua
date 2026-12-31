@@ -39,7 +39,7 @@ function M.register()
   agents.register_tools()     -- agents, models, send_message, watch_agent, unwatch_agent
   permissions.register()      -- fn.capability, fn.starts_segment, fn.readonly_policy, hook.confirm
   files.register_hooks()      -- hook.after_write, fn.write_diagnostics
-  agents.register_hooks()     -- hook.on_run_start, hook.on_turn_start, fn.model_note, hook.on_run_end, fn.autocmd_bridge, fn.session_notify, fn.spawn_notice, hook.on_run_end.notify_parent, fn.notify_watchers
+  agents.register_hooks()     -- hook.on_run_start, hook.on_turn_start, fn.model_note, hook.on_run_end, fn.autocmd_bridge, fn.session_notify, fn.start_for_unread, fn.spawn_notice, hook.on_run_end.notify_parent, fn.notify_watchers
 
   -- Skeleton pass: an empty prompt-fragment slot per layer, registered AFTER
   -- every entry above so the registry.dump() prefix stays byte-identical and
@@ -62,6 +62,7 @@ function M.register()
   end
   require("straps.layers.pipeline").register()
   require("straps.layers.images").register()
+  require("straps.workflow").register()
 end
 
 return M

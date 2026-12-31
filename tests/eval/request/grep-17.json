@@ -1,0 +1,1 @@
+{"instruction":"Does the grep hit answer the question? Use relevant if the line gives the answer. Otherwise use not relevant.","expected":{"relevance":["relevant"]},"input":"What is the default font?\nui.py:14:DEFAULT_FONT = \"Mono\"","split":"held_out","schema":{"required":["relevance"],"additionalProperties":false,"properties":{"relevance":{"type":"string"}},"type":"object"}}

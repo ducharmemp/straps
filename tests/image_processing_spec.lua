@@ -22,7 +22,7 @@ local progressive = header .. dc .. ac .. refine .. eoi
 local function await(start)
   local answered, value, err
   start(function(v, e) answered, value, err = true, v, e end)
-  if not vim.wait(12000, function() return answered end) then error("Worker did not finish") end
+  if not vim.wait(12000, function() return answered end) then error("The image check did not finish") end
   return value, err
 end
 local ctx = { await = await, on_cancel = function() end }
@@ -72,32 +72,38 @@ it("resumes the caller on cancellation", function()
   assert.has_error(function() processing.await(png, cancel) end, "Image processing stopped")
 end)
 
-describe("worker failures", function()
-  local system = vim.system
-  after_each(function() vim.system = system end)
-  it("hides the spawn error", function()
-    vim.system = function() error("private path") end
+describe("the image thread", function()
+  local new_work = vim.uv.new_work
+  after_each(function() vim.uv.new_work = new_work end)
+  it("starts no process", function()
+    local system, spawn = vim.system, vim.uv.spawn
+    vim.system = function() error("vim.system") end
+    vim.uv.spawn = function() error("spawn") end
+    local ok, meta = pcall(processing.await, png, ctx)
+    vim.system, vim.uv.spawn = system, spawn
+    assert.is_true(ok)
+    assert.equals(1, meta.width)
+  end)
+  it("hides the error of a thread that cannot start", function()
+    vim.uv.new_work = function() error("private path") end
     assert.has_error(function() processing.await(png, ctx) end, "Could not process the image")
   end)
-  it("kills a worker that exceeds the output limit", function()
-    local signal, collect
-    vim.system = function(_, opts)
-      collect = opts.stdout
-      return { kill = function(_, s) signal = s end }
+  it("hides an error inside the thread", function()
+    vim.uv.new_work = function(work, after)
+      local real = new_work(work, after)
+      return { queue = function(_, _, limits, raw) return real:queue("/private/none.lua", limits, raw) end }
     end
-    processing.process(png, function() end)
-    collect(nil, string.rep("x", 1024))
-    assert.equals(9, signal)
+    assert.has_error(function() processing.await(png, ctx) end, "Could not process the image")
   end)
-  it("ignores a late exit after cancellation", function()
-    local exit, called
-    vim.system = function(_, _, callback)
-      exit = callback
-      return { kill = function() end }
+  it("drops a result that arrives after cancellation", function()
+    local after, called
+    vim.uv.new_work = function(_, callback)
+      after = callback
+      return { queue = function() return true end }
     end
     local stop = processing.process(png, function() called = true end)
     stop()
-    exit({ code = 1, signal = 0 })
+    after(true, "png", 1, 1)
     await(function(resolve) vim.schedule(resolve) end)
     assert.is_nil(called)
   end)

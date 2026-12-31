@@ -284,7 +284,7 @@ it("fold summary shows a nonzero exit code from the result marker", function()
   end
   assert.same({ "exit 1", "StrapsToolError" }, status('"is_error":false,"exit":1'))
   assert.same({ "exit -1", "StrapsToolError" }, status('"is_error":false,"exit":-1'))
-  assert.same({ "failed", "StrapsToolError" }, status('"is_error":true,"exit":1'))
+  assert.same({ "exit 1", "StrapsToolError" }, status('"is_error":true,"exit":1'))
   for _, exit in ipairs({ "0", "1.5", '"1"', "true" }) do
     assert.same({ "ok", "StrapsRule" }, status('"is_error":false,"exit":' .. exit))
   end

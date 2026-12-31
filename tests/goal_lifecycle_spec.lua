@@ -79,25 +79,28 @@ local function reload()
   api.nvim_buf_call(buf, function() vim.cmd("silent edit!") end)
 end
 
-describe("goal runs", function()
-  before_each(function()
-    buf = state.new_session()
-    vim.b[buf].straps_session = true
-    requests, claims = {}, {}
-    provider = function(_, n) return answer("claim " .. n) end
-    decide = function() return supported end
-    registry.call = function(name, req, ctx, ...)
-      if name ~= "fn.provider" then return call(name, req, ctx, ...) end
-      requests[#requests + 1] = vim.deepcopy(req.messages)
-      return provider(ctx, #requests)
-    end
-  end)
+local function open_session()
+  buf = state.new_session()
+  vim.b[buf].straps_session = true
+  requests, claims = {}, {}
+  provider = function(_, n) return answer("claim " .. n) end
+  decide = function() return supported end
+  registry.call = function(name, req, ctx, ...)
+    if name ~= "fn.provider" then return call(name, req, ctx, ...) end
+    requests[#requests + 1] = vim.deepcopy(req.messages)
+    return provider(ctx, #requests)
+  end
+end
 
-  after_each(function()
-    registry.call, rollover.prepare = call, prepare
-    if loop.running(buf) then loop.stop(buf); idle() end
-    api.nvim_buf_delete(buf, { force = true })
-  end)
+local function close_session()
+  registry.call, rollover.prepare = call, prepare
+  if loop.running(buf) then loop.stop(buf); idle() end
+  api.nvim_buf_delete(buf, { force = true })
+end
+
+describe("goal runs", function()
+  before_each(open_session)
+  after_each(close_session)
 
   it("leaves drafts and queued input intact", function()
     check(steering.goal_ready(buf) == true)
@@ -410,6 +413,286 @@ describe("goal runs", function()
 end)
 
 dofile("tests/strict_observation.lua")(check, it)
+
+local ATTACH = [[return function(input, ctx)
+  local attach, steering = _G.goal_attach, require("straps.steering")
+  local results = attach.results
+  results[#results + 1] = { steering.attach_goal(ctx.bufnr, "Attached outcome", attach.review, attach.limit) }
+  results[#results].parallel = ctx.parent_ctx ~= nil
+  if input.again then results[#results + 1] = { steering.attach_goal(ctx.bufnr, "Attached outcome", attach.review, attach.limit) } end
+  if input.stop then require("straps.loop").stop(ctx.bufnr) end
+  return "attached"
+end]]
+
+local function tool_call(name, input, fields, text)
+  local content = { text and { type = "text", text = text } or nil }
+  content[#content + 1] = { type = "tool_use", id = "call" .. #requests, name = name, input = input or { step = 1 } }
+  return vim.tbl_extend("force", { complete = true, stop_reason = "tool_use", content = content }, fields or {})
+end
+
+local function define_tool(name, source, read)
+  registry.define({ name = "tool." .. name, kind = "tool", capability = "read", read = read, input_schema = { type = "object" }, source = source },
+    { scope = buf })
+end
+
+local function attach_first(input, fields, text)
+  provider = function(_, n)
+    if n == 1 then return tool_call("goal_attach", input, fields, text) end
+    return answer("claim " .. n)
+  end
+end
+
+local function run()
+  state.append_text(buf, "ordinary request")
+  loop.start(buf)
+  return idle()
+end
+
+local function attached()
+  local results = _G.goal_attach.results
+  return results[1] ~= nil and results[1][1] == true
+end
+
+local function refusal(result, why)
+  return result[1] == nil and result[2] == why
+end
+
+describe("attached goals", function()
+  before_each(function()
+    open_session()
+    _G.goal_attach = { results = {}, review = review, limit = 1 }
+    define_tool("goal_attach", ATTACH)
+    define_tool("goal_probe", "return function() return 'ok' end")
+    registry.define({ name = "hook.confirm", kind = "hook", source = "return function() return true end" }, { scope = buf })
+  end)
+
+  after_each(function()
+    close_session()
+    _G.goal_attach = nil
+  end)
+
+  it("reviews the answer that follows the attaching tool call", function()
+    attach_first()
+    check(run() and attached())
+    check(vim.deep_equal(claims, { "claim 2" }))
+    check(reason() == "ok" and has("[straps] goal supported: tests passed"))
+    check(requests[2][#requests[2]].role == "user" and vim.inspect(requests[2][#requests[2]]):find("tool_result", 1, true) ~= nil)
+    check(not has("Attached outcome"))
+  end)
+
+  it("continues an attached goal in the same run", function()
+    attach_first()
+    decide = function(_, _, n) return n == 1 and again or supported end
+    check(run() and reason() == "ok")
+    check(vim.deep_equal(claims, { "claim 2", "claim 3" }))
+  end)
+
+  it("applies the attached continuation limit", function()
+    _G.goal_attach.limit = 0
+    attach_first()
+    decide = function() return again end
+    check(run() and reason() == "unverified")
+    check(vim.deep_equal(claims, { "claim 2" }) and #requests == 2)
+  end)
+
+  for _, progress_only in ipairs({ false, true }) do
+    it("continues past an attaching turn that reports end_turn" .. (progress_only and " as progress" or ""), function()
+      attach_first(nil, { stop_reason = "end_turn", progress_only = progress_only or nil }, "early text")
+      check(run() and attached())
+      check(vim.deep_equal(claims, { "claim 2" }))
+      check(reason() == "ok" and #requests == 2)
+    end)
+  end
+
+  for _, case in ipairs({
+    { "a refused response", { stop_reason = "end_turn", refused = true }, "provider refused the request" },
+    { "an incomplete response", { complete = false }, "incomplete response: tool_use" },
+    { "a response cut off at max_tokens", { stop_reason = "max_tokens" }, "incomplete response: max_tokens" },
+  }) do
+    it("ends unverified when the attaching turn has " .. case[1], function()
+      attach_first(nil, case[2])
+      check(run() and attached())
+      check(reason() == "unverified" and #claims == 0 and #requests == 1)
+      check(has("[straps] goal unverified: " .. case[3]))
+    end)
+  end
+
+  it("refuses a direct request without a run and inside a goal run", function()
+    local goal = { text = "Attached outcome", review = review, remaining = 1 }
+    local idle_result = { pcall(loop.attach_goal, buf, goal) }
+    local active
+    provider = function(_, n)
+      active = { pcall(loop.attach_goal, buf, goal) }
+      return answer("claim " .. n)
+    end
+    start()
+    check(idle_result[1] == true and idle_result[2] == nil and idle_result[3] == "no active run")
+    check(active[1] == true and active[2] == nil and active[3] == "goal already active")
+    check(vim.deep_equal(claims, { "claim 1" }))
+  end)
+
+  it("ends at max_turns when the last turn attaches", function()
+    vim.b[buf].straps_max_turns = 1
+    provider = function() return tool_call("goal_attach") end
+    check(run() and attached())
+    check(reason() == "max_turns" and #claims == 0)
+    check(has("[straps] goal unverified: max_turns"))
+  end)
+
+  it("ends stalled when the attaching turn reaches the stall limit", function()
+    local config = require("straps").config
+    local limit = config.stall_limit
+    config.stall_limit = 2
+    finally(function() config.stall_limit, _G.goal_flaky = limit, nil end)
+    define_tool("goal_flaky", [[return function(input, ctx)
+      if not _G.goal_flaky then _G.goal_flaky = true; error("declined") end
+      local attach = _G.goal_attach
+      attach.results[1] = { require("straps.steering").attach_goal(ctx.bufnr, "Attached outcome", attach.review, attach.limit) }
+      return "attached"
+    end]])
+    provider = function() return tool_call("goal_flaky") end
+    check(run() and attached())
+    check(reason() == "stalled" and #claims == 0 and #requests == 2)
+    check(has("[straps] goal unverified: stalled"))
+  end)
+
+  it("adopts a goal requested in a parallel batch", function()
+    define_tool("goal_attach", ATTACH, true)
+    define_tool("goal_probe", "return function() return 'ok' end", true)
+    provider = function(_, n)
+      if n > 1 then return answer("claim " .. n) end
+      return { complete = true, stop_reason = "tool_use", content = { { type = "tool_use", id = "first", name = "goal_probe", input = {} },
+        { type = "tool_use", id = "second", name = "goal_attach", input = { step = 1 } } } }
+    end
+    check(run() and attached() and _G.goal_attach.results[1].parallel == true)
+    check(vim.deep_equal(claims, { "claim 2" }) and reason() == "ok")
+  end)
+
+  it("drops the request when the attaching tool phase is stopped", function()
+    attach_first({ stop = true })
+    check(run() and attached())
+    check(reason() == "cancelled" and #claims == 0)
+    check(not has("[straps] goal"))
+  end)
+
+  it("drops the request when a permission hook raises later in the attaching tool phase", function()
+    registry.define({ name = "hook.confirm", kind = "hook",
+      source = "return function(name) if name == 'goal_probe' then error('hook fixture') end return true end" }, { scope = buf })
+    registry.define({ name = "fn.starts_segment", kind = "fn", source = "return function(name) return name == 'goal_probe' end" }, { scope = buf })
+    provider = function(_, n)
+      if n > 1 then return answer("claim " .. n) end
+      return { complete = true, stop_reason = "tool_use", content = { { type = "tool_use", id = "first", name = "goal_attach", input = { step = 1 } },
+        { type = "tool_use", id = "second", name = "goal_probe", input = {} } } }
+    end
+    check(run() and attached())
+    check(reason() == "error" and #claims == 0 and #requests == 1)
+    check(not has("[straps] goal"))
+  end)
+
+  it("drops a request made in a turn without tool calls", function()
+    local got
+    provider = function(_, n)
+      got = { steering.attach_goal(buf, "Attached outcome", review, 1) }
+      return answer("claim " .. n)
+    end
+    check(run() and got[1] == true)
+    check(reason() == "ok" and #claims == 0 and #requests == 1)
+    check(not has("[straps] goal"))
+  end)
+
+  it("adopts a request made outside a tool call when the turn runs tools", function()
+    local got
+    provider = function(_, n)
+      if n > 1 then return answer("claim " .. n) end
+      got = { steering.attach_goal(buf, "Attached outcome", review, 1) }
+      return tool_call("goal_probe")
+    end
+    check(run() and got[1] == true)
+    check(vim.deep_equal(claims, { "claim 2" }) and reason() == "ok")
+  end)
+
+  it("leaves the next run ordinary", function()
+    attach_first()
+    check(run())
+    state.append_text(buf, "another task")
+    loop.start(buf)
+    check(idle() and reason() == "ok" and #requests == 3)
+    check(vim.deep_equal(claims, { "claim 2" }) and has("claim 3"))
+  end)
+
+  it("refuses a second request before and after adoption", function()
+    provider = function(_, n)
+      if n == 1 then return tool_call("goal_attach", { again = true }) end
+      if n == 2 then return tool_call("goal_attach", { step = 2 }) end
+      return answer("claim " .. n)
+    end
+    check(run() and attached())
+    local results = _G.goal_attach.results
+    check(refusal(results[2], "goal already active"))
+    check(refusal(results[3], "goal already active"))
+    check(vim.deep_equal(claims, { "claim 3" }))
+  end)
+
+  it("validates the goal before it checks the run", function()
+    check(refusal({ steering.attach_goal(buf, " ", review, 1) }, "empty goal"))
+    check(refusal({ steering.attach_goal(buf, "Attached outcome", nil, 1) }, "goal review requires a function"))
+    check(refusal({ steering.attach_goal(buf, "Attached outcome", review, -1) }, "expected a nonnegative integer continuation limit"))
+    check(refusal({ steering.attach_goal(buf, "Attached outcome", review, 1.5) }, "expected a nonnegative integer continuation limit"))
+    check(refusal({ steering.attach_goal(buf, "Attached outcome", review, 1) }, "no active run"))
+  end)
+
+  it("refuses sessions that cannot hold a goal", function()
+    check(refusal({ steering.goal_attachable(buf) }, "no active run"))
+    vim.b[buf].straps_session = nil
+    check(refusal({ steering.goal_attachable(buf) }, "open a Straps session"))
+    vim.b[buf].straps_session = true
+    vim.b[buf].straps_parent = 1
+    check(refusal({ steering.goal_attachable(buf) }, "child session"))
+    vim.b[buf].straps_parent = nil
+    registry.grant(buf, "spawn:gated")
+    check(refusal({ steering.goal_attachable(buf) }, "permission-gated session"))
+    local child = state.new_session()
+    finally(function() api.nvim_buf_delete(child, { force = true }) end)
+    vim.b[child].straps_session = true
+    registry.ensure_scope(child, buf)
+    check(vim.b[child].straps_parent == nil and refusal({ steering.goal_attachable(child) }, "child session"))
+  end)
+
+  it("refuses while a stop is pending", function()
+    local stop_then = loop.stop_then
+    finally(function() loop.stop_then = stop_then end)
+    loop.stop_then = function() end
+    provider = function(ctx) return ctx.await(function() end) end
+    state.append_text(buf, "ordinary request")
+    loop.start(buf)
+    check(steering.goal_attachable(buf) == true)
+    draft()
+    steering.send(buf, true)
+    check(refusal({ steering.goal_attachable(buf) }, "stop pending"))
+    check(refusal({ steering.attach_goal(buf, "Attached outcome", review, 1) }, "stop pending"))
+    state.clear_draft(buf)
+    steering.cancel(buf)
+  end)
+
+  it("refuses a cancelled run", function()
+    provider = function(ctx) return ctx.await(function() end) end
+    state.append_text(buf, "ordinary request")
+    loop.start(buf)
+    loop.stop(buf)
+    check(loop.running(buf) and refusal({ steering.goal_attachable(buf) }, "no active run"))
+    check(idle())
+  end)
+
+  it("refuses a run that has ended", function()
+    registry.define({ name = "hook.on_run_end.goal_probe", kind = "hook", source = [[return function(ctx)
+      _G.goal_attach.ended = { require("straps.steering").goal_attachable(ctx.bufnr) }
+      _G.goal_attach.running = require("straps.loop").running(ctx.bufnr)
+    end]] }, { scope = buf })
+    attach_first()
+    check(run() and vim.deep_equal(claims, { "claim 2" }))
+    check(_G.goal_attach.running == true and refusal(_G.goal_attach.ended, "no active run"))
+  end)
+end)
 
 teardown(function()
   vim.fn.delete(tmp, "rf")

@@ -47,6 +47,7 @@ local function notice_queued(bufnr)
   vim.schedule(function()
     notice_pending[bufnr] = nil
     if stopping[bufnr] or not api.nvim_buf_is_loaded(bufnr) or require("straps.loop").running(bufnr) then return end
+    if require("straps.delivery").pending(bufnr) then return end
     if phone_queued(bufnr) then
       vim.notify("straps: a phone message is queued in " .. vim.fs.basename(api.nvim_buf_get_name(bufnr))
         .. " and goes with the next send", vim.log.levels.WARN)
@@ -89,28 +90,38 @@ function M.send(bufnr, now)
 
   local id = {}
   stopping[bufnr] = id
-  loop.stop_then(bufnr, function()
+  loop.stop_then(bufnr, function(drained)
     if stopping[bufnr] ~= id then return end
     stopping[bufnr] = nil
     if not api.nvim_buf_is_loaded(bufnr) or loop.running(bufnr) then return flush(bufnr) end
     local ok, err = pcall(submit, bufnr, text)
     flush(bufnr)
+    if not loop.running(bufnr) then require("straps.delivery").run_ended(bufnr, { cancelled = true, drained = drained }) end
     notice_queued(bufnr)
     if not ok then error(err, 0) end
-  end, function()
+  end, function(drained)
     if stopping[bufnr] == id then stopping[bufnr] = nil end
     flush(bufnr)
+    if not loop.running(bufnr) then require("straps.delivery").run_ended(bufnr, { cancelled = true, drained = drained }) end
   end)
 end
 
-local function goal_ready(bufnr, appended)
+M.notice_queued = notice_queued
+
+local function goal_session(bufnr)
   if type(bufnr) ~= "number" or bufnr <= 0 or not api.nvim_buf_is_loaded(bufnr) or vim.b[bufnr].straps_session ~= true then
     return nil, "open a Straps session"
   end
-  local loop = require("straps.loop")
   local registry = require("straps.registry")
   if vim.b[bufnr].straps_parent or registry.scope_parent(bufnr) then return nil, "child session" end
   if registry.granted(bufnr)["spawn:gated"] then return nil, "permission-gated session" end
+  return true
+end
+
+local function goal_ready(bufnr, appended)
+  local session, refusal = goal_session(bufnr)
+  if not session then return nil, refusal end
+  local loop = require("straps.loop")
   if stopping[bufnr] then return nil, "stop pending" end
   if require("straps.images").pending(bufnr) then return nil, "submission pending" end
   local queue = vim.b[bufnr].straps_steering
@@ -125,10 +136,32 @@ end
 function M.goal_ready(bufnr)
   return goal_ready(bufnr)
 end
-function M.start_goal(bufnr, text, review, limit)
+local function goal_arguments(text, review, limit)
   if not state.has_visible_text(text) then return nil, "empty goal" end
   if type(review) ~= "function" then return nil, "goal review requires a function" end
   if type(limit) ~= "number" or limit < 0 or limit > 9007199254740991 or limit % 1 ~= 0 then return nil, "expected a nonnegative integer continuation limit" end
+  return true
+end
+
+function M.goal_attachable(bufnr)
+  local session, refusal = goal_session(bufnr)
+  if not session then return nil, refusal end
+  if stopping[bufnr] then return nil, "stop pending" end
+  return require("straps.loop").goal_attachable(bufnr)
+end
+
+function M.attach_goal(bufnr, text, review, limit)
+  local valid, reason = goal_arguments(text, review, limit)
+  if not valid then return nil, reason end
+  local ready
+  ready, reason = M.goal_attachable(bufnr)
+  if not ready then return nil, reason end
+  return require("straps.loop").attach_goal(bufnr, { text = text, review = review, remaining = limit })
+end
+
+function M.start_goal(bufnr, text, review, limit)
+  local valid, invalid = goal_arguments(text, review, limit)
+  if not valid then return nil, invalid end
   local ready, reason = M.goal_ready(bufnr)
   if not ready then return nil, reason end
   local tick = api.nvim_buf_get_changedtick(bufnr)

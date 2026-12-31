@@ -1,0 +1,13 @@
+abCDefGHijKLmnOPqrSTuvWXyz
+2 3 xy
+7 1 ABC
+14 0 mn
+5 4 -
+13 2 Y
+0 2 zZz
+8 5 wq
+3 0 foo
+15 4 Kp
+7 2 -
+5 3 QR
+9 1 rr

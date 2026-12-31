@@ -1,0 +1,12 @@
+{
+  "instruction": "Does the grep hit answer the question? Use relevant if the line gives the answer. Otherwise use not relevant.",
+  "input": "Where does the code define trim?\nparse.lua:19:local key = trim(token)",
+  "schema": {
+    "type": "object",
+    "properties": {"relevance": {"type": "string"}},
+    "required": ["relevance"],
+    "additionalProperties": false
+  },
+  "expected": {"relevance": ["not relevant"]},
+  "split": "tune"
+}

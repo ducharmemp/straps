@@ -71,7 +71,6 @@ for _, provider in ipairs({ "openai", "anthropic" }) do
     local requests = {}
     vim.fn.confirm = function() return 2 end
     vim.system = function(argv, opts, done)
-      if argv[1] == vim.v.progpath then return system(argv, opts, done) end
       requests[#requests + 1] = vim.json.decode(opts.stdin)
       reply(function(event) opts.stdout(nil, "data: " .. vim.json.encode(event) .. "\n\n") end, provider, #requests == 1)
       opts.stderr(nil, "\nSTRAPS_HTTP_STATUS:200\n")

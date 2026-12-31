@@ -98,7 +98,8 @@ end
       .. " index, undo_edit in history mode, and transcript_excise in list mode"
       .. " i.e. without blocks/range); skip ordinary confirmation for stock spawn, spawn_wait,"
       .. " and send_message within their existing permission ceilings. The registry separately"
-      .. " checks child provider disclosure. Stock view_image asks for image disclosure approval instead. Otherwise ask."
+      .. " checks child provider disclosure. Stock view_image asks for image disclosure approval instead."
+      .. " Stock fanout with worker=request asks for batch approval instead. Otherwise ask."
       .. " Inside a run with permission_review = \"deferred\" (the default) the request waits in"
       .. " the corner float until reviewed in the review float (gy / :StrapsPermission; Yes is y and No is n,"
       .. " a file edit adds d (directory), p (project) and a (all edits), another edit-category tool adds a (this tool)"
@@ -158,7 +159,8 @@ end
     source = [==[
 return function(name, input, ctx, call_id)
   local registry = require("straps.registry")
-  if (name == "view_image" or require("straps.delegation").includes(name)) and registry.is_default("tool." .. name) then
+  local request_batch = name == "fanout" and type(input) == "table" and input.worker == "request"
+  if (request_batch or name == "view_image" or require("straps.delegation").includes(name)) and registry.is_default("tool." .. name) then
     return registry.child_permission(name, input, ctx)
   end
   -- Read-only tool calls (the allowlist plus the list-mode exceptions) are

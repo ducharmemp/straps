@@ -1,0 +1,12 @@
+{
+  "instruction": "Classify the failure. Use timeout for an expired time limit, permission for denied access and storage for a full disk. Use none if the line reports no such failure.",
+  "input": "install: cannot create bin/tool: Permission denied",
+  "schema": {
+    "type": "object",
+    "properties": {"class": {"type": "string"}},
+    "required": ["class"],
+    "additionalProperties": false
+  },
+  "expected": {"class": ["permission"]},
+  "split": "tune"
+}

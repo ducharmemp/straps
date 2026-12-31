@@ -2,7 +2,54 @@ local M = {}
 
 M.KEY_DESC = "straps: ask_user"
 
-function M.ask(input, ctx)
+local function rows_from(win, start_row)
+  local winbar_rows = vim.fn.getwininfo(win)[1].winbar
+  return vim.api.nvim_win_text_height(win, { start_row = start_row }).all + winbar_rows
+end
+
+local function keep_input_split_fitted(win, buf)
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+  vim.wo[win].smoothscroll = true
+  vim.wo[win].winfixheight = true
+  local fitted_rows, fitted_max
+  local function fit()
+    if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_win_get_buf(win) ~= buf then return end
+    local rows, max_rows = rows_from(win, 0), math.max(3, math.floor(vim.o.lines / 2))
+    if rows == fitted_rows and max_rows == fitted_max then return end
+    fitted_rows, fitted_max = rows, max_rows
+    vim.api.nvim_win_set_height(win, math.min(rows, max_rows))
+    if rows <= max_rows then
+      vim.api.nvim_win_call(win, function() vim.fn.winrestview({ topline = 1, skipcol = 0 }) end)
+    end
+  end
+  vim.cmd.redraw()
+  fit()
+  local group = vim.api.nvim_create_augroup("straps_ask_user_input_" .. buf, { clear = true })
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { group = group, buffer = buf, callback = fit })
+  vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, { group = group, callback = fit })
+  return function() pcall(vim.api.nvim_del_augroup_by_id, group) end
+end
+
+local function split_windows(tab)
+  return vim.tbl_filter(function(w) return vim.api.nvim_win_get_config(w).relative == "" end, vim.api.nvim_tabpage_list_wins(tab))
+end
+
+local function grow_to_show(win, start_row)
+  if vim.api.nvim_win_get_config(win).relative ~= "" then return end
+  local rows = rows_from(win, start_row)
+  if rows <= vim.api.nvim_win_get_height(win) then return end
+  local tab = vim.api.nvim_win_get_tabpage(win)
+  local windows = split_windows(tab)
+  local sizes = vim.api.nvim_win_call(win, vim.fn.winrestcmd)
+  vim.api.nvim_win_set_height(win, rows)
+  return function()
+    if not vim.api.nvim_win_is_valid(win) or not vim.deep_equal(windows, split_windows(tab)) then return end
+    vim.api.nvim_win_call(win, function() vim.cmd(sizes) end)
+  end
+end
+
+local function ask(input, ctx, screen)
   input = vim.deepcopy(input)
   if input.options ~= nil and type(input.options) ~= "table" then error("ask_user: options must be a table", 0) end
   local question = input.question
@@ -28,6 +75,9 @@ function M.ask(input, ctx)
     end
   end
   local attention = require("straps.attention")
+  screen.in_session = #options > 0
+  screen.release = attention.hold_question(ctx, screen)
+  if not screen.release then return "user dismissed the question without choosing — proceed on your best judgment or ask differently" end
   local relay = require("straps.relay")
   local review = { question }
   if type(input.content) == "string" then review[#review + 1] = input.content end
@@ -38,15 +88,18 @@ function M.ask(input, ctx)
     return relay.prompt(ctx, { kind = "question", text = table.concat(review, "\n\n"), choices = choices, free = true }, accept)
   end
   local function free_text(prefix)
-    local close, scratch
+    screen.in_session = false
+    local close, scratch, stop_fitting
     local release = attention.wait(ctx, "question")
-    local resolved = false
+    if type(ctx.on_cancel) == "function" then ctx.on_cancel(release) end
+    local resolved, opening = false, false
     local ok_wait, typed = pcall(ctx.await, function(resolve)
       local function finish(v)
         if resolved then return false end
         resolved = true
         if close then close(v) end
         release()
+        if not opening then screen.release() end
         if type(v) == "string" and v ~= "" and not cancelled() then
           resolve(v)
         else
@@ -56,7 +109,13 @@ function M.ask(input, ctx)
       end
       if type(ctx.on_cancel) == "function" then ctx.on_cancel(function() finish(nil) end) end
       if resolved then return end
-      if not relay.active() then return vim.ui.input({ prompt = question .. " " }, finish) end
+      if not relay.active() then
+        opening = true
+        vim.ui.input({ prompt = question .. " " }, finish)
+        opening = false
+        if resolved then screen.release() end
+        return
+      end
       close = prompt({}, function(_, text) return finish(text) end)
       if resolved then return end
       scratch = vim.api.nvim_create_buf(false, true)
@@ -65,8 +124,9 @@ function M.ask(input, ctx)
       lines[#lines + 1] = ""
       vim.api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
       vim.api.nvim_create_autocmd("BufWipeout", { buffer = scratch, once = true, callback = function() finish(nil) end })
-      local win = vim.api.nvim_open_win(scratch, true, { split = "below", height = math.min(#lines + 1, 10) })
+      local win = vim.api.nvim_open_win(scratch, true, { split = "below" })
       vim.wo[win].winbar = "ask_user: type below the question, Enter submits, Esc dismisses"
+      stop_fitting = keep_input_split_fitted(win, scratch)
       vim.api.nvim_win_set_cursor(win, { #lines, 0 })
       local opts = { buffer = scratch, nowait = true }
       vim.keymap.set({ "n", "i" }, "<CR>", function()
@@ -77,6 +137,8 @@ function M.ask(input, ctx)
     end)
     resolved = true
     if close then close(typed) end
+    if stop_fitting then stop_fitting() end
+    screen.release()
     if scratch then
       if vim.api.nvim_get_current_buf() == scratch then vim.cmd.stopinsert() end
       pcall(vim.api.nvim_buf_delete, scratch, { force = true })
@@ -152,6 +214,7 @@ function M.ask(input, ctx)
     while i > 1 and (lines[i]:match("^%s*$") or evidence.is_declaration(lines[i])) do i = i - 1 end
     return last_assistant.marker_lnum - 1 + i - 1
   end
+  local question_in_content_split = false
   if (type(input.content) == "string" and input.content ~= "") or #vim.split(question, "\n", { plain = true }) > 200 then
     pcall(function()
       local text = question .. (type(input.content) == "string" and ("\n\n" .. input.content) or "")
@@ -162,6 +225,7 @@ function M.ask(input, ctx)
       wins[#wins + 1] = cwin
       vim.api.nvim_win_set_buf(cwin, scratch_buf(lines, default_ft))
       vim.wo[cwin].winbar = "ask_user content"
+      question_in_content_split = true
     end)
   end
   local pwin, pbufs = nil, {}
@@ -179,6 +243,7 @@ function M.ask(input, ctx)
   end
   local ns = vim.api.nvim_create_namespace("straps_ask_user")
   local selected = 1
+  local restore_sizes
   local HINT = "j/k move · <CR> choose · 1-9 pick · o other · <Esc> dismiss"
   local function build_lines()
     local w = session_win()
@@ -214,7 +279,8 @@ function M.ask(input, ctx)
     if not vim.api.nvim_buf_is_valid(bufnr) then return end
     local w = session_win()
     vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
-    vim.api.nvim_buf_set_extmark(bufnr, ns, anchor_row(), 0, { virt_lines = build_lines(), virt_lines_above = false })
+    local anchor = anchor_row()
+    vim.api.nvim_buf_set_extmark(bufnr, ns, anchor, 0, { virt_lines = build_lines(), virt_lines_above = false })
     if pwin and vim.api.nvim_win_is_valid(pwin) and pbufs[selected] and vim.api.nvim_buf_is_valid(pbufs[selected]) then
       vim.api.nvim_win_set_buf(pwin, pbufs[selected])
       pcall(function()
@@ -222,6 +288,8 @@ function M.ask(input, ctx)
       end)
     end
     if w then
+      local restore = not question_in_content_split and grow_to_show(w, anchor) or nil
+      restore_sizes = restore_sizes or restore
       pcall(vim.api.nvim_win_call, w, function()
         vim.api.nvim_win_set_cursor(w, { vim.api.nvim_buf_line_count(bufnr), 0 })
         vim.cmd("normal! zb")
@@ -248,6 +316,7 @@ function M.ask(input, ctx)
         for _, m in pairs(saved) do pcall(vim.fn.mapset, "n", false, m) end
       end)
     end
+    if restore_sizes then pcall(restore_sizes) end
     for _, w in ipairs(wins) do
       local b = vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w)
       if ((w == win or w == pwin) and b == bufnr) or vim.tbl_contains(bufs, b) then pcall(vim.api.nvim_win_close, w, true) end
@@ -284,7 +353,9 @@ function M.ask(input, ctx)
     map("<Esc>", function() finish({ dismissed = true }) end)
     map("o", function() finish({ other = true }) end)
     for i = 1, math.min(9, #options) do map(tostring(i), function() finish({ idx = i }) end) end
-    if type(ctx.on_cancel) == "function" then ctx.on_cancel(function() finish({ dismissed = true }) end) end
+    if type(ctx.on_cancel) == "function" then
+      ctx.on_cancel(function() if finish({ dismissed = true }) then vim.schedule(screen.release) end end)
+    end
     pcall(vim.api.nvim_set_current_win, win)
     local ok_draw, err = pcall(draw)
     if not ok_draw then
@@ -308,6 +379,14 @@ function M.ask(input, ctx)
   if res.text then return "user answered (free text): " .. res.text end
   if res.other then return free_text(" (free text)") end
   return string.format("user chose option %d: %s", res.idx, options[res.idx])
+end
+
+function M.ask(input, ctx)
+  local screen = {}
+  local ok, result = pcall(ask, input, ctx, screen)
+  if screen.release then screen.release() end
+  if not ok then error(result, 0) end
+  return result
 end
 
 return M

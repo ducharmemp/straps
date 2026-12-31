@@ -3,6 +3,7 @@
 -- parse to Anthropic-shaped messages. Buffer mutations assume the main loop
 -- (callers schedule as needed).
 
+local completion = require("straps.completion")
 local registry = require("straps.registry")
 local since_you_left = require("straps.since_you_left")
 local uv = vim.uv
@@ -241,6 +242,7 @@ function draft_start(bufnr)
           seen.tick, seen.first = tick, math.min(seen.first or first, first)
         end
         follow_change(buf, tick, first, old_last, new_last)
+        completion.lines_changed(buf, first, old_last, new_last)
       end,
       on_reload = function(_, buf) find_draft(buf, drafts[buf] and drafts[buf].crossed) end,
       on_detach = function(_, buf) watched[buf], drafts[buf], block_changes[buf] = nil, nil, nil end,
@@ -318,6 +320,11 @@ local function buffer_bytes(bufnr, written)
   return head .. joined_lines(bufnr, 0, -1, line_end) .. tail
 end
 
+function M.live_bytes(bufnr)
+  if vim.api.nvim_buf_line_count(bufnr) == 1 and vim.api.nvim_buf_get_lines(bufnr, 0, 1, false)[1] == ""
+    and vim.api.nvim_buf_call(bufnr, function() return vim.fn.wordcount().bytes end) == 0 then return "" end
+  return buffer_bytes(bufnr)
+end
 function M.written_bytes(bufnr)
   return buffer_bytes(bufnr, true)
 end
@@ -765,6 +772,7 @@ function M.prepend_draft(bufnr, text)
   else
     vim.api.nvim_buf_set_lines(bufnr, row + 1, -1, false, lines)
   end
+  completion.finish(bufnr)
   M.persist(bufnr)
 end
 
@@ -841,7 +849,11 @@ function M.file_path(path, tool)
   if vim.fn.fnamemodify(path, ":p"):sub(1, 1) ~= "/" and vim.fn.getcwd() == "" then
     error((tool and tool .. ": " or "") .. "the working directory does not exist, so a full path is needed: " .. path, 0)
   end
-  return absolute(path)
+  local full = absolute(path)
+  if tool == "move_file" or tool == "move_files" or tool == "delete_file" or tool == "delete_files" then
+    require("straps.run_records").observe(full)
+  end
+  return full
 end
 
 local MAX_LINKS = 40
@@ -2206,6 +2218,22 @@ function M.append_block_text(bufnr, marker, written, text)
     end
     return row
   end, text, true)
+end
+
+function M.insert_before_trailing_user(bufnr, text, lines)
+  M.ensure_loaded(bufnr)
+  if not lines then
+    lines = { MARKER_PREFIX .. "user]%%" }
+    for _, line in ipairs(vim.split(M.utf8_scrub(text), "\n", { plain = true })) do lines[#lines + 1] = escape_line(line) end
+  end
+  lines[#lines + 1] = ""
+  with_pin(bufnr, function()
+    local blocks = M.list_blocks(bufnr)
+    local row = blocks[#blocks].marker_lnum - 1
+    vim.api.nvim_buf_set_lines(bufnr, row, row, false, lines)
+    if since_you_left.wants_output(bufnr) and M.notice_of(text) ~= nil then since_you_left.output(bufnr, row) end
+  end)
+  M.persist(bufnr)
 end
 
 --- Append an empty user marker unless the last block already is one.

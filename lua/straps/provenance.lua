@@ -71,6 +71,18 @@ local function write(bufnr, text, replace, suffix)
   state.persist(bufnr)
 end
 
+function M.insert_before_trailing(bufnr, text)
+  local blocks = state.list_blocks(bufnr)
+  local last = blocks[#blocks]
+  if last and last.attrs and last.attrs.submitted_human == "original" then
+    local marker = api.nvim_buf_get_lines(bufnr, last.marker_lnum - 1, last.marker_lnum, false)[1]
+    marker = marker:gsub("user_original", "user_submitted", 1)
+    api.nvim_buf_set_lines(bufnr, last.marker_lnum - 1, last.marker_lnum, false, { marker })
+  end
+  local lines = M.user_lines(state.utf8_scrub(text), first_submission(state.block_texts(bufnr), #blocks), false)
+  state.insert_before_trailing_user(bufnr, text, lines)
+end
+
 function M.append(bufnr, text)
   state.ensure_loaded(bufnr)
   local blocks = state.list_blocks(bufnr)

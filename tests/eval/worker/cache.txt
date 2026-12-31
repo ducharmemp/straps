@@ -1,0 +1,11 @@
+put a
+put b
+put c
+read a
+put d
+read b
+put b
+read c
+put c
+put f
+read b

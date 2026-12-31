@@ -18,6 +18,7 @@ function M.register()
       .. " stdout, stderr, content, result, output or error in pipe:N diagnostics, and 1, 2, ... for tee destination"
       .. " results. A nonzero exit keeps no capture unless allow_failure=true; its stdout and stderr are kept as the"
       .. " pipe:N diagnostic handle named in the error. Output past 16 MiB, a timeout or cancellation keeps nothing."
+      .. " For tool sources, allow_failure keeps a raised error as result. Permission and guard refusals still fail."
       .. " command and buffer require the default bash and read_file tools. Handles belong to this session only and"
       .. " are dropped when it closes; a session holds at most 32 handles and 64 MiB. release=\"<handle>\" or \"all\""
       .. " frees them. Parameters: command, buffer, tool, args, name (handle prefix, default capture), timeout_ms"
@@ -31,7 +32,7 @@ function M.register()
         args = { type = "object", description = "Arguments for tool." },
         name = { type = "string", description = "Handle prefix (default capture)." },
         timeout_ms = { type = "integer", description = "Command timeout in milliseconds (default 120000)." },
-        allow_failure = { type = "boolean", description = "Keep the output of a command that exits nonzero." },
+        allow_failure = { type = "boolean", description = "Keep a nonzero command's output or a tool body's error text." },
         release = { type = "string", description = "Handle to free, or all." },
       },
     },
@@ -158,11 +159,11 @@ end
       .. " alone (gated as bash). command with from or buffer transforms that data on stdin. to lists up to 8"
       .. " destinations: a string is a file path, overwritten through write_file and gated as write_file; an object"
       .. " {tool, field, args} sends the data to a tool as pipe does. Destinations run before you see the data, and"
-      .. " receive all of stdout; add 2>&1 to the command to include stderr. A nonzero exit still delivers. A failed"
+      .. " receive all of stdout; add 2>&1 to the command to include stderr. A command source still delivers on nonzero exit. A failed"
       .. " destination does not stop the others. The first result line is JSON: {handle, source, exit, signal,"
       .. " timed_out, <stream>_bytes, outputs = [{to, delivered, result, error}]}. delivered=true means the"
-      .. " destination raised no error; a bash destination that exits nonzero is still delivered, so read result with"
-      .. " peek to check the effect. unkept says why handle is null; outputs_unkept says why the results were not"
+      .. " destination raised no error. A bash destination fails on nonzero exit."
+      .. " unkept says why handle is null; outputs_unkept says why the results were not"
       .. " kept. The data follows. Data past the result size limit loses its middle here, not in the destinations; the"
       .. " handle holds all of it for peek or pipe. On a timeout the output so far is kept and returned with"
       .. " timed_out=true, and no destination runs. Output past 16 MiB or a cancellation before the source finishes"

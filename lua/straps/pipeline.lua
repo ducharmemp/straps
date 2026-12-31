@@ -110,8 +110,8 @@ local function policy_stamp(name)
   return table.concat(parts, ";")
 end
 
-local function post(name, input, result, ok, ctx)
-  local out, still_ok, withheld = registry().after_guards(name, input, tostring(result), ok, ctx)
+local function post(name, input, result, ok, ctx, omit_failure)
+  local out, still_ok, withheld = registry().after_guards(name, input, tostring(result), ok, ctx, omit_failure)
   return tostring(out), still_ok and not withheld, withheld
 end
 
@@ -240,6 +240,8 @@ local function check_tool_name(name, what, bufnr)
   return true
 end
 
+M.check_tool_name = check_tool_name
+
 local assessment, strict_observation = {}, {}
 
 local function call_tool(name, args, ctx, review, private, exact, strict, progress)
@@ -259,16 +261,37 @@ local function call_tool(name, args, ctx, review, private, exact, strict, progre
     inner[assessment] = exact
     inner[strict_observation] = strict
   end
+  if progress and progress.before_run then
+    local ok, ready, why = pcall(progress.before_run)
+    if not ok or not ready or cancelled(ctx) then
+      discard()
+      if not ok then return nil, tostring(ready) end
+      return nil, why or "cancelled before " .. name .. " ran"
+    end
+  end
   if progress then progress.started = true end
-  local ran, ok, raw = pcall(run, inner)
+  local ran, ok, raw, _, _, entered = pcall(run, inner)
   if not ran then return nil, name .. " raised", true end
   if ok and type(raw) == "table" then raw = vim.json.encode(raw) end
   if ok and raw == nil then raw = "ok" end
-  local result, still_ok, withheld = post(name, args, tostring(raw), ok, inner)
-  if withheld then return nil, name .. ": result withheld by a guard", true end
-  if not still_ok then return nil, name .. " failed", true, result end
+  local result, still_ok, withheld = post(name, args, tostring(raw), ok, inner, progress and progress.check)
+  if withheld then
+    if progress and progress.check then return nil, result, entered == true end
+    return nil, name .. ": result withheld by a guard", true
+  end
+  if not still_ok then return nil, name .. " failed", entered == true, result end
   if exact and result ~= raw then return nil, name .. ": guard changed the result", true end
   return result
+end
+
+function M.run_check(name, args, ctx, before_run)
+  if cancelled(ctx) then return "not run", "parent run cancelled" end
+  local progress = { check = true, before_run = before_run }
+  local ok, result, reason, entered, detail = pcall(call_tool, name, args, ctx, nil, nil, nil, nil, progress)
+  if cancelled(ctx) then return "not run", "parent run cancelled" end
+  if not ok then return progress.started and "failed" or "not run", tostring(result) end
+  if result then return "passed", result end
+  return entered and "failed" or "not run", detail or reason
 end
 
 local function timeout_problem(timeout_ms)
@@ -311,7 +334,8 @@ local function produce(input, ctx, cap, kinds, opts)
     if not ok then return nil, why end
     local args = input.args or {}
     if type(args) ~= "table" then return nil, "args must be an object" end
-    local result, err, _, detail = call_tool(input.tool, vim.deepcopy(args), ctx, nil, nil, nil, nil, opts.progress)
+    local result, err, entered, detail = call_tool(input.tool, vim.deepcopy(args), ctx, nil, nil, nil, nil, opts.progress)
+    if not result and opts.capture_failure and entered then result = detail end
     if not result then return nil, err, detail and { error = detail } end
     if #result > cap then return nil, input.tool .. " result exceeds " .. limit_text(cap) end
     return { streams = { result = result }, label = input.tool, origin = input.tool .. " result" }
@@ -381,6 +405,12 @@ local function produce(input, ctx, cap, kinds, opts)
     return nil, ("command exited %s"):format(tostring(r.code)), { stderr = stderr, stdout = stdout }, result
   end
   return result
+end
+
+function M.gated_buffer(path, ctx)
+  local result, why = produce({ buffer = path }, ctx, M.limits.capture_bytes, { "buffer" })
+  if not result then return nil, why end
+  return result.streams.content
 end
 
 local function receipt(id, produced)
@@ -507,7 +537,7 @@ function M.capture(input, ctx)
   end
   local cap, free = handles.reserve(s, ctx)
   if not cap then error("capture: session capture quota is full; release a capture first", 0) end
-  local ok, produced, why, diag, failed = pcall(produce, input, ctx, cap, { "buffer", "tool" })
+  local ok, produced, why, diag, failed = pcall(produce, input, ctx, cap, { "buffer", "tool" }, { capture_failure = input.allow_failure == true })
   free()
   if not ok then error("capture: " .. tostring(produced), 0) end
   if not produced and input.allow_failure and failed then produced = failed end

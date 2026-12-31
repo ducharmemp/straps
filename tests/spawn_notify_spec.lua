@@ -2,7 +2,7 @@
 --   busted tests/spawn_notify_spec.lua
 -- No network: fn.provider is scripted per case. Covers hook.on_run_end's
 -- reason argument, fn.session_notify's two delivery paths (steering while a
--- run is active, an appended user block when idle), fn.spawn_notice's outcome
+-- run is active, a start or an appended user block when idle), fn.spawn_notice's outcome
 -- wording, every suppression rule of hook.on_run_end.notify_parent (claimed /
 -- stopped / non-subagent / config off), spawn_wait's claim and
 -- steering-queue dedupe, and fn.autocmd_bridge still delivering through the
@@ -190,10 +190,9 @@ end)
 
 -- ---------------------------------------------------------- fn.session_notify
 
-it("fn.session_notify appends a user block to an idle session, without starting it", function()
+it("fn.session_notify with wake = false appends a user block to an idle session, without starting it", function()
   local s = state.new_session()
-  state.append(s, "user", nil, "an earlier prompt")
-  local out = registry.call("fn.session_notify", s, "[straps] hello idle")
+  local out = registry.call("fn.session_notify", s, "[straps] hello idle", { wake = false })
   assert(out == "append", "idle session should take the append path, got " .. tostring(out))
   assert(vim.wait(2000, function() return text_of(s):find("hello idle", 1, true) ~= nil end, 20),
     "notice never landed in the idle session")
@@ -346,7 +345,19 @@ end]])
     "the notice must NOT carry the child's answer text (context isolation)")
 end)
 
-it("a child finishing while the parent is idle appends a user block", function()
+it("a child finishing starts an idle parent to read the notice", function()
+  provider(ANSWER)
+  local parent = state.new_session()
+  local child = child_of(parent, "CHILD-TASK-B")
+  loop.start(child)
+  wait_idle(child)
+  assert(vim.wait(2000, function()
+    return text_of(parent):find("subagent buffer " .. child .. ".-%[straps:assistant_message%]") ~= nil
+  end, 20), "the idle parent did not answer the notice:\n" .. text_of(parent))
+  wait_idle(parent)
+end)
+
+it("a child finishing while the idle parent holds unsent text appends a user block above that text", function()
   provider(ANSWER)
   local parent = state.new_session()
   state.append(parent, "user", nil, "earlier prompt")
@@ -356,9 +367,9 @@ it("a child finishing while the parent is idle appends a user block", function()
   assert(vim.wait(2000, function()
     return text_of(parent):find("subagent buffer " .. child, 1, true) ~= nil
   end, 20), "idle parent never received the notice")
-  assert(not loop.running(parent), "a finishing child must NOT start the parent's run")
-  assert(text_of(parent):match("%%%%%[straps:user%]%%%%%s*$"),
-    "the parent must keep a trailing user block to type in")
+  vim.wait(100)
+  assert(not text_of(parent):find("[straps:assistant_message]", 1, true), "unsent text must keep the parent from starting")
+  assert(state.last_user_text(parent) == "earlier prompt", "the unsent text must stay last: " .. tostring(state.last_user_text(parent)))
 end)
 
 -- ------------------------------------------------- notify_parent: suppression

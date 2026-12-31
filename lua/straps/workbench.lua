@@ -123,6 +123,9 @@ function M.confirm(name, input, ctx, call_id, present, spec)
     record.entry = entry
     by_entry[entry] = record
     entry.present = function()
+      if require("straps.attention").modal_open() then
+        return vim.notify("straps: answer the open prompt first", vim.log.levels.WARN)
+      end
       record.deciding = true
       local success, result = pcall(present)
       if success then entry.done(result) else finish(false, result) end

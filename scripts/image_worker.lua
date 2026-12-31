@@ -1,4 +1,4 @@
-local png = dofile(vim.fn.fnamemodify(arg[0], ":p:h") .. "/png.lua")
+local png = dofile(vim.fn.fnamemodify(arg[0], ":p:h:h") .. "/lua/straps/png.lua")
 
 local function word(data, p)
   return data:byte(p) * 256 + data:byte(p + 1)

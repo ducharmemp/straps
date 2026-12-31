@@ -1,6 +1,6 @@
 local M = {}
 local png = require("straps.png")
-local worker = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h") .. "/image_worker.lua"
+local worker = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h") .. "/scripts/image_worker.lua"
 local failure = "Could not process the image"
 
 local function result(output, bytes)

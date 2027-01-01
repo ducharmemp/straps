@@ -332,27 +332,63 @@ end
 
 local function fold_result_attrs(bufnr, blocks, idx, id)
   if type(id) ~= "string" or id == "" then return end
-  local k = 1
+  local nth = 1
   for i = idx - 1, 1, -1 do
     local b = blocks[i]
-    if b.kind ~= "tool_use" then break end
-    if b.attrs and b.attrs.id == id then k = k + 1 end
+    if b.kind == "tool_use" then
+      if b.attrs and b.attrs.id == id then nth = nth + 1 end
+    elseif b.kind ~= "assistant" or empty_assistant(bufnr, b) then
+      break
+    end
   end
-  local i = idx + 1
-  while blocks[i] and blocks[i].kind == "tool_use" do i = i + 1 end
-  while blocks[i] and empty_assistant(bufnr, blocks[i]) do i = i + 1 end
-  for j = i, #blocks do
-    local b = blocks[j]
-    if b.kind ~= "tool_result" then return end
-    if b.attrs and b.attrs.id == id then
-      k = k - 1
-      if k == 0 then return b.attrs end
+  local calls_over = false
+  for i = idx + 1, #blocks do
+    local b = blocks[i]
+    if b.kind == "tool_result" then
+      calls_over = true
+      if b.attrs and b.attrs.id == id then
+        nth = nth - 1
+        if nth == 0 then return b.attrs end
+      end
+    elseif b.kind == "assistant" then
+      calls_over = calls_over or empty_assistant(bufnr, b)
+    elseif b.kind ~= "tool_use" or calls_over then
+      return
     end
   end
 end
 
-local function tool_fold_summary(name, target, result, width)
-  local chunks = { { "▸ ", "StrapsRule" }, { name, "StrapsRule" } }
+local function live_call_blocks(bufnr, blocks)
+  local calls = require("straps.loop").calls(bufnr)
+  if not calls then return end
+  local by_index, first, i = {}, nil, #blocks
+  for n = #calls, 1, -1 do
+    while blocks[i] and blocks[i].kind ~= "tool_use" do i = i - 1 end
+    local attrs = blocks[i] and blocks[i].attrs or {}
+    if not blocks[i] or attrs.name ~= calls[n].name or attrs.id ~= calls[n].id then return end
+    by_index[i], first, i = calls[n], i, i - 1
+  end
+  return by_index, blocks[first].marker_lnum
+end
+
+local LIVE_AFTER_SECONDS = 2
+local LIVE_WIDTH = #"999s"
+
+local call_repaints = {}
+
+local function live_outcome(bufnr, call)
+  if call.exit then return { "exit " .. call.exit, "StrapsToolError" } end
+  if call.state == "failed" then return { "failed", "StrapsToolError" } end
+  if require("straps.loop").call_ended(call) then return { call.state, "StrapsRule" } end
+  local repaint = call_repaints[bufnr]
+  local seconds = repaint and math.floor((repaint.at - call.since) / 1e9) or 0
+  if seconds < LIVE_AFTER_SECONDS then return end
+  if call.state == "permission" then return { "permission", "StrapsPermit" } end
+  if call.state == "running" then return { seconds .. "s", "StrapsTool" } end
+end
+
+local function tool_fold_summary(bufnr, name, target, result, width, call)
+  local chunks, gap = { { "▸ ", "StrapsRule" }, { name, "StrapsRule" } }, "  "
   if result then
     if type(result.is_error) == "boolean" then
       chunks[#chunks + 1] = { " · ", "StrapsRule" }
@@ -369,14 +405,20 @@ local function tool_fold_summary(name, target, result, width)
     if type(count) == "number" and count >= 0 and count < math.huge and count % 1 == 0 then
       chunks[#chunks + 1] = { " · count: " .. count, "StrapsRule" }
     end
+  elseif call then
+    local outcome = live_outcome(bufnr, call)
+    if outcome then
+      vim.list_extend(chunks, { { " · ", "StrapsRule" }, outcome })
+      if call.state == "running" then gap = gap .. (" "):rep(LIVE_WIDTH - #outcome[1]) end
+    end
   end
   if target then
     if width then
       local used = 0
       for _, chunk in ipairs(chunks) do used = used + vim.fn.strdisplaywidth(chunk[1]) end
-      target = M.truncate_middle(target, width - used - 2)
+      target = M.truncate_middle(target, width - used - #gap)
     end
-    if target ~= "" then chunks[#chunks + 1] = { "  " .. target, "Normal" } end
+    if target ~= "" then chunks[#chunks + 1] = { gap .. target, "Normal" } end
   end
   return chunks
 end
@@ -420,11 +462,12 @@ local function fold_chunks(bufnr, blocks, idx, blk, width)
     else
       target = fold_target(name, input)
     end
-    return tool_fold_summary(name, target, fold_result_attrs(bufnr, blocks, idx, attrs.id), width)
+    local live = live_call_blocks(bufnr, blocks)
+    return tool_fold_summary(bufnr, name, target, fold_result_attrs(bufnr, blocks, idx, attrs.id), width, live and live[idx])
   end
   if blk and blk.kind == "tool_result" then
     local attrs = blk.attrs or {}
-    return tool_fold_summary("result", fold_label(attrs.id), attrs, width)
+    return tool_fold_summary(bufnr, "result", fold_label(attrs.id), attrs, width)
   end
   return { { "▸ ", "StrapsRule" }, { "⚙ tool", "StrapsTool" } }
 end
@@ -1908,16 +1951,93 @@ function M.note_activity(bufnr)
   end
 end
 
+local function parallel_label(bufnr)
+  local calls, ended = require("straps.loop").calls(bufnr)
+  if not calls then return "parallel batch" end
+  for _, call in ipairs(calls) do
+    if call.state == "permission" then return "permission: " .. tostring(call.name) end
+  end
+  return ("%d/%d calls finished"):format(ended, #calls)
+end
+
+local call_timers, calls_scheduled = {}, {}
+
+vim.api.nvim_create_autocmd("BufWipeout", {
+  group = vim.api.nvim_create_augroup("StrapsCallRepaints", { clear = true }),
+  callback = function(ev) call_repaints[ev.buf] = nil end,
+})
+
+--- How often the live tool rows of a session were repainted. Their times change
+--- only with a repaint, and without a changedtick, so a cache of drawn rows
+--- needs this in its key.
+function M.call_repaints(bufnr)
+  return call_repaints[bufnr] and call_repaints[bufnr].count or 0
+end
+
+local function repaint_calls(bufnr)
+  if not vim.api.nvim_buf_is_loaded(bufnr) then return end
+  call_repaints[bufnr] = { count = M.call_repaints(bufnr) + 1, at = vim.uv.hrtime() }
+  local _, first = live_call_blocks(bufnr, require("straps.state").list_blocks(bufnr))
+  local range = { (first or 1) - 1, vim.api.nvim_buf_line_count(bufnr) }
+  pcall(vim.api.nvim__redraw, { buf = bufnr, range = range, valid = true, flush = false })
+end
+
+local function stop_call_timer(bufnr)
+  local timer = call_timers[bufnr]
+  call_timers[bufnr] = nil
+  if timer then
+    timer:stop()
+    timer:close()
+  end
+end
+
+local function calls_need_clock(bufnr)
+  return vim.iter(require("straps.loop").calls(bufnr) or {}):any(function(call)
+    return call.state == "running" or call.state == "permission"
+  end)
+end
+
+local function update_call_timer(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) or not calls_need_clock(bufnr) then return stop_call_timer(bufnr) end
+  if call_timers[bufnr] then return end
+  local timer = vim.uv.new_timer()
+  if not timer then return end
+  call_timers[bufnr] = timer
+  timer:start(500, 500, vim.schedule_wrap(function()
+    if call_timers[bufnr] ~= timer then return end
+    update_call_timer(bufnr)
+    repaint_calls(bufnr)
+  end))
+end
+
+--- Called by the loop when a tool call of the running batch changes state, and
+--- when the batch is over.
+function M.calls_changed(bufnr)
+  if calls_scheduled[bufnr] then return end
+  calls_scheduled[bufnr] = true
+  vim.schedule(function()
+    calls_scheduled[bufnr] = nil
+    update_call_timer(bufnr)
+    repaint_calls(bufnr)
+    progress_draw(bufnr)
+  end)
+end
+
 function M.progress_info(bufnr)
   local st = progress_runs[bufnr]
   if not st then return end
   local now = vim.uv.hrtime()
   return {
-    phase = st.phase, turn = st.turn, max = st.max,
+    phase = st.parallel and parallel_label(bufnr) or st.phase, turn = st.turn, max = st.max,
     seconds = math.floor((now - st.start) / 1e9),
     phase_seconds = math.floor((now - st.phase_start) / 1e9),
     silent = st.streaming and math.floor((now - (st.last_activity or st.start)) / 1e9) or nil,
   }
+end
+
+local function fold_closed(win, lnum)
+  if win == vim.api.nvim_get_current_win() then return vim.fn.foldclosed(lnum) ~= -1 end
+  return vim.api.nvim_win_call(win, function() return vim.fn.foldclosed(lnum) end) ~= -1
 end
 
 function progress_draw(bufnr)
@@ -1929,7 +2049,7 @@ function progress_draw(bufnr)
     return progress_clear(bufnr)
   end
   local now = vim.uv.hrtime()
-  local label = ("%s · %ds"):format(st.label, math.floor((now - st.phase_start) / 1e9))
+  local label = ("%s · %ds"):format(st.parallel and "⚙ " .. parallel_label(bufnr) or st.label, math.floor((now - st.phase_start) / 1e9))
   local live = liveness_segment(st.streaming, (now - (st.last_activity or st.start)) / 1e6)
   local text = label .. live .. " · <CR> steer · :StrapsStop stop"
   local visible = not st.inline or st.inline()
@@ -1944,10 +2064,18 @@ function progress_draw(bufnr)
         :any(function(mark) return mark[4].conceal_lines ~= nil and not mark[4].invalid end)
   end
   while tail > 1 and concealed(tail) do tail = tail - 1 end
+  local widths = text_widths(bufnr)
+  for win in pairs(widths) do
+    if fold_closed(win, tail) then
+      vim.api.nvim_buf_set_extmark(bufnr, progress_ns, require("straps.state").transcript_end(bufnr), 0,
+        { virt_lines = { { { text, "StrapsProgress" } } }, virt_lines_above = true })
+      return
+    end
+  end
   local on_header = marker_len(vim.api.nvim_buf_get_lines(bufnr, tail - 1, tail, false)[1]) ~= nil
   local chunks = { { text, "StrapsProgress" } }
   if on_header then
-    for _, width in pairs(text_widths(bufnr)) do
+    for _, width in pairs(widths) do
       if width < RULE_WIDTH + 1 + vim.fn.strdisplaywidth(label) then
         vim.api.nvim_buf_set_extmark(bufnr, progress_ns, tail - 1, 0, { virt_lines = { chunks } })
         return
@@ -2136,7 +2264,7 @@ end
 --- Returns nil when `bufnr` (default: the current buffer) is not a valid
 --- session buffer, so a component can early-out with "". Fields:
 ---   bufnr        the buffer this describes
----   provider     "anthropic" | "openai" | "llamacpp", or the unknown name a
+---   provider     a registered provider, or the unknown name a
 ---                source holds (fn.provider raises on it)
 ---   model        effective model id; "?" when unset or the provider is unknown
 ---   model_label  its config label if listed, else the raw id, or
@@ -2268,6 +2396,7 @@ function M.pick_model(opts)
     settled = true
     open_model_picker(straps, target, provider, slot, live, err, opts.on_picked)
   end
+  if slot.cli then return open() end
   local res = vim.F.pack_len(pcall(require("straps.registry").try_call, "fn.list_models", provider, open))
   if not res[1] then
     return open(nil, res[2])
@@ -2292,6 +2421,7 @@ open_model_picker = function(straps, target, provider, slot, live, err, on_picke
   end
   local models = merge_models(static_list, live, slot.server_context)
   if #models == 0 then
+    if slot.cli then return notify_err("straps: config." .. models_key .. " is empty") end
     return notify_err("straps: no models available (config." .. models_key .. " empty and discovery failed)")
   end
 
@@ -2483,7 +2613,11 @@ local function auth_provider(name, cmd)
   end
   if not providers.is_provider(name) then
     notify_err("straps: " .. cmd .. ": unknown provider (expected one of: "
-      .. table.concat(providers.provider_names(), ", ") .. ")")
+      .. table.concat(providers.key_provider_names(), ", ") .. ")")
+    return nil
+  end
+  if providers.provider_slot(name).cli then
+    notify_err("straps: " .. cmd .. ": manage claudecode credentials in Claude Code")
     return nil
   end
   return name

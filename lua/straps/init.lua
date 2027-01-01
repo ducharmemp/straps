@@ -6,17 +6,13 @@
 local M = {}
 
 M.config = {
-  -- Which backend fn.provider dispatches to: "anthropic" (the Anthropic
-  -- Messages API via fn.provider_anthropic), "openai" (the OpenAI
-  -- Responses API via fn.provider_openai) or "llamacpp" (a llama.cpp
-  -- llama-server via fn.provider_llamacpp). nil (the default) means "not set
-  -- here" — fn.provider then reads the persisted choice written by
+  -- With nil (the default), fn.provider reads the persisted choice written by
   -- :StrapsProvider ($XDG_CONFIG_HOME/straps/provider), falling back to
   -- "anthropic". Setting it here wins over that file.
   -- Overridable per session buffer with vim.b[bufnr].straps_provider, so two
-  -- sessions can talk to different backends. Every provider reads the key
+  -- sessions can talk to different backends. HTTP providers read the key
   -- stored by :StrapsLogin <provider> key ($XDG_CONFIG_HOME/straps/<provider>_api_key),
-  -- else its environment variables ($ANTHROPIC_API_KEY, $OPENAI_API_KEY,
+  -- else their environment variables ($ANTHROPIC_API_KEY, $OPENAI_API_KEY,
   -- $LLAMACPP_API_KEY then $LLAMA_API_KEY). openai tries a ChatGPT login, then
   -- a Codex login (:StrapsLogin openai codex), first
   -- and stores a key with :StrapsLogin openai key. The llamacpp key is
@@ -41,6 +37,7 @@ M.config = {
   -- fn.provider_llamacpp raises without one, because router mode rejects a
   -- request with no model.
   llamacpp_model = nil,
+  claudecode_model = nil,
   -- Anthropic model id. nil (the default) means "not set here": the model is
   -- the persisted global :StrapsModel pick (fn.model_pref), else
   -- claude-sonnet-5. A value here (or one set at runtime) wins over the
@@ -149,7 +146,7 @@ M.config = {
 
   -- Session-window winbar: a window-local status line on each session window
   -- showing the active model (per-buffer override, else the provider's model
-  -- key: model, openai_model or llamacpp_model), effort, and run status.
+  -- key), effort, and run status.
   -- false disables it (e.g. you reserve the winbar for something else); the
   -- ui.session_status() / ui.session_winbar() components stay available for a
   -- manual statusline either way.
@@ -196,6 +193,13 @@ M.config = {
   -- llama.cpp model picker cache, filled by :StrapsModel from the server's
   -- /v1/models (`context` comes from a loaded model's n_ctx).
   llamacpp_models = {},
+  claudecode_models = {
+    { id = "claude-sonnet-4-6", label = "Sonnet 4.6", thinking = "adaptive" },
+    { id = "claude-opus-4-8", label = "Opus 4.8", thinking = "adaptive" },
+    { id = "claude-sonnet-5-6", label = "Sonnet 5.6", thinking = "adaptive" },
+    { id = "claude-sonnet-5", label = "Sonnet 5", thinking = "adaptive" },
+    { id = "claude-haiku-4-5-20251001", label = "Haiku 4.5" },
+  },
   -- Fallback context window (tokens) for a model not found in the active
   -- provider's model list with a `context` field, for the winbar percentage.
   -- nil disables the fallback.

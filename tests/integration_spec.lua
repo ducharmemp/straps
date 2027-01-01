@@ -575,6 +575,55 @@ end
       straps.config.provider = nil
     end)
 
+    it("claudecode uses its configured models and resumes a session with its own pick", function()
+      straps.config.provider = nil
+      local offered, models
+      ui.pick = function(items, _, choose)
+        if not offered then
+          offered = items
+          choose("claudecode")
+        else
+          models = items
+          choose(items[2])
+        end
+      end
+      local ok, err = pcall(function()
+        with_list_models("return function() _G.__cli_listed = true; return {} end", function()
+          ui.pick_provider()
+          ui.pick_model()
+        end)
+      end)
+      ui.pick = real_pick
+      if not ok then error(err) end
+      local listed = _G.__cli_listed
+      _G.__cli_listed = nil
+      assert(offered[4] == "claudecode")
+      assert(not listed)
+      assert(models[1].id == "claude-sonnet-4-6")
+      assert(registry.call("fn.provider_pref") == "claudecode")
+      local providers = require("straps.provider")
+      for _, model in ipairs(models) do
+        local applies = providers.effort_applies("claudecode", model, "high", straps.config.efforts)
+        assert(applies == (model.id ~= "claude-haiku-4-5-20251001"), model.id)
+      end
+      assert(providers.resolve_model("claudecode", nil, straps.config) == models[2].id)
+      local sess = state.new_session()
+      local path = vim.api.nvim_buf_get_name(sess)
+      vim.api.nvim_buf_call(sess, function()
+        with_stub(models[1], ui.pick_model)
+      end)
+      vim.api.nvim_buf_delete(sess, { force = true })
+      straps.config.provider = "anthropic"
+      local resumed = state.open_session_file(path)
+      local info = ui.session_info(resumed)
+      assert(info.provider == "claudecode")
+      assert(info.model == models[1].id)
+      assert(vim.b[resumed].straps_claudecode_model == models[1].id)
+      vim.fn.delete(pdir .. "/straps/model_claudecode")
+      vim.fn.delete(pdir .. "/straps/provider")
+      straps.config.provider = nil
+    end)
+
     it("pick_model refuses an unknown provider instead of listing anthropic models", function()
       straps.config.provider = "llama.cpp"
       local picked = false

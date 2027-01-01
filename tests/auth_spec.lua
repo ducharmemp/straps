@@ -2,7 +2,7 @@
 -- auth_headers, the key store fn.api_key_store, the key order every default
 -- key fn shares (stored key, then env), the URL and auth header each request
 -- path sends (a fake `curl` first on PATH logs argv), :StrapsLogin and
--- :StrapsLogout for every provider, and the slot-driven health key
+-- :StrapsLogout for every HTTP provider, and the slot-driven health key
 -- section.
 -- Run: busted tests/auth_spec.lua
 
@@ -155,10 +155,11 @@ local function request(provider)
 end
 
 straps.config.llamacpp_model = "llama-test"
+local http_slots = vim.tbl_map(providers.provider_slot, providers.key_provider_names())
 
 -- ------------------------------------------------------------- base URL
 it("provider.base_url: nil or empty config gives the slot default", function()
-  for _, slot in ipairs(providers.PROVIDERS) do
+  for _, slot in ipairs(http_slots) do
     assert(providers.base_url(slot.name, {}) == slot.default_base_url, slot.name)
     assert(providers.base_url(slot.name, { [slot.base_url_key] = "" }) == slot.default_base_url, slot.name)
   end
@@ -169,7 +170,7 @@ it("provider.base_url: nil or empty config gives the slot default", function()
 end)
 
 it("provider.base_url: a configured URL wins, with a trailing / and /v1 dropped", function()
-  for _, slot in ipairs(providers.PROVIDERS) do
+  for _, slot in ipairs(http_slots) do
     local got = providers.base_url(slot.name, { [slot.base_url_key] = "http://h.invalid:1/v1/" })
     assert(got == "http://h.invalid:1", slot.name .. ": " .. tostring(got))
     got = providers.base_url(slot.name, { [slot.base_url_key] = "http://h.invalid:1/" })
@@ -228,11 +229,11 @@ it("provider.base_url: a non-string value or an unknown provider returns nil and
   assert(url == nil and tostring(err):find("unknown provider nope", 1, true), tostring(err))
 end)
 
-it("a non-string base URL fails requests and model lists with the config key named, for every provider", function()
+it("a non-string base URL fails requests and model lists with the config key named, for every HTTP provider", function()
   write_key("anthropic", "sk-ant")
   write_key("openai", "sk-oai")
   write_key("llamacpp", "sk-llama")
-  for _, slot in ipairs(providers.PROVIDERS) do
+  for _, slot in ipairs(http_slots) do
     straps.config[slot.base_url_key] = 1
     local ok_req, req_err = pcall(request, slot.name)
     local models, list_err = registry.call("fn.list_models", slot.name)
@@ -399,7 +400,7 @@ it("fn.api_key_store rejects a key with spaces or control characters", function(
 end)
 
 -- ------------------------------------------------------------- request argv
-it("requests go to each provider's default URL with its auth header when no base URL is set", function()
+it("requests go to each HTTP provider's default URL with its auth header when no base URL is set", function()
   straps.config.base_url, straps.config.openai_base_url, straps.config.llamacpp_base_url = nil, nil, nil
   write_key("anthropic", "sk-ant")
   write_key("openai", "sk-oai")
@@ -634,8 +635,8 @@ it(":StrapsLogin <provider> key prompts like the bare form; a key with a space i
   assert(e and e.level == vim.log.levels.ERROR and not has(msgs, "saved"), vim.inspect(msgs))
 end)
 
-it("a blank key file falls through to the environment for every provider", function()
-  for _, slot in ipairs(providers.PROVIDERS) do
+it("a blank key file falls through to the environment for every HTTP provider", function()
+  for _, slot in ipairs(http_slots) do
     write_key(slot.name, "   ")
     vim.env[slot.key_env[#slot.key_env]] = "env-" .. slot.name
     local ok, key, source = pcall(registry.call, slot.key_fn, { refresh = false })
@@ -722,7 +723,24 @@ local function hfind(rec, kind, s)
   for _, r in ipairs(rec) do if r.kind == kind and r.msg:find(s, 1, true) then return r end end
 end
 
-it("health shows each provider's base URL and the stored key's source", function()
+it("claudecode health checks the CLI dependencies without curl or an API key", function()
+  local path = vim.env.PATH
+  local max_tokens = straps.config.max_tokens
+  straps.config.max_tokens = 0
+  vim.env.PATH = tmp .. "/bin"
+  local ok, rec = pcall(health_run, "claudecode")
+  vim.env.PATH = path
+  straps.config.max_tokens = max_tokens
+  if not ok then error(rec) end
+  assert(hfind(rec, "error", "claude not found on PATH"))
+  assert(hfind(rec, "error", "python3 not found on PATH"))
+  assert(not hfind(rec, "start", "straps: API key"))
+  assert(not hfind(rec, "ok", "curl:"))
+  assert(hfind(rec, "ok", "claudecode model: claude-sonnet-4-6"))
+  assert(hfind(rec, "warn", "config.max_tokens is set but not a positive number"))
+end)
+
+it("health shows each HTTP provider's base URL and the stored key's source", function()
   write_key("anthropic", "sk-ant")
   write_key("openai", "sk-oai")
   write_key("llamacpp", "sk-llama")
@@ -743,7 +761,7 @@ it("health shows each provider's base URL and the stored key's source", function
   assert(hfind(rl, "ok", "llamacpp model: llama-test  @ http://127.0.0.1:8080"), vim.inspect(rl))
 end)
 
-it("health's model line shows each provider's configured base URL, normalized", function()
+it("health's model line shows each HTTP provider's configured base URL, normalized", function()
   straps.config.base_url = "http://ant.invalid/v1/"
   straps.config.openai_base_url = "http://oai.invalid/v1/"
   straps.config.llamacpp_base_url = "http://llama.invalid/v1/"
@@ -769,7 +787,7 @@ it("health reports a non-string base URL and still runs every later section", fu
 end)
 
 it("health reports a group-readable key file as an error with the chmod hint, per provider", function()
-  for _, name in ipairs(providers.provider_names()) do
+  for _, name in ipairs(providers.key_provider_names()) do
     write_key(name, "leaky", "rw-r--r--")
     local rec = health_run(name)
     clear_keys()
@@ -799,7 +817,7 @@ it("health with fn.api_key_store unregistered shows the setup warning", function
 end)
 
 it("health names the verdict's source and prints no per-source lookup lines", function()
-  for _, name in ipairs(providers.provider_names()) do
+  for _, name in ipairs(providers.key_provider_names()) do
     write_key(name, "sk-" .. name)
     local slot = providers.provider_slot(name)
     vim.env[slot.key_env[1]] = "env-" .. name
@@ -928,10 +946,10 @@ it("provider.base_url refuses a URL with a query or fragment", function()
   end
 end)
 
-it("a key from the environment with spaces or control characters fails before curl runs, for every provider", function()
+it("a key from the environment with spaces or control characters fails before curl runs, for every HTTP provider", function()
   clear_keys()
   take_argv()
-  for _, slot in ipairs(providers.PROVIDERS) do
+  for _, slot in ipairs(http_slots) do
     vim.env[slot.key_env[1]] = "sk-a\r\nX-Injected: 1"
     local ok, err = pcall(request, slot.name)
     vim.env[slot.key_env[1]] = nil
@@ -944,10 +962,10 @@ it("a key from the environment with spaces or control characters fails before cu
 end)
 
 -- ------------------------------------------------------------- refused keys
-it("fn.list_models returns an error for a key requests refuse, for every provider", function()
+it("fn.list_models returns an error for a key requests refuse, for every HTTP provider", function()
   clear_keys()
   take_argv()
-  for _, slot in ipairs(providers.PROVIDERS) do
+  for _, slot in ipairs(http_slots) do
     local var = slot.key_env[1]
     vim.env[var] = "sk-a b"
     local ok, models, err = pcall(registry.call, "fn.list_models", slot.name)
@@ -973,10 +991,10 @@ it("health reports an error, not OK, for a key requests refuse; a trailing CR is
   assert(hfind(crlf, "ok", "fn.anthropic_api_key resolves a key (10 chars, source: env)"), vim.inspect(crlf))
 end)
 
-it("a key fn's key with a trailing CR or spaces is trimmed into the request header, for every provider", function()
+it("a key fn's key with a trailing CR or spaces is trimmed into the request header, for every HTTP provider", function()
   clear_keys()
   take_argv()
-  for _, slot in ipairs(providers.PROVIDERS) do
+  for _, slot in ipairs(http_slots) do
     local argv
     with_entry(slot.key_fn, [[return function() return "  sk-env\r", "stored" end]], function() argv = request(slot.name) end)
     local header = slot.auth_header == "x-api-key" and "x-api-key: sk-env" or "Authorization: Bearer sk-env"
@@ -1014,8 +1032,8 @@ it("a blank required key variable gives the key fn's own error", function()
   assert(not ok_o and tostring(err_o):find("no OpenAI API key found", 1, true), tostring(err_o))
 end)
 
-it("provider.auth_headers refuses spaces and control characters for every provider without echoing the key", function()
-  for _, slot in ipairs(providers.PROVIDERS) do
+it("provider.auth_headers refuses spaces and control characters for every HTTP provider without echoing the key", function()
+  for _, slot in ipairs(http_slots) do
     for _, bad in ipairs({ "a b", "a\rb", "a\nX: y", "a\27b", "a\127b", "a\0b" }) do
       local ok, err = pcall(providers.auth_headers, slot.name, bad)
       assert(not ok and tostring(err):find(slot.key_fn .. " returned a key with spaces or control characters", 1, true)

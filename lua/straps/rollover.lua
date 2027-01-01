@@ -17,7 +17,7 @@ end
 local function native(bufnr, config)
   if not registry.is_default("fn.provider") then return end
   local provider = providers.resolve_provider(bufnr, config)
-  if not provider or not registry.is_default("fn.provider_" .. provider) then return end
+  if not provider or provider == "claudecode" or not registry.is_default("fn.provider_" .. provider) then return end
   local builder = provider == "openai" and "fn.openai_codex_request" or "fn.anthropic_messages"
   if not registry.is_default(builder) then return end
   local model = providers.resolve_model(provider, bufnr, config)

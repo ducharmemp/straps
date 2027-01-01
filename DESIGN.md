@@ -35,12 +35,12 @@ Three invariants (do not violate):
    permission limits.
 
 Target: Neovim >= 0.11 (use `vim.system`, `vim.json`, `vim.schedule`,
-`vim.fn.confirm`). LuaJIT / Lua 5.1 semantics. Zero external dependencies
-except `curl` on PATH. No plenary.
+`vim.fn.confirm`). LuaJIT / Lua 5.1 semantics. HTTP providers require `curl` on PATH.
+Claude Code requires POSIX with `python3` and `claude` on PATH. No plenary.
 
 ## File layout
 
-The list names every module under `lua/straps/` (66 files, plus the nine layer manifests under `lua/straps/layers/`).
+The list includes provider modules and layer manifests under `lua/straps/`.
 `tests/` holds one `*_spec.lua` file per area; the list names none of them (see "Tests").
 
 ```
@@ -54,6 +54,8 @@ lua/straps/image_parse.lua -- structure checks of PNG, JPEG and static WebP byte
 lua/straps/provider.lua    -- provider and model resolution; registers fn.provider, the Anthropic/OpenAI/llama.cpp curl backends,
                            -- the credential and preference fns, the system-prompt fns, fn.list_models, fn.build_tools,
                            -- fn.compact, fn.log, two skills; base URL and auth header helpers; the PNG request route
+lua/straps/claudecode.lua -- Claude Code request checks, streaming and cancellation
+lua/straps/claudecode.py  -- CLI login check, history replay, tool descriptions and response validation
 lua/straps/skills.lua      -- builtin skill prose and its register(), which provider.register() calls
 lua/straps/oauth.lua       -- ChatGPT and Codex sign-in: constants, Codex model list, PKCE/URL/JWT helpers, loopback callback server
 lua/straps/loop.lua        -- coroutine agent loop
@@ -63,7 +65,7 @@ lua/straps/layers/*.lua    -- layer manifests: builtin tools/hooks/fns grouped b
 lua/straps/editor.lua      -- editor tools: diagnostics, LSP navigation and edits, tree-sitter reads, file move/delete, undo, findings
 lua/straps/findings.lua    -- per-session findings list (location list, private session store or quickfix) and its diagnostics
 lua/straps/buffer_save.lua -- snapshot, encoding check, write and rollback of a file buffer (fn.save_file_buf, bulk_replace)
-lua/straps/process_group.lua -- signals to the process group a shell tool started (bash, run_in_terminal, run_quickfix, pipeline commands)
+lua/straps/process_group.lua -- signals to the process group a shell tool started (bash, run_in_terminal, run_quickfix, pipeline commands), and the list of running groups with their sessions
 lua/straps/ui.lua          -- session UI: open/resume/pick/search/rename, transcript render, progress display, folds, winbar and
                            -- status components, keymaps, turn motions and outline, model/provider/effort pickers, login/logout,
                            -- :StrapsAuto grants, registry listing, edit and eval buffers, fn.tool_display;
@@ -793,6 +795,12 @@ loop.stop(bufnr)    -- request cancel: flips flag, invokes registered cancel fns
                    -- resumes it with no values so the awaiting tool errors and
                    -- the run ends with the normal cancellation note.
 loop.running(bufnr) -> bool
+loop.calls(bufnr) -> calls, ended | nil -- the running batch's calls in
+                   -- transcript order, { name, id, state, since, exit }, and how
+                   -- many have ended; nil without a batch. state is "queued",
+                   -- "permission", "running", "done" (a serial call whose result
+                   -- is not processed yet), "ok" or "failed"
+loop.call_ended(call) -> bool
 loop.user_stop(bufnr, opts) -- the user's stop: pauses and stops the session and those
                    -- below it; opts.quiet drops the "no active run" warning
 loop.user_activity(bufnr) -> number -- grows with each start or message by the user
@@ -1406,16 +1414,19 @@ Buffer unload (`:bdelete`, `:bwipeout`, or `:bunload`) clears the session ID wit
     that shows the buffer has a text width under 53 plus the width of the
     phase label, separator and clock. A draw reads the current tab page's widths only, so
     the windows of another tab page keep the layout of the last draw until the
-    next one),
-    e.g. `⏳ thinking · 12s · <CR> steer · :StrapsStop stop` / `⚙ bash
-    · 3s · ...`. `ui.progress`'s third argument may hold an `inline`
+    next one), e.g. `⏳ thinking · 12s · <CR> steer · :StrapsStop stop` / `⚙ bash
+    · 3s · ...`. When a closed fold hides that line in a window of the current
+    tab page, the text is a virtual line below the transcript, above the draft, in
+    every window. A narrow window cuts the key hints. `ui.progress`'s third argument may hold an `inline`
     function, asked before each draw; when it returns false the extmark is not
     drawn. `ui.progress_info(bufnr)` reports `phase_seconds` for the display
     and retains `seconds` for the whole run.
   - `thinking`, `rollover`, `gate`, serial `tool` and `tool_done` each start a
     new clock, even for repeated names. `gate` shows `permission: <name>`.
-    A `parallel batch` shares one clock from the first `tool` event through
-    permission checks until the first `tool_done` event. Steering preserves the clock.
+    A parallel batch shares one clock from the first `tool` event through
+    permission checks until the first `tool_done` event. Its label comes from
+    `loop.calls`: `permission: <name>` during a check, then `1/3 calls finished`,
+    which counts failed and refused calls; without calls it is `parallel batch`. Steering preserves the clock.
     Phase time can include waits for diagnostics after a tool returns.
   - a per-buffer 500 ms uv timer (schedule_wrapped, validity-guarded)
     refreshes the elapsed seconds, and each render pass redraws the extmark;
@@ -1511,7 +1522,7 @@ Local validation applies on every route. One invalid answer permits a correction
 ## provider.lua — registers `fn.provider` and the provider backends
 
 `M.register()` defines `fn.provider`, `fn.anthropic_messages`, `fn.provider_anthropic`, `fn.provider_openai`,
-`fn.provider_llamacpp`, `fn.provider_pref`, `fn.model_pref`, `fn.api_key_store`, `fn.anthropic_api_key`,
+`fn.provider_llamacpp`, `fn.provider_claudecode`, `fn.provider_pref`, `fn.model_pref`, `fn.api_key_store`, `fn.anthropic_api_key`,
 `fn.openai_api_key`, `fn.llamacpp_api_key`, the `fn.openai_oauth_*` and `fn.openai_codex_*` entries,
 `fn.openai_device_id`, `fn.list_models`, `fn.build_tools`, `fn.log`, `fn.compact`, `fn.context_plan`,
 `fn.context_budget`, `fn.context_summarize`, `fn.system_prompt`, `fn.system_prompt_core`, `fn.system_prompt_env`,
@@ -1529,7 +1540,7 @@ order (`M.resolve_provider(bufnr, config)`, which `fn.list_models`,
 `config.provider` defaults to `nil` precisely so the file is the durable
 default; a value in `setup{}` wins over the file. It calls
 `fn.provider_openai` only when the resolved value is exactly `"openai"`,
-`fn.provider_llamacpp` only for `"llamacpp"`, `fn.provider_anthropic` for
+`fn.provider_llamacpp` for `"llamacpp"`, `fn.provider_claudecode` for `"claudecode"`, `fn.provider_anthropic` for
 `nil`/`"anthropic"`, and errors on any other value, whether it came from
 `vim.b`, `config.provider` or the pref file, instead of silently routing an
 invalid preference to the wrong backend.
@@ -1581,7 +1592,7 @@ that have not made a request yet.
 A global `:StrapsModel` pick persists per provider through `fn.model_pref`
 (`$XDG_CONFIG_HOME/straps/model_<provider>`, one JSON object `{ id, entry }`),
 the model twin of `fn.provider_pref`. Like `fn.provider_pref`, it is read on
-each call. The model keys (`model`, `openai_model`, `llamacpp_model`) default
+each call. The model keys (`model`, `openai_model`, `llamacpp_model`, `claudecode_model`) default
 to nil, so any value in config was set by `setup{}` or at runtime, and it
 wins; `M.resolve_model` uses the stored id only for a key that is unset, then
 falls back to the slot's `default_model`. `M.model_entry` returns the stored
@@ -1608,8 +1619,8 @@ Anthropic sessions and can never send a llama.cpp session to Anthropic.
 The provider NAME SET is the first of the module-table pieces that are not
 registry entries (the helpers below are the others). `provider.lua`'s module
 table holds `M.PROVIDERS`, an ordered list of `{ name, model_key, models_key,
-buf_model_var, base_url_key, default_model?, server_context?, default_base_url,
-key_fn, key_env, key_required, auth_header }`: each provider's config key for
+buf_model_var, base_url_key?, default_model?, server_context?, default_base_url?,
+key_fn?, key_env, key_required?, auth_header?, cli? }`. The fourth slot, `claudecode`, has `cli = true` and no base URL or key function. The API slots give each provider's config key for
 its model, its model list and its base URL, its `vim.b` model variable, for
 llama.cpp `server_context = true` (the context window belongs to the running
 server), and its auth facts: the base URL used when the config key is unset, the
@@ -1887,6 +1898,15 @@ stay out of the transcript. A router-mode server holds the connection open
 while it loads a model that is not loaded, so a model switch shows up as a
 slow first byte, which the idle watchdog (`request_timeout_ms`) allows for.
 
+### `fn.provider_claudecode` — Claude Code (experimental)
+
+On POSIX, a Python 3 subprocess runs the official `claude` from `PATH` in a private working directory. Straps passes the session history and system prompt to the CLI and reads `stream-json` events. A local Model Context Protocol (MCP) server lists the Straps tool schemas and rejects calls. Straps checks and runs tool calls in Neovim, then includes the results in the next request.
+
+The helper requires a claude.ai login. The CLI adds its own request annotations. Straps removes API keys and endpoint overrides from the CLI environment and runs no relay. The CLI may retry or make extra requests. Straps makes no guarantee about charges or permitted use under the account terms.
+
+`claudecode_model` follows the session pin and preference rules above. The fallback is `claude-sonnet-4-6`. `:StrapsModel` uses `claudecode_models` without a network request. `fn.list_models` rejects discovery. The login and logout commands do not manage Claude Code credentials.
+
+The provider accepts text and tool calls in interactive sessions. Straps skips automatic rollover and rejects explicit context management, images, child sessions and auxiliary model requests for this provider.
 ### `fn.provider_openai` — the OpenAI Responses backend
 
 Same `(req, ctx)` contract, OpenAI's wire shape. Selected when
@@ -2621,7 +2641,11 @@ API names (registry names prefixed `tool.`). This list is partial: it omits `run
   x86-64 and arm64), so a late signal cannot reach another group that received
   the same number. On other systems it signals the group by number and sends
   nothing after the call has finished, so a process that ignores SIGTERM
-  outlives a shell that exits. When a process outside the group still holds the
+  outlives a shell that exits. `process_group.roots()` returns `{pid, bufnr}`
+  for each group leader whose call still runs, and
+  `process_group.on_roots_changed(callback)` sets the one function that runs on
+  the main loop after that list changes (nil removes it). straps-messenger uses
+  both to show a session's processes on the phone. When a process outside the group still holds the
   output 1 s after SIGKILL, the call closes the process descriptor and returns
   the output so far with `exit code: unknown` and a line that says a detached process holds the output; that
   process is not killed. Returns exit code + stdout + stderr. Timeout is reported in the
@@ -3746,15 +3770,15 @@ schemes clear highlights on load.
 | StrapsRoleAgent | Keyword         | the `Cinch` (agent) role tag + leading rule segment |
 | StrapsRoleSystem| Comment         | the `system` tag (dim) |
 | StrapsRoleNotice| Identifier      | the `harness` / `agent N` tag on a notice carried in a user block |
-| StrapsTool      | Special         | expanded tool command verb |
+| StrapsTool      | Special         | expanded tool command verb, and the time of a running call in a closed fold |
 | StrapsToolOk    | DiagnosticOk    | legacy link; closed folds use `StrapsRule` for `ok` |
-| StrapsToolError | DiagnosticError | `failed` in closed tool folds |
+| StrapsToolError | DiagnosticError | `failed` and `exit N` in closed tool folds |
 | StrapsRule      | Comment         | turn rules and muted closed-fold text |
 | StrapsCardBorder| Comment         | the expanded-tool box art |
 | StrapsWinbar    | WinBar          | session-window winbar |
 | StrapsWinbarNC  | WinBarNC        | that winbar in a non-current window |
-| StrapsPermit    | DiagnosticWarn  | the pending-approval text (`◆ waiting: …`) |
-| StrapsProgress  | Comment         | run-progress virtual text on the last transcript line, above trailing concealed evidence declaration lines |
+| StrapsPermit    | DiagnosticWarn  | the pending-approval text (`◆ waiting: …`) and `permission` in closed tool folds |
+| StrapsProgress  | Comment         | run-progress virtual text on the last transcript line, above trailing concealed evidence declaration lines, or below the closed fold that hides it |
 | StrapsFileRef   | Underlined      | path:line refs (treesitter engine) |
 | @straps.marker.system      | Title    | marker line, treesitter engine |
 | @straps.marker.user        | Question | marker line, treesitter engine |
@@ -3901,20 +3925,39 @@ target, and `foldtext` shortens a target wider than the window in the middle
 with `…`, or drops it when the label, status and count fill the window, so the
 status stays visible. `StrapsRule` mutes the chevron, tool
 name, status and count. `Normal` gives the target full contrast, and `StrapsToolError`
-colors `failed` through `DiagnosticError`.
+colors `failed` and `exit N` through `DiagnosticError`.
 
 The target comes from a string input field (`path`, `filename`, `file` or
 `url`), the first line of a shell command for command tools, the pattern
 for `glob` and `grep` when no path is present, or a `name` input field
 (skills and registry tools) when nothing else matches. A standalone result shows its
-call ID if known. A call takes metadata from the result run that follows its
-batch of calls: the k-th call with an ID pairs with the k-th result with that
-ID, and empty assistant markers between the calls and the results are passed
-over. A user block or an assistant block with text ends the search. The
+call ID if known. A call takes metadata from the results of its turn: the k-th
+call with an ID pairs with the k-th result with that ID. Assistant text between
+the calls and the results is passed over. The search ends at a user or system
+block, and at a call that follows a result or an empty assistant marker, which
+starts a turn.
 The fold shows `exit N` when the result marker carries an exit, even on error.
 Otherwise `is_error` selects `failed` or `ok`. A nonnegative integer `count` supplies `count: N` when present;
 the default tool runner does not write a count. Missing or invalid values
 are omitted. The summary never reads the result body.
+
+While a batch runs, a call without a result marker takes its status from
+`loop.calls(bufnr)`. The last N `tool_use` blocks must match the N calls by name
+and ID, or no call shows a live status. A call without an ID shows its status only
+while the batch runs, because no result can be paired with it. A running call shows its seconds in
+`StrapsTool` from 2 s on, padded to four cells so that the target stays in
+place. A call in its permission check shows `permission` in `StrapsPermit` from
+2 s on. An ended call shows `ok`, `failed` or `exit N`; a serial call shows
+`done` until its result is processed, because after-guards can still fail it. A
+call that has not started, or has run for under 2 s, shows no status.
+
+The loop calls `ui.calls_changed(bufnr)` on each state change, and a 500 ms
+timer runs while a call runs or waits for permission. Neither depends on
+`hook.on_progress`. Both mark the rows in every window of the current tab page with `nvim__redraw` and `flush = false`.
+A flush would draw a frame before pending fold and header updates and show raw
+markers. The times are those of the last repaint, and `ui.call_repaints(bufnr)` counts
+the repaints for code that caches drawn rows. Nothing repaints while a tool blocks the main loop, and the rows do not
+repaint while a command line is open.
 
 Expanded tools retain the command header, `result` divider, and closing rule.
 Each open result body adds `StrapsCardBorder` virtual text at column zero:
@@ -4125,12 +4168,12 @@ possible, assert on `nvim_buf_get_extmarks(buf, ns, ..., {details=true})`:
   loop.lua) so user UI can react without polling.
 - Per-buffer model / effort: `fn.provider` reads `vim.b[bufnr].straps_model`
   for Anthropic, `vim.b[bufnr].straps_openai_model` for OpenAI,
-  `vim.b[bufnr].straps_llamacpp_model` for llama.cpp, and
+  `vim.b[bufnr].straps_llamacpp_model` for llama.cpp, `vim.b[bufnr].straps_claudecode_model` for Claude Code, and
   `vim.b[bufnr].straps_effort` in preference to `config.model` /
-  `config.openai_model` / `config.llamacpp_model` / `config.effort`, so two sessions can run different
+  `config.openai_model` / `config.llamacpp_model` / `config.claudecode_model` / `config.effort`, so two sessions can run different
   providers/models at once (and a subagent can differ from its parent —
-  `tool.spawn` accepts `provider`/`model`/`effort` args). Without a `provider`
-  arg, `tool.spawn` resolves the parent's provider with the same chain as
+  `tool.spawn` accepts `provider`/`model`/`effort` args). `tool.spawn` rejects a `claudecode` parent even when the caller names another provider for the child. It also rejects a `claudecode` child.
+  Without a `provider` arg, `tool.spawn` resolves the parent's provider with the same chain as
   `fn.provider` (parent `straps_provider`, `config.provider`,
   `fn.provider_pref`, `"anthropic"`) and stores the result in the child's
   `straps_provider`. A `model` arg goes to that provider's slot; without one
@@ -4176,8 +4219,8 @@ possible, assert on `nvim_buf_get_extmarks(buf, ns, ..., {details=true})`:
   fallback chain. `ui.redraw_status([all])` pairs `:redrawstatus` with
   `:redrawtabline` — the former does not cover the tabline — and every status
   redraw in `loop.lua`/`ui.lua` goes through it.
-- `:StrapsProvider` (`ui.pick_provider`) — picks the API backend
-  (anthropic/openai/llamacpp). For `ui.resolve_session()`'s target it sets `vim.b straps_provider`
+- `:StrapsProvider` (`ui.pick_provider`) picks the backend
+  (anthropic/openai/llamacpp/claudecode). For `ui.resolve_session()`'s target it sets `vim.b straps_provider`
   and saves it to the transcript's `.meta` file (`state.set_session_pin`);
   otherwise it writes the choice to `$XDG_CONFIG_HOME/straps/provider` via
   `fn.provider_pref`, which every Neovim reads on its next request, so it
@@ -4276,11 +4319,11 @@ that as the error) and when the data dir is unwritable.
 
 Sections:
 
-- nvim version (>= 0.11) and dependencies (curl required, ripgrep optional).
+- nvim version (>= 0.11) and dependencies (`curl` for HTTP providers, ripgrep optional).
   Straps uses `exepath()` at launch for programs on Neovim’s PATH. Explicit paths and child PATH overrides take precedence.
 - provider (`check_provider_name`): the active provider's name. An unreadable provider preference file
-  or an unknown provider name is an error. `check_api_key` and `check_model` probe a known provider only.
-- API key (`check_api_key`), one check that reads the active provider's slot. It shows the
+  or an unknown provider name is an error. `check_provider` and `check_model` probe a known provider only.
+- Authentication (`check_provider`). For Claude Code, health checks the CLI prerequisites instead. For API providers it shows the
   redacted base URL, reports problems with the stored key and with the ChatGPT or Codex login file, and names
   the source `slot.key_fn` returned a key from, without refreshing a token. A key that `provider.clean_key`
   refuses is an error. A missing key is an error when `key_required`, else info. Health does not restate the
@@ -4301,8 +4344,8 @@ Sections:
   the fn's diagnostics.
 - layers (each `config.layers` flag's on/off state; on but sentinel entry
   missing is an error, off is info).
-- model (`check_model`): the active provider's model, model list and base URL from its
-  `M.PROVIDERS` slot, and whether the effort setting applies to that model. When the effort does not apply or is
+- model (`check_model`): the active provider's model and model list, the base URL for HTTP providers,
+  and whether the effort setting applies to that model. When the effort does not apply or is
   off, health states what the request carries (`provider.unapplied_effort_note`). An unset `llamacpp_model`
   warns with the `:StrapsModel` remedy.
 - active sessions (a warning that quitting cancels in-flight runs).
@@ -4765,7 +4808,7 @@ falls back to the parent's (layers/agents.lua).
   default, for budget checks and telemetry.
 - `tool.models` is the note's other half: the note says what you ARE, this
   says what you could pass. It formats the ACTIVE provider's `config.models` /
-  `config.openai_models` / `config.llamacpp_models` (id, label, context) with
+  `config.openai_models` / `config.llamacpp_models` / `config.claudecode_models` (id, label, context) with
   the session's model marked,
   plus `config.efforts` names — no network call, so it reflects the seeded and
   previously discovered catalog and `:StrapsModel` remains what refreshes it.

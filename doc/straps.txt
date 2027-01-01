@@ -14,6 +14,7 @@ CONTENTS                              *straps-contents* *straps* *straps.nvim*
 	     ChatGPT login ........................ |straps-chatgpt-login|
 	     Codex login ............................ |straps-codex-login|
 	     llama.cpp ................................. |straps-llamacpp|
+	     Claude Code (experimental) .............. |straps-claudecode|
 	4. Sessions ..................................... |straps-session|
 	     Keys ......................................... |straps-keys|
 	     Transcript ............................. |straps-transcript|
@@ -82,8 +83,9 @@ and you or the agent can redefine any tool. Three rules govern the design:
    agent defines is available on its next request.
 
 							*straps-requirements*
-Requirements: Neovim >= 0.11, `curl` on $PATH, and a key or login for one
-provider (|straps-providers|). Ripgrep is optional, and so is a C compiler
+Requirements: Neovim >= 0.11 and one provider (|straps-providers|). HTTP
+providers require `curl` on $PATH. See |straps-claudecode| for CLI requirements.
+Ripgrep is optional, and so is a C compiler
 for the tree-sitter parser (|straps-parser|). Run |:checkhealth| straps to
 check your install; see |straps-health|.
 
@@ -124,9 +126,12 @@ and import the module: >nix
     }
 <
 The module passes `plugins.straps.settings` to `require("straps").setup()`.
-The Nix package includes the compiled tree-sitter parser and the JSON parser,
-and the module adds `curl` and ripgrep to the Neovim environment. The flake
-also exports `packages.<system>.tree-sitter-straps`.
+The Nix package includes the compiled tree-sitter parser and the JSON parser.
+The Nixvim module and `trynix` add `curl`, ripgrep, Python 3 and `claude` to
+Neovim's PATH. The development shell includes the same programs. The flake
+uses the unfree Claude Code package from `github:numtide/llm-agents.nix`.
+With the plugin alone, supply the programs your provider needs on PATH.
+The flake also exports `packages.<system>.tree-sitter-straps`.
 
 Straps looks up each program on Neovim’s $PATH every time it runs that
 program.
@@ -198,18 +203,18 @@ with ordinary Vim commands, then send again.
 ==============================================================================
 3. PROVIDERS AND LOGIN					*straps-providers*
 
-A provider is the model service Straps sends requests to: Anthropic, OpenAI
-or a llama.cpp `llama-server`. Pick one with |:StrapsProvider| or the
-`provider` option, then a model with |:StrapsModel|. Each provider sends the
-key it finds, and the whole session transcript, to its base URL
-(|straps-privacy|). A Codex login sends them to
+Pick Anthropic, OpenAI, llama.cpp or Claude Code with |:StrapsProvider| or
+`provider`, then a model with |:StrapsModel|. Claude Code uses its own login
+(|straps-claudecode|). The API providers send the key or token and the
+whole transcript to their base URL (|straps-privacy|). A Codex login sends
+them to
 `https://chatgpt.com/backend-api/codex/responses` (|straps-codex-login|).
 
                                      *$ANTHROPIC_API_KEY* *$OPENAI_API_KEY*
                                       *$LLAMACPP_API_KEY* *$LLAMA_API_KEY*
 API KEYS~
 
-Every provider finds its key the same way: the key stored by |:StrapsLogin|
+The API providers look for a key in the store that |:StrapsLogin| writes
 first (after a ChatGPT or Codex login for OpenAI), then the environment.
 Store a key with |:StrapsLogin| anthropic, |:StrapsLogin| openai key or
 |:StrapsLogin| llamacpp. Straps prompts for the key without echoing it and
@@ -344,12 +349,42 @@ To verify the setup, run `:checkhealth straps`. The API key section reads
 `straps: API key (llamacpp)` and names `llamacpp_base_url`, and the model
 section reads `llamacpp model: <id>  @ <url>`.
 
+						*straps-claudecode*
+CLAUDE CODE (EXPERIMENTAL)~
+
+On POSIX, put `python3` and the official `claude` on `PATH` if your Nix
+environment or system does not supply them. Sign in with `claude auth login`.
+If only Neovim has `claude` on PATH, run `:terminal claude auth login`.
+Check the login with `:terminal claude auth status`. Pick `claudecode` with
+|:StrapsProvider| or set it in `setup()`:
+>lua
+    require("straps").setup({
+      provider = "claudecode",
+      claudecode_model = "claude-sonnet-4-6",
+      claudecode_models = { { id = "claude-sonnet-4-6" } },
+    })
+<
+Check the prerequisites with `:checkhealth straps`. The model settings are
+optional. |:StrapsModel| uses `claudecode_models` without fetching a catalog.
+Session picks persist with the transcript. |:StrapsLogin| and |:StrapsLogout|
+do not manage the CLI login.
+
+Use Claude Code for text and tool calls in interactive sessions. Straps skips
+automatic rollover. It refuses explicit context management, images, child
+sessions and auxiliary model requests with Claude Code. `straps-org` refuses
+unattended runs. `straps-renamer` refuses title requests. Set a title with
+|:StrapsRename| {title}.
+
+The CLI may retry or make extra requests. Check your account terms and
+usage. Straps cannot guarantee how the provider bills the requests or
+whether your terms permit this use. See |straps-privacy|.
 CHOOSING A MODEL~
 
 A global |:StrapsModel| pick is saved per provider in
 `$XDG_CONFIG_HOME/straps/model_<provider>` and applies to every Neovim on its
 next request. A model key set in `setup()` (`model`, `openai_model`,
-`llamacpp_model`) wins over the saved pick. These keys default to `nil`, so
+`llamacpp_model`, `claudecode_model`) wins over the saved pick. The keys
+default to `nil`, so
 code that reads `require("straps").config.model` gets `nil` unless `setup()`
 set it. Call `require("straps.provider").resolve_model(provider, bufnr,
 config)` for the model a request uses. A session keeps the provider and
@@ -480,8 +515,15 @@ them.
 Closed tool folds show a muted chevron and tool name, then status or count
 from result marker metadata, then a target when known. A target too wide
 for the window loses its middle to `…`, and the fold drops it when the
-label, status and count fill the window. `failed` uses `StrapsToolError`.
-The fold does not infer metadata from output.
+label, status and count fill the window. `failed` and `exit N` use
+`StrapsToolError`. The fold does not infer metadata from output.
+While a batch runs, each closed call shows its own status. From 2 seconds on,
+a running call shows its time, as in `bash · 42s`, and a call in its
+permission check shows `permission`. An ended call shows `ok`, `failed` or
+`exit N`, or `done` while Straps still has to process the result of a serial
+call. A call that has not started shows no status. While a tool blocks Neovim,
+nothing on screen updates. While a command line is open, the times do not
+change.
 An override of |fn.tool_display| formats the label and target text.
 Open a tool fold with |zo| to see a muted `╭ │ ╰` bracket to the left of its
 output. The bracket uses `StrapsCardBorder` and does not enter yanked text.
@@ -564,16 +606,22 @@ Progress. During a run, the last transcript line above any trailing concealed
 evidence declaration lines shows the current phase and its elapsed seconds,
 stream liveness and the stop/steer hints. Each serial call starts a new clock
 after its `permission:` phase. The tool time can include waits for diagnostics.
-A `parallel batch` shares one clock from the first call's permission check.
+A parallel batch shows `permission: <name>` during a check and then how many
+calls have ended, as in `2/3 calls finished`, including failed and refused
+calls. It has one clock, which starts at the first call's permission check.
 Steering leaves the clock running.
 
 On a header, Straps puts progress to the right. If a window of the current
 tab page lacks room for the phase and clock, all windows show progress below
-the header. The windows of other tab pages do not
-count: after a tab switch they keep the previous layout until the next draw,
-at most 500 ms later. The policy is the redefinable |hook.on_progress|. To
-show progress elsewhere, pass `{ inline = function() return false end }` as
-the third argument of `ui.progress()` and read `ui.progress_info(bufnr)`:
+the header. If a closed fold hides the line in a window of the current tab
+page, as the tool calls of a running batch do, all windows show progress on
+its own line above the draft. A narrow window cuts the key hints. The windows
+of other tab pages do not count: after a tab switch they keep the previous
+layout until the next draw, at most 500 ms later.
+
+The policy is the redefinable |hook.on_progress|. To show progress elsewhere,
+pass `{ inline = function() return false end }` as the third argument of
+`ui.progress()` and read `ui.progress_info(bufnr)`:
 `phase`, `turn`, `max`, `phase_seconds` (current phase), `seconds` (whole
 run) and `silent` (seconds without provider output), or nil when idle.
 
@@ -986,7 +1034,8 @@ SESSION COMMANDS~
 			Refresh the catalog after restarting Neovim or set the
 			value in your configuration. Without capability data,
 			the provider can reject the
-			request. Persistent images exclude Codex and llama.cpp.
+			request. Persistent images exclude Codex, llama.cpp
+			and Claude Code.
 
 							*:StrapsImages*
 :StrapsImages		List session image IDs and receipts.
@@ -1030,7 +1079,8 @@ SESSION COMMANDS~
 			Codex login. Release persistent images before using
 			this command. PNG requests use
 			request_timeout_ms as a total deadline. Custom
-			endpoints and llama.cpp cannot receive attachments.
+			endpoints, llama.cpp and Claude Code cannot receive
+			attachments.
 
 			To attach a screenshot, leave the composer empty and
 			write your question in the transcript's trailing user
@@ -1307,7 +1357,7 @@ Clears every pin for the resolved session.
 CONFIGURATION COMMANDS~
 
 							*:StrapsProvider*
-:StrapsProvider		Pick the backend: anthropic, openai or llamacpp. On a
+:StrapsProvider		Pick anthropic, openai, llamacpp or claudecode. On a
 			resolved session it sets b:straps_provider for that
 			session only; with no target it saves the choice to
 			$XDG_CONFIG_HOME/straps/provider (|fn.provider_pref|).
@@ -1322,8 +1372,9 @@ CONFIGURATION COMMANDS~
 							*:StrapsModel*
 :StrapsModel		Pick the provider-specific model for the current
 			session (or the only visible session in the tab;
-			global default when no session resolves). Does live
-			discovery via |fn.list_models| and merges the
+			global default when no session resolves). Claude Code
+			uses `claudecode_models`. For API providers, Straps
+			calls |fn.list_models| and merges the
 			provider's catalog over `models`, `openai_models` or
 			`llamacpp_models`. A session pick is saved in the
 			transcript's .meta file and restored on resume. A
@@ -1476,7 +1527,8 @@ Provider and model~
 
                                                       *straps-config-provider*
 provider		(string|nil) nil. Backend for |fn.provider|:
-			"anthropic", "openai" or "llamacpp". nil -> the
+			"anthropic", "openai", "llamacpp" or "claudecode".
+			nil -> the
 			|:StrapsProvider| persisted choice
 			($XDG_CONFIG_HOME/straps/provider) else
 			"anthropic".
@@ -1490,6 +1542,13 @@ model			(string|nil) nil. The Anthropic request model. nil
 openai_model		(string|nil) nil. Model id when provider == "openai";
 			kept separate from Anthropic `model`. nil uses the
 			persisted global pick, else "gpt-5".
+                                             *straps-config-claudecode_model*
+claudecode_model	(string|nil) nil. Claude Code model id. Defaults to
+			"claude-sonnet-4-6" without a session or saved pick.
+
+                                            *straps-config-claudecode_models*
+claudecode_models	(list) Local model entries for |:StrapsModel|. See
+			|straps-claudecode| for an example.
                                                 *straps-config-llamacpp_model*
 llamacpp_model		(string|nil) nil. Model id when provider ==
 			"llamacpp": the server's --alias or a router-mode
@@ -1569,9 +1628,11 @@ layers			(table) { editor = true, openai = true }. Which
 
                                           *b:straps_provider* *b:straps_model*
            *b:straps_openai_model* *b:straps_llamacpp_model* *b:straps_effort*
+                                                *b:straps_claudecode_model*
 Per-session overrides live in buffer variables (b:straps_provider, the
-provider's model variable b:straps_model, b:straps_openai_model or
-b:straps_llamacpp_model, and b:straps_effort) set by |:StrapsProvider| /
+provider's model variable b:straps_model, b:straps_openai_model,
+b:straps_llamacpp_model or b:straps_claudecode_model, and b:straps_effort)
+set by |:StrapsProvider| /
 |:StrapsModel| / |:StrapsEffort| on a session buffer, so two sessions can run
 different models at once. The effective
 provider/model/effort is also told to the agent by |fn.model_note|, a
@@ -1584,10 +1645,11 @@ Requests and limits~
 max_tokens		(number|nil) nil. Response token cap per call. nil
 			uses the active model's own max output (the matching
 			|straps-config-models| entry's `max_output`, else
-			`default_max_tokens`). A number pins an explicit hard
-			cap that wins, except a budget-thinking request still
-			bumps above it when it would be <= budget_tokens (the
-			API rejects that). OpenAI: max_tokens else
+			`default_max_tokens`). A number sets the cap. For
+			budget thinking, Claude Code rejects a request when
+			`budget_tokens` reaches or exceeds the cap. The
+			Anthropic API backend raises the cap above the budget.
+			OpenAI: max_tokens else
 			default_max_tokens (no per-model discovery).
 			llama.cpp: max_tokens, else the `llamacpp_models`
 			entry's `max_output` (discovery sets none), else
@@ -2829,6 +2891,10 @@ Sent to the provider~
   files and directories in the working directory with a count of the rest,
   and for git the branch name, read from the repository's `HEAD` file
   without starting git (|fn.system_prompt_env|).
+- With |straps-claudecode|, a Python helper passes the prompt, transcript
+  and tool definitions to `claude` in a private working directory. Straps
+  removes API keys and endpoint overrides from the CLI environment. The CLI
+  adds its own annotations and uses its own login. Straps runs no relay.
 - Over an `http://` base URL, such as a remote `llamacpp_base_url`, the key
   and the session transcript travel in plain text; anyone on the network
   path can read them and alter the response (|straps-llamacpp|).
@@ -2998,8 +3064,11 @@ extension, see |straps-registry| and |straps-api|.
 >vim
 	:checkhealth straps
 <
-Diagnoses everything that can be wrong before a session runs: the Neovim
-version, `curl` (and optional ripgrep), the API key (the provider's base URL,
+For Claude Code, health checks `claude` and `python3` on `PATH` instead of
+`curl` and the API key. The check does not verify the claude.ai login.
+
+The checks cover the Neovim version, optional ripgrep, `curl` and the API
+key for API providers (the provider's base URL,
 which source the key fn returned a key from, the ChatGPT login's expiry for
 OpenAI, and problems: a stored key file accessible by group or other,
 unreadable or malformed, a dangling symlink, a non-file at the key path or a
@@ -3030,7 +3099,7 @@ follow your colorscheme; a user `hi link` wins and survives a re-apply.
                                                          *hl-StrapsRoleNotice*
 	StrapsRoleNotice	Identifier	harness / agent N notice tag
                                                                *hl-StrapsTool*
-	StrapsTool		Special		tool glyph + name
+	StrapsTool		Special		tool name, running time
                                                              *hl-StrapsToolOk*
 	StrapsToolOk		DiagnosticOk	good result mark
                                                           *hl-StrapsToolError*
@@ -3044,9 +3113,9 @@ follow your colorscheme; a user `hi link` wins and survives a re-apply.
                                                            *hl-StrapsWinbarNC*
 	StrapsWinbarNC		WinBarNC	winbar of non-current windows
                                                              *hl-StrapsPermit*
-	StrapsPermit		DiagnosticWarn	pending approval
+	StrapsPermit		DiagnosticWarn	pending or running check
                                                            *hl-StrapsProgress*
-	StrapsProgress		Comment		progress, last transcript line
+	StrapsProgress		Comment		progress at the transcript end
                                                             *hl-StrapsFileRef*
 	StrapsFileRef		Underlined	path:line references
 
@@ -3963,7 +4032,8 @@ hook.on_progress(ev, ctx)
 		(when a summary is about to be requested,
 		|straps-rollover|) `steer_queued`
 		`done` (with `reason`).
-		Redefine to reroute to vim.notify, fidget.nvim, etc.
+		Redefine to reroute to vim.notify, fidget.nvim, etc. The
+		status in closed tool folds does not depend on this hook.
 
 						*hook.before_batch*
 hook.before_batch(calls, ctx)
@@ -4038,7 +4108,8 @@ fn.provider(req, ctx) -> { content, stop_reason, usage?, model?,
 		A DISPATCHER: selects a backend (b:straps_provider ->
 		config `provider` -> |fn.provider_pref| file -> "anthropic")
 		and delegates to |fn.provider_anthropic|,
-		|fn.provider_openai| or |fn.provider_llamacpp|. See
+		|fn.provider_openai|, |fn.provider_llamacpp| or
+		|fn.provider_claudecode|. See
 		|:StrapsProvider|. The provider names live in the
 		`PROVIDERS` table of lua/straps/provider.lua, which the
 		pickers, `spawn` and health read, so a fourth backend needs
@@ -4144,6 +4215,11 @@ fn.llamacpp_api_key(opts?) -> key?, source
 		"stored" or "env". `opts.base_url` is the server the key is
 		for; every caller passes it, so a redefinition can pick a key
 		per server.
+						*fn.provider_claudecode*
+fn.provider_claudecode(req, ctx)	Run Claude Code with `stream-json`.
+		The local Model Context Protocol (MCP) server lists tool
+		schemas and rejects calls. Straps checks permissions and runs
+		the tools in Neovim. See |straps-claudecode|.
 						*fn.provider_openai*
 fn.provider_openai(req, ctx)	The OpenAI Responses API over streaming
 		SSE via curl. Translates the request/response to and from
@@ -4169,8 +4245,9 @@ fn.model_pref(provider, value?, entry?) -> value, entry?
 		Neovim instances at once.
 		Each backend resolves its model on every request in this
 		order: the session's buffer variable (b:straps_model,
-		b:straps_openai_model or b:straps_llamacpp_model), the
-		setup{} key (`model`, `openai_model` or `llamacpp_model`),
+		b:straps_openai_model, b:straps_llamacpp_model or
+		b:straps_claudecode_model), the setup{} key (`model`,
+		`openai_model`, `llamacpp_model` or `claudecode_model`),
 		this saved pick, then the provider's default model.
 		llama.cpp has no default model.
 						*fn.api_key_store*
@@ -4307,7 +4384,8 @@ fn.openai_codex_request(body, ctx, account_id) -> url, headers
 fn.list_models(provider?, on_done?) -> entries
 			Live GET /v1/models for |:StrapsModel|. Optional
 			provider is "anthropic", "openai" or "llamacpp";
-			omitted means effective provider. With on_done,
+			omitted means effective provider. "claudecode"
+			refuses discovery. With on_done,
 			credential refresh and curl yield through ctx.await;
 			the call returns nothing, and on_done(entries, err)
 			runs on the main loop; |:StrapsModel| uses this form

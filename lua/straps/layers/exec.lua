@@ -272,7 +272,7 @@ return function(input, ctx)
   end
   if not finished then
     local ok_pid, pid = pcall(vim.fn.jobpid, job)
-    group = require("straps.process_group").track(ok_pid and pid or nil, function() return finished end)
+    group = require("straps.process_group").track(ok_pid and pid or nil, function() return finished end, nil, sid)
     if vim.fn.jobwait({ job }, 0)[1] ~= -1 then group.leader_exited() end
   end
   local function stop_job()

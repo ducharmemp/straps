@@ -17,6 +17,14 @@ function M.enabled(bufnr)
   return settings(bufnr).enabled == true
 end
 
+local function supported(provider)
+  assert(provider ~= "claudecode", "context management: claudecode does not support context management")
+  return provider
+end
+
+function M.check_provider(bufnr)
+  return supported(require("straps.provider").resolve_provider(bufnr, require("straps").config))
+end
 local function cancelled(ctx)
   return ctx and ctx.cancelled and ctx.cancelled()
 end
@@ -141,8 +149,7 @@ end
 
 local function builtin()
   local sources = require("straps.provider").context_sources or {}
-  local cfg = require("straps").config
-  local provider = require("straps.provider").resolve_provider(registry.active_scope(), cfg)
+  local provider = M.check_provider(registry.active_scope())
   local names = { "fn.provider", "fn.provider_" .. tostring(provider) }
   if provider ~= "openai" then names[#names + 1] = "fn.anthropic_messages" end
   for _, name in ipairs(names) do
@@ -530,7 +537,7 @@ local function resolution_keys(bufnr)
     keys[slot.model_key] = cfg[slot.model_key]
     keys[slot.models_key] = cfg[slot.models_key]
     keys[slot.buf_model_var] = vim.b[bufnr][slot.buf_model_var]
-    keys[slot.name .. "_base_url"] = provider.base_url(slot.name, cfg)
+    if not slot.cli then keys[slot.name .. "_base_url"] = provider.base_url(slot.name, cfg) end
   end
   for _, name in ipairs({ "fn.provider_pref", "fn.model_pref", "fn.provider", "fn.context_plan", "fn.compact",
     "fn.context_summarize", "fn.context_budget", "fn.provider_anthropic", "fn.provider_openai", "fn.provider_llamacpp",
@@ -547,7 +554,7 @@ local function effective_identity(bufnr, guard)
   local cfg = require("straps").config
   local before = resolution_keys(bufnr)
   if guard then guard() end
-  local route = provider.resolve_provider(bufnr, cfg)
+  local route = supported(provider.resolve_provider(bufnr, cfg))
   if guard then guard() end
   local model = provider.resolve_model(route, bufnr, cfg)
   if guard then guard() end
@@ -866,6 +873,7 @@ local function preview_candidate(bufnr, ctx, opts, internal)
 end
 
 function M.preview(bufnr, ctx, opts)
+  M.check_provider(bufnr)
   local ok, result = pcall(preview_candidate, bufnr, ctx, opts or {})
   if not ok then
     metrics(bufnr, "refused", result)
@@ -875,6 +883,7 @@ function M.preview(bufnr, ctx, opts)
 end
 
 function M.apply(bufnr, ctx, report, tools, note)
+  M.check_provider(bufnr)
   local captured = type(report) == "table" and candidates[report] or nil
   if type(report) == "table" then candidates[report] = nil end
   local candidate = captured and captured.candidate
@@ -970,6 +979,7 @@ local recoveries = setmetatable({}, { __mode = "k" })
 
 function M.capture_recovery(bufnr, ctx, tools, note, allowance)
   assert(type(ctx) == "table" and (ctx.bufnr == nil or ctx.bufnr == bufnr), "context management: context buffer mismatch")
+  M.check_provider(bufnr)
   local source, err = capture_source(bufnr)
   assert(source, "context management: " .. tostring(err and err.error))
   local saved = { source = source, ctx = ctx, tools = vim.deepcopy(tools), note = vim.deepcopy(note),
@@ -1037,6 +1047,7 @@ end
 
 function M.boundary(bufnr, ctx, run, tools, note, allowance)
   assert(type(ctx) == "table" and (ctx.bufnr == nil or ctx.bufnr == bufnr), "context management: context buffer mismatch")
+  M.check_provider(bufnr)
   local source, err = capture_source(bufnr)
   assert(source, "context management: " .. tostring(err and err.error))
   local cfg = vim.deepcopy(settings(bufnr))
@@ -1096,6 +1107,7 @@ local function fit_thinking_tokens(input, wanted, ctx)
 end
 
 function M.summarize(req, ctx)
+  M.check_provider(ctx.bufnr)
   assert(type(req) == "table" and type(req.sources) == "table", "context summary: missing sources")
   local input = { system = req.system,
     messages = { { role = "user", content = { { type = "text", text = vim.json.encode(req.sources) } } } },

@@ -423,3 +423,56 @@ for _, call in ipairs({ "input('name: ')", "confirm('ok?')" }) do
     assert.are.equal("helloY", lua("return state.draft_text(buf)"))
   end)
 end
+
+describe("a running call while the user types", function()
+  local function run()
+    start()
+    lua([[
+      local registry = require("straps.registry")
+      local function define(name, source, extra)
+        local spec = { name = name, kind = name:match("^[^.]+"), doc = "x", source = source }
+        registry.define(vim.tbl_extend("force", spec, extra or {}), { scope = "global" })
+      end
+      define("hook.confirm", "return function() return true end")
+      define("fn.provider", "return function() return { stop_reason = 'tool_use', content = _G.calls } end")
+      define("tool.slow", "return function(input, ctx) ctx.await(function() end) end", { capability = "read" })
+      calls = {}
+      for i, name in ipairs({ "one", "two" }) do calls[i] = { type = "tool_use", id = name, name = "slow", input = { name = name } } end
+      state.append(buf, "user", nil, "go")
+      state.open_draft(buf)
+      drawn = {}
+      api.nvim_set_decoration_provider(api.nvim_create_namespace("drawn"), { on_end = function()
+        for lnum = 1, vim.o.lines do
+          local text = {}
+          for col = 1, 30 do text[col] = vim.fn.screenstring(lnum, col) end
+          local time = table.concat(text):match("▸ slow · (%d+s)")
+          if time then drawn[time] = true end
+        end
+      end })
+    ]])
+    vim.rpcrequest(job, "nvim_ui_attach", 120, 40, { rgb = true })
+    press("Gahello")
+    lua([[require("straps.loop").start(buf)]])
+  end
+
+  it("repaints its time and keeps the calls closed", function()
+    run()
+    local function both() return lua([[return drawn["2s"] and drawn["3s"] or false]]) end
+    assert.is_true(vim.wait(8000, both, 50), vim.inspect(lua("return drawn")))
+    assert.are.equal("i", mode())
+    assert.is_true(is_closed("one"))
+    assert.is_true(is_closed("two"))
+  end)
+
+  it("keeps the cursor column across repaints while a prompt is open", function()
+    run()
+    lua([[vim.schedule(function() answer = vim.fn.input("name: ") end)]])
+    local before = lua("return ui.call_repaints(buf)")
+    vim.wait(1300, function() return false end, 10)
+    assert.are.equal("c", mode())
+    assert.is_true(lua("return ui.call_repaints(buf)") > before)
+    press("x<CR>Y")
+    assert.are.equal("x", lua("return answer"))
+    assert.are.equal("helloY", lua("return state.draft_text(buf)"))
+  end)
+end)

@@ -57,6 +57,46 @@ local function release_parallel(run)
   end
 end
 
+local function calls_changed(bufnr)
+  pcall(function() require("straps.ui").calls_changed(bufnr) end)
+end
+
+local function add_call(bufnr, run, block)
+  local call = { name = block.name, id = block.id, state = "queued", since = vim.uv.hrtime() }
+  table.insert(run.calls.list, call)
+  run.calls.by_block[block] = call
+  calls_changed(bufnr)
+end
+
+local function set_call(bufnr, run, block, call_state, exit)
+  local call = run.calls and run.calls.by_block[block]
+  if not call then return end
+  call.state, call.exit, call.since = call_state, exit, vim.uv.hrtime()
+  calls_changed(bufnr)
+end
+
+local function clear_calls(bufnr, run)
+  if not run.calls then return end
+  run.calls = nil
+  calls_changed(bufnr)
+end
+
+local ENDED = { done = true, ok = true, failed = true }
+
+--- The running turn's tool calls in transcript order, and how many have ended,
+--- or nil without a batch. Each call is { name, id, state, since, exit }: state
+--- is "queued", "permission", "running", "done" (serial, result not processed
+--- yet), "ok" or "failed"; since is the hrtime at which that state began.
+function M.calls(bufnr)
+  local calls = runs[bufnr] and runs[bufnr].calls
+  if not calls or #calls.list == 0 then return end
+  return calls.list, #vim.tbl_filter(M.call_ended, calls.list)
+end
+
+function M.call_ended(call)
+  return ENDED[call.state] == true
+end
+
 local function transaction_fault(bufnr, run, status)
   transaction_faults[bufnr] = status
   local main = runs[bufnr]
@@ -1065,11 +1105,13 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
       local key = tostring(block.name) .. "\0" .. pretty_json(block.input or {})
       if run.seen_calls[key] then out.any_repeat = true else out.any_new = true end
       run.seen_calls[key] = true
+      set_call(bufnr, run, block, "permission")
       progress(bufnr, ctx, { type = "gate", name = block.name }, "gate: " .. tostring(block.name))
       local t0 = vim.uv.hrtime()
       local allowed, reason, gated = gate_tool(ctx, block, item.attempt)
       if transaction_faults[bufnr] then error("straps: context transaction stopped", 0) end
       log(bufnr, { ev = "gate", name = block.name, ms = math.floor((vim.uv.hrtime() - t0) / 1e6), allowed = allowed })
+      set_call(bufnr, run, block, allowed and "queued" or "failed")
       if allowed then
         item.run = gated
         local input = block.input or {}
@@ -1093,6 +1135,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
       if item.run and run.cancelled then
         item.final = CANCELLED_TEXT
       elseif item.run then
+        set_call(bufnr, run, block, "running")
         progress(bufnr, ctx, { type = "tool", name = block.name }, "tool: " .. tostring(block.name))
         diag.current = block
         local t0 = vim.uv.hrtime()
@@ -1102,6 +1145,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
         ctx.note_command_exit = nil
         if item.image then dispatches[coroutine.running()] = nil end
         item.executed = true
+        set_call(bufnr, run, block, item.ok and "done" or "failed", type(item.raw) == "string" and exit_code(block.name, item.raw) or nil)
         item.ms = math.floor((vim.uv.hrtime() - t0) / 1e6)
         diag.current = nil
       end
@@ -1140,6 +1184,7 @@ local function run_segments(bufnr, ctx, run, cfg, blocks)
     record(blocks[j], false, out.finished and "Straps skipped this call after finish" or CANCELLED_TEXT, 0)
   end
   run.turn_blocks, run.turn_items, run.turn_appended = nil, nil, nil
+  clear_calls(bufnr, run)
   out.cancelled = run.cancelled
   return out
 end
@@ -1426,6 +1471,7 @@ local function run_turns(bufnr, ctx, run)
     end
     ::prepare_request::
     state.ensure_loaded(bufnr)
+    if management.enabled(bufnr) or management.has_pending(bufnr) then management.check_provider(bufnr) end
     local parsed_tick = text_version(bufnr)
     local parsed = read_transcript(bufnr)
     -- Newer models (including the default) reject a request that ends on an
@@ -1654,6 +1700,7 @@ local function run_turns(bufnr, ctx, run)
     local has_text = false
     if stream.tick ~= text_version(bufnr) then stream.differs = true end
     run.turn_blocks, run.turn_items, run.turn_appended = tool_blocks, {}, {}
+    run.calls = { list = {}, by_block = {} }
     local first = vim.iter(resp.content or {}):find(function(b)
       return b.type == "tool_use" or (b.type == "text" and state.has_visible_text(b.text))
     end)
@@ -1696,6 +1743,7 @@ local function run_turns(bufnr, ctx, run)
         state.append(bufnr, "tool_use",
           { id = block.id, name = block.name }, pretty_json(block.input or {}))
         tool_blocks[#tool_blocks + 1] = block
+        add_call(bufnr, run, block)
       end
     end
     for _, item in ipairs(streamed) do
@@ -1735,6 +1783,7 @@ local function run_turns(bufnr, ctx, run)
       -- Gate every block first, on the run coroutine (a before-guard may
       -- await), so no job starts until the whole batch has passed the gate.
       for i, block in ipairs(tool_blocks) do
+        set_call(bufnr, run, block, "permission")
         progress(bufnr, ctx, { type = "tool", name = block.name, parallel = true }, "tool: " .. tostring(block.name))
         local key = tostring(block.name) .. "\0" .. pretty_json(block.input or {})
         if run.seen_calls[key] then any_repeat = true else any_new = true end
@@ -1745,6 +1794,7 @@ local function run_turns(bufnr, ctx, run)
         else
           local attempt = reports.attempt(bufnr, run, block)
           local allowed, reason, gated_run, discard = gate_tool(ctx, block, attempt, identities[i])
+          set_call(bufnr, run, block, allowed and "queued" or "failed")
           if not allowed then
             jobs[i] = { done = true, ok = false, result = reason, ms = 0 }
           else
@@ -1767,15 +1817,18 @@ local function run_turns(bufnr, ctx, run)
           job.discard()
           reports.refuse(job.attempt)
           job.done, job.ok, job.result, job.ms = true, false, STALE_POLICY, 0
+          set_call(bufnr, run, block, "failed")
           pending = pending - 1
         elseif not job.done then
           job.started = vim.uv.hrtime()
+          set_call(bufnr, run, block, "running")
           local function finish(ok, result, matched, observed)
             if job.done then return end
             job.done = true
             job.ok = ok
             job.result, job.matched, job.observed = tostring(result), matched, observed
             job.ms = math.floor((vim.uv.hrtime() - job.started) / 1e6)
+            set_call(bufnr, run, block, ok and "ok" or "failed")
             pending = pending - 1
             if pending == 0 and resolve_batch then resolve_batch() end
           end
@@ -1808,6 +1861,7 @@ local function run_turns(bufnr, ctx, run)
         progress(bufnr, ctx, { type = "tool_done", name = block.name, is_error = not ok })
       end
       run.turn_blocks, run.turn_items, run.turn_appended = nil, nil, nil
+      clear_calls(bufnr, run)
       if run.cancelled then return cancelled_note() end
     else
       local outcome = run_segments(bufnr, ctx, run, cfg, tool_blocks)
@@ -2011,6 +2065,7 @@ function M.start(bufnr, opts)
     pcall(vim.api.nvim_buf_clear_namespace, bufnr, stream_ns, 0, -1)
     if run.image then run.image.revoke(); run.image = nil end
     run.done = true
+    clear_calls(bufnr, run)
     release_parallel(run)
     if transaction_faults[bufnr] then
       if run.diag_teardown then pcall(run.diag_teardown) end

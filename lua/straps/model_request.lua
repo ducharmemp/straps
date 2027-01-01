@@ -70,6 +70,10 @@ local function route(ctx, buf, cancel, resolve_options, stage, infer)
   local opts = resolve_options()
   local name, model, effort = opts.provider, opts.model, opts.effort
   local cfg = require("straps").config
+  if name == "claudecode" or (name == nil and provider.resolve_provider(buf, cfg) == "claudecode") then
+    stage.check = "claudecode does not support auxiliary requests"
+    error(stage.check, 0)
+  end
   stage.check = "stock provider definition"
   assert(environments[name] and registry.is_default("fn.provider_" .. name))
   local slot = provider.provider_slot(name)

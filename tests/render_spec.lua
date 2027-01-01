@@ -348,14 +348,38 @@ describe("structured fold metadata", function()
       { "ok", "StrapsRule" } }, ui._fold_summary(b, 3))
   end)
 
-  it("does not use a result past a user marker or an assistant block with text", function()
-    for _, between in ipairs({ { "%%[straps:user]%%" }, { "%%[straps:assistant]%%", "reply" } }) do
-      local lines = { '%%[straps:tool_use]%% {"id":"x","name":"custom"}', "{}" }
-      vim.list_extend(lines, between)
-      vim.list_extend(lines, { '%%[straps:tool_result]%% {"id":"x","is_error":true}', "failure" })
-      vim.api.nvim_buf_set_lines(b, 0, -1, false, lines)
-      assert.same({ { "▸ ", "StrapsRule" }, { "custom", "StrapsRule" } }, ui._fold_summary(b, 1))
-    end
+  it("does not use a result past a user marker", function()
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, {
+      '%%[straps:tool_use]%% {"id":"x","name":"custom"}', "{}", "%%[straps:user]%%",
+      '%%[straps:tool_result]%% {"id":"x","is_error":true}', "failure",
+    })
+    assert.same({ { "▸ ", "StrapsRule" }, { "custom", "StrapsRule" } }, ui._fold_summary(b, 1))
+  end)
+
+  it("pairs results across assistant text within one turn, also for equal ids", function()
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, {
+      '%%[straps:tool_use]%% {"id":"x","name":"custom"}', "{}",
+      "%%[straps:assistant]%%", "between",
+      '%%[straps:tool_use]%% {"id":"x","name":"custom"}', "{}",
+      "%%[straps:assistant]%%", "after",
+      '%%[straps:tool_result]%% {"id":"x","is_error":true}', "first",
+      '%%[straps:tool_result]%% {"id":"x","is_error":false}', "second",
+    })
+    assert.are.equal("failed", ui._fold_summary(b, 1)[4][1])
+    assert.are.equal("ok", ui._fold_summary(b, 5)[4][1])
+  end)
+
+  it("does not use the result of a next turn that starts with text and reuses the id", function()
+    vim.api.nvim_buf_set_lines(b, 0, -1, false, {
+      '%%[straps:tool_use]%% {"id":"x","name":"custom"}', "{}",
+      '%%[straps:tool_use]%% {"id":"y","name":"custom"}', "{}",
+      '%%[straps:tool_result]%% {"id":"y","is_error":false}', "only y",
+      "%%[straps:assistant]%%", "next turn",
+      '%%[straps:tool_use]%% {"id":"x","name":"custom"}', "{}",
+      '%%[straps:tool_result]%% {"id":"x","is_error":true}', "second",
+    })
+    assert.same({ { "▸ ", "StrapsRule" }, { "custom", "StrapsRule" } }, ui._fold_summary(b, 1))
+    assert.are.equal("failed", ui._fold_summary(b, 9)[4][1])
   end)
 
   it("uses a result after an empty assistant marker", function()

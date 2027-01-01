@@ -42,9 +42,7 @@ local function check_nvim()
   end
 end
 
--- curl is the only external dependency.
 local function check_curl()
-  health.start("straps: dependencies")
   local exe = vim.fn.exepath("curl")
   if exe ~= "" then
     local out = try(function()
@@ -57,7 +55,22 @@ local function check_curl()
       { "fn.provider shells out to curl for the streaming request.",
         "Install curl, or redefine fn.provider to use another transport." })
   end
-  -- Optional, but the whole editor-native tool set is thinner without them.
+end
+
+local function check_dependencies(cli)
+  health.start("straps: dependencies")
+  if cli then
+    for _, name in ipairs({ "claude", "python3" }) do
+      local exe = vim.fn.exepath(name)
+      if exe == "" then
+        health.error(name .. " not found on PATH; claudecode requires it")
+      else
+        health.ok(name .. ": " .. exe)
+      end
+    end
+  else
+    check_curl()
+  end
   local rg = vim.fn.exepath("rg")
   if rg ~= "" then
     health.ok("ripgrep: " .. rg .. "  (tool.grep uses it; falls back to grep -rnH)")
@@ -104,13 +117,15 @@ end
 -- redefined or reordered key fn is described as it runs), the ChatGPT and
 -- Codex logins' expiry and problems, and a model outside the Codex list. A missing key is an error when key_required,
 -- else info. Never print the key: report only where it came from.
-local function check_api_key()
+local function check_provider()
   local ok_straps, straps = pcall(require, "straps")
   local config = (ok_straps and type(straps) == "table" and rawget(straps, "config")) or {}
   local ok_name, provider = check_provider_name(config)
-  if not ok_name then return end
+  if not ok_name then return check_dependencies(false) end
   local providers = require("straps.provider")
   local slot = providers.provider_slot(provider)
+  check_dependencies(slot.cli)
+  if slot.cli then return end
   local base_url, url_err = providers.base_url(provider, config)
 
   health.start("straps: API key (" .. provider .. ")")
@@ -565,7 +580,7 @@ local function check_model()
       { "set " .. slot.model_key .. " in setup{} or run :StrapsModel" })
   else
     local style = slot.name ~= "openai" and ("thinking style: " .. tostring(entry and entry.thinking)) or nil
-    local base_url = providers.base_url(slot.name, cfg)
+    local base_url = not slot.cli and providers.base_url(slot.name, cfg)
     health.ok(slot.name .. " model: " .. model .. (base_url and ("  @ " .. providers.redact_url(base_url)) or ""))
     local effort = cfg.effort or "off"
     local applies, why = require("straps.provider").effort_applies(slot.name, entry, effort, cfg.efforts)
@@ -623,8 +638,7 @@ end
 --- `:checkhealth straps` entry point.
 function M.check()
   check_nvim()
-  check_curl()
-  check_api_key()
+  check_provider()
   check_sessions()
   check_migrations()
   check_parser()

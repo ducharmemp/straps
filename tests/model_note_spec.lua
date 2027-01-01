@@ -336,7 +336,7 @@ it("models refuses an unknown provider instead of listing the Anthropic catalog"
   vim.b[me].straps_provider = "bogus"
   local out = registry.call("tool.models", {}, { bufnr = me })
   assert(out:find("unknown provider bogus", 1, true), "unknown provider not reported: " .. out)
-  assert(not out:find("claude", 1, true), "an unknown provider was offered Anthropic ids: " .. out)
+  assert(not out:find("claude-", 1, true), "an unknown provider was offered Anthropic ids: " .. out)
 end)
 
 it("models is read-only: auto-allowed and parallel-safe", function()

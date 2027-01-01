@@ -44,11 +44,14 @@ function M.wait_target(parent, child)
   return record ~= nil or (not foreign and vim.b[child].straps_parent == parent), record
 end
 
+local cli_error = "spawn: claudecode does not support delegation"
 local function route(buf, provider_override)
   local registry = require("straps.registry")
   local providers = require("straps.provider")
   local config = (require("straps").config or {})
+  if provider_override == "claudecode" then error(cli_error, 0) end
   local provider, _, err = providers.resolve_provider(buf, config)
+  if provider == "claudecode" then error(cli_error, 0) end
   if provider_override and provider_override ~= "" then provider, err = provider_override, nil end
   assert(not err and providers.is_provider(provider), "provider unavailable or unknown")
   local slot = providers.provider_slot(provider)
@@ -132,6 +135,7 @@ M.resolve_route = route
 local function resolved(buf, provider)
   local co = coroutine.create(function(...) return M.resolve_route(...) end)
   local ok, value, digest = coroutine.resume(co, buf, provider)
+  if not ok and value == cli_error then return nil, cli_error end
   if not ok or coroutine.status(co) ~= "dead" then return nil, "spawn: provider route unavailable" end
   return value, nil, digest
 end
@@ -155,6 +159,7 @@ function M.targets(name, parent, input)
     return valid
   end
   if input.provider ~= nil and type(input.provider) ~= "string" then return nil, "spawn: invalid provider" end
+  if input.provider == "claudecode" then return nil, cli_error end
   local current, why = resolved(parent)
   if not current then return nil, why end
   local child = current

@@ -7,6 +7,26 @@ local ESRCH = 3
 M.grace_ms = 2000
 M.held_ms = 1000
 
+local live, listener = {}, nil
+
+local function changed()
+  if not listener then return end
+  vim.schedule(function()
+    if listener then pcall(listener) end
+  end)
+end
+
+function M.roots()
+  local list = {}
+  for _, root in pairs(live) do list[#list + 1] = { pid = root.pid, bufnr = root.bufnr } end
+  table.sort(list, function(a, b) return a.pid < b.pid end)
+  return list
+end
+
+function M.on_roots_changed(callback)
+  listener = callback
+end
+
 local syscall
 
 local function load_syscall()
@@ -38,8 +58,12 @@ function M.open_descriptor(pid)
   return nil
 end
 
-function M.track(pid, finished, signal_leader)
+function M.track(pid, finished, signal_leader, bufnr)
   local group = {}
+  if type(pid) == "number" and type(bufnr) == "number" and bufnr > 0 and not finished() then
+    live[group] = { pid = pid, bufnr = bufnr }
+    changed()
+  end
   local descriptor = M.open_descriptor(pid)
   local closed, stopping = false, false
 
@@ -58,6 +82,10 @@ function M.track(pid, finished, signal_leader)
     if closed then return end
     closed = true
     if descriptor then vim.uv.fs_close(descriptor) end
+    if live[group] then
+      live[group] = nil
+      changed()
+    end
   end
 
   function group.kill()
@@ -116,7 +144,7 @@ function M.command(ctx, timeout_ms, release)
     end)
     if not ok then finish({ code = -1, spawn_error = tostring(proc) }) end
     if run.finished then return end
-    group = M.track(proc.pid, function() return run.finished end, function(signal) proc:kill(signal) end)
+    group = M.track(proc.pid, function() return run.finished end, function(signal) proc:kill(signal) end, ctx.bufnr)
     if ctx.on_cancel then
       ctx.on_cancel(function()
         group.kill()

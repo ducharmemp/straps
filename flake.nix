@@ -3,11 +3,13 @@
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   inputs.neovim-nightly-overlay.url = "github:nix-community/neovim-nightly-overlay";
+  inputs.llm-agents.url = "github:numtide/llm-agents.nix";
 
   outputs = { self, nixpkgs, ... }@inputs:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      claudeCode = pkgs: inputs.llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.claude-code;
       nightlyPackages = system: inputs.neovim-nightly-overlay.inputs.nixpkgs.legacyPackages.${system}.extend (_: _: {
         neovim-unwrapped = inputs.neovim-nightly-overlay.packages.${system}.default;
       });
@@ -26,10 +28,6 @@
         pname = "straps.nvim";
         version = self.shortRev or self.dirtyShortRev or "dev";
         src = self;
-        # Runtime helpers the builtin tools shell out to: curl (fn.provider),
-        # ripgrep (tool.grep, with a vimgrep fallback when absent). Not
-        # wrapped into the plugin — surface them via the nixvim module's
-        # extraPackages or your own PATH.
         meta = {
           description = "Self-extending coding agent inside Neovim; every tool, hook and prompt layer is a live registry entry";
           license = nixpkgs.lib.licenses.mit;
@@ -50,7 +48,7 @@
         plugins = [ (mkStraps pkgs) ];
         waylandSupport = false;
         luaRcContent = ''require("straps").setup({})'';
-        wrapperArgs = [ "--prefix" "PATH" ":" (nixpkgs.lib.makeBinPath [ pkgs.curl pkgs.ripgrep ]) ];
+        wrapperArgs = [ "--prefix" "PATH" ":" (nixpkgs.lib.makeBinPath [ pkgs.curl pkgs.ripgrep pkgs.python3 (claudeCode pkgs) ]) ];
       };
 
       mkBenchParsers = pkgs: pkgs.runCommand "straps-bench-parsers" { } ''
@@ -125,9 +123,7 @@
             };
             config = lib.mkIf cfg.enable {
               extraPlugins = [ cfg.package ];
-              # curl: fn.provider's streaming HTTP; ripgrep: tool.grep's
-              # fast path (it degrades to vimgrep without it).
-              extraPackages = [ pkgs.curl pkgs.ripgrep ];
+              extraPackages = [ pkgs.curl pkgs.ripgrep pkgs.python3 (claudeCode pkgs) ];
               extraConfigLua = ''
                 require("straps").setup(${lib.generators.toLua { } cfg.settings})
               '';
@@ -146,7 +142,7 @@
             # inside a headless Neovim, so the specs see vim.* like the plugin does.
             # procps: agent_ux_spec's process-tree kill cases poll pgrep/pkill.
             nativeBuildInputs = [
-              pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.gzip pkgs.procps pkgs.util-linux
+              pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.python3 pkgs.gzip pkgs.procps pkgs.util-linux
               pkgs.luajitPackages.busted pkgs.luajitPackages.nlua
             ];
             dontBuild = true;
@@ -154,6 +150,7 @@
             checkPhase = ''
               export HOME=$TMPDIR
               export XDG_DATA_HOME=$TMPDIR/data XDG_STATE_HOME=$TMPDIR/state XDG_CACHE_HOME=$TMPDIR/cache
+              python3 -IB tests/claudecode_test.py
               # stdenvNoCC has no C compiler, so treesitter_spec.lua's local
               # compile fallback cannot run here — without this parser it would
               # silently SKIP and the grammar would go untested in CI. The json
@@ -189,7 +186,7 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
-            pkgs.neovim pkgs.ripgrep pkgs.curl pkgs.gzip pkgs.git pkgs.procps
+            pkgs.neovim pkgs.ripgrep pkgs.curl pkgs.python3 (claudeCode pkgs) pkgs.gzip pkgs.git pkgs.procps
             pkgs.luajitPackages.busted pkgs.luajitPackages.nlua
           ];
           STRAPS_BENCH_PARSERS = mkBenchParsers pkgs;

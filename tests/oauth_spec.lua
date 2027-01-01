@@ -655,6 +655,16 @@ it(":StrapsLogin rejects unknown providers (not echoed) and extra arguments; com
   assert(vim.deep_equal(vim.fn.getcompletion("StrapsLogout l", "cmdline"), { "llamacpp" }))
 end)
 
+it("the credential commands exclude claudecode", function()
+  vim.g.loaded_straps = nil
+  vim.cmd.source(root .. "/plugin/straps.lua")
+  local ui = require("straps.ui")
+  assert(#vim.fn.getcompletion("StrapsLogin claudecode ", "cmdline") == 0)
+  assert(#vim.fn.getcompletion("StrapsLogout c", "cmdline") == 0)
+  assert(has(capture_notify(function() ui.login({ "claudecode", "key" }) end), "manage claudecode credentials in Claude Code"))
+  assert(has(capture_notify(function() ui.logout({ "claudecode" }) end), "manage claudecode credentials in Claude Code"))
+end)
+
 it(":StrapsLogin openai key stores the key, then signs out of ChatGPT and cancels a pending login", function()
   local ui = require("straps.ui")
   store(cred_fixture())

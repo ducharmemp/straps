@@ -19,7 +19,7 @@ nix run github:ducharmemp/straps#trynix
 
 To log in instead, skip the first command and run `:StrapsLogin` inside Neovim. Then run `:Straps`.
 
-Straps sends your API key or login token and the full session transcript to your provider on every request. Approved `fetch_url` calls and shell commands reach the hosts the agent names. With a ChatGPT or Codex login, login and token refresh contact `auth.openai.com`, and a Codex login's requests go to `chatgpt.com`. Usage charges may apply to requests that use an Anthropic or OpenAI API key; see your provider's pricing. [Data and privacy](#data-and-privacy) gives the details.
+Straps sends the full session transcript to your provider on every request. API providers also receive your key or login token. Claude Code uses its own login. Approved `fetch_url` calls and shell commands reach the hosts the agent names. With a ChatGPT or Codex login, login and token refresh contact `auth.openai.com`, and a Codex login's requests go to `chatgpt.com`. Usage charges may apply. [Data and privacy](#data-and-privacy) gives the details.
 
 ## Why Straps
 
@@ -32,8 +32,8 @@ Straps sends your API key or login token and the full session transcript to your
 ## Requirements
 
 - Neovim 0.11 or newer
-- `curl` on `PATH`
-- An Anthropic or OpenAI API key, a ChatGPT subscription, or a llama.cpp `llama-server`
+- `curl` on `PATH` for HTTP providers. Claude Code requires POSIX with `python3` and `claude` on `PATH`.
+- An Anthropic or OpenAI API key, a ChatGPT subscription, a llama.cpp `llama-server` or a Claude Code login (experimental)
 - Optional: ripgrep, which the search tool uses instead of `grep`
 - Optional: a C compiler to build the Straps tree-sitter parser (straps-render.nvim and straps-eyecandy require the parser)
 - Optional: Nix with flakes enabled, for `trynix` and the Nixvim module
@@ -113,6 +113,7 @@ printf 'context for the task' | nvim - +'Straps! edit,exec -- fix the failing te
 - **Anthropic:** `:StrapsLogin anthropic` stores a key, or set `ANTHROPIC_API_KEY`.
 - **OpenAI:** `:StrapsLogin openai key` stores an API key, `:StrapsLogin openai` signs in with a ChatGPT subscription, and `:StrapsLogin openai codex` signs in the way the Codex CLI does.
 - **llama.cpp:** set `provider = "llamacpp"` and `llamacpp_model` in `setup()`.
+- **Claude Code (experimental):** the Nixvim module, `trynix` and the development shell include Python 3 and the unfree Claude Code package from `github:numtide/llm-agents.nix`. For other POSIX installs, put `python3` and `claude` on `PATH`. Run `:terminal claude auth login` to sign in to claude.ai. Check `:terminal claude auth status`, then set `provider = "claudecode"` in `setup()`. The default model is `claude-sonnet-4-6`. See `:help straps-claudecode` for the limits on interactive sessions and the CLI's use of your account.
 
 Switch with `:StrapsProvider` and `:StrapsModel`. `:help straps-providers` covers keys, logins, base URLs and llama.cpp.
 
@@ -181,7 +182,7 @@ Give each tool exactly one permission field. `capability` names the permission c
 | `:StrapsResume[!]` | Resume the latest saved session, or pick one with `!`. |
 | `:StrapsStop` | Stop the active run. |
 | `:StrapsPermission` | Review a pending permission request from any window. |
-| `:StrapsProvider` | Choose Anthropic, OpenAI or llama.cpp. |
+| `:StrapsProvider` | Choose Anthropic, OpenAI, llama.cpp or Claude Code. |
 | `:StrapsModel` | Choose a model for the active provider. |
 | `:StrapsAgents` | Open the agent dashboard. |
 | `:StrapsHelp` | Open the reference documentation. |

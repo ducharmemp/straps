@@ -47,15 +47,23 @@ M.PROVIDERS = {
     default_base_url = "http://127.0.0.1:8080", key_fn = "fn.llamacpp_api_key",
     key_env = { "LLAMACPP_API_KEY", "LLAMA_API_KEY" }, key_required = false, auth_header = "bearer",
   },
+  {
+    name = "claudecode", model_key = "claudecode_model", models_key = "claudecode_models",
+    buf_model_var = "straps_claudecode_model", default_model = "claude-sonnet-4-6", cli = true, key_env = {},
+  },
 }
 
 -- The provider names in M.PROVIDERS order.
-function M.provider_names()
+function M.provider_names(keys_only)
   local names = {}
   for _, slot in ipairs(M.PROVIDERS) do
-    names[#names + 1] = slot.name
+    if not keys_only or slot.key_fn then names[#names + 1] = slot.name end
   end
   return names
+end
+
+function M.key_provider_names()
+  return M.provider_names(true)
 end
 
 -- A URL with its user:password part (up to the last "@" before the path,
@@ -288,6 +296,7 @@ end
 function M.base_url(name, config)
   if not M.is_provider(name) then return nil, M.unknown_provider_error(name) end
   local slot = M.provider_slot(name)
+  if slot.cli then return nil, "claudecode uses the Claude Code CLI and has no HTTP base URL" end
   local url
   if type(config) == "table" then url = config[slot.base_url_key] end
   if url == nil or url == "" then url = slot.default_base_url end
@@ -321,6 +330,7 @@ end
 function M.auth_headers(name, key)
   if not M.is_provider(name) then error("straps: " .. M.unknown_provider_error(name), 0) end
   local slot = M.provider_slot(name)
+  if slot.cli then error("straps: Claude Code manages authentication", 0) end
   local clean, why = M.clean_key(key)
   if not clean then
     if why ~= "empty" then error("straps: " .. slot.key_fn .. " returned a key with " .. why, 0) end
@@ -342,6 +352,7 @@ return function(provider, value)
   if not providers.is_provider(provider) then
     error("straps: fn.api_key_store: " .. providers.unknown_provider_error(provider), 0)
   end
+  if providers.provider_slot(provider).cli then error("straps: Claude Code manages authentication", 0) end
   local dir = oauth.config_dir()
   if not dir then
     if value == nil or value == false then return nil, nil end
@@ -451,6 +462,7 @@ local function discover(provider_override, ctx)
   local openai = provider == "openai"
   local llamacpp = provider == "llamacpp"
   local slot = providers.provider_slot(provider)
+  if slot.cli then return nil, "claudecode does not support model discovery. Set claudecode_models in setup." end
   local base_url, url_err = providers.base_url(provider, config)
   if not base_url then return nil, url_err end
   local key_fn = slot.key_fn
@@ -2061,6 +2073,11 @@ end
 -- The Anthropic backend: the Messages wire format with no opts, so its
 -- endpoint, key and model come from provider.base_url, fn.anthropic_api_key
 -- and ctx.model (provider.resolve_model).
+local PROVIDER_CLAUDECODE_SRC = [==[
+return function(req, ctx)
+  return require("straps.claudecode").request(req, ctx)
+end
+]==]
 local PROVIDER_ANTHROPIC_SRC = [==[
 return function(req, ctx)
   return require("straps.registry").call("fn.anthropic_messages", req, ctx)
@@ -2095,6 +2112,8 @@ return function(req, ctx)
       error("straps provider: the openai layer is disabled (setup{ layers = { openai = false } })")
     end
     backend = "fn.provider_openai"
+  elseif provider == "claudecode" then
+    backend = "fn.provider_claudecode"
   elseif provider == "llamacpp" then
     backend = "fn.provider_llamacpp"
   else
@@ -4467,6 +4486,7 @@ end
 function M.register()
   M.context_sources = {
     ["fn.provider"] = PROVIDER_SRC, ["fn.provider_anthropic"] = PROVIDER_ANTHROPIC_SRC,
+    ["fn.provider_claudecode"] = PROVIDER_CLAUDECODE_SRC,
     ["fn.provider_openai"] = PROVIDER_OPENAI_SRC, ["fn.provider_llamacpp"] = PROVIDER_LLAMACPP_SRC,
     ["fn.anthropic_messages"] = ANTHROPIC_MESSAGES_SRC,
   }
@@ -4710,6 +4730,12 @@ function M.register()
     source = PROVIDER_ANTHROPIC_SRC,
   })
   define({
+    name = "fn.provider_claudecode",
+    kind = "fn",
+    doc = "Experimental Claude Code CLI provider for interactive text and tool requests. Requires claude and python3 on PATH.",
+    source = PROVIDER_CLAUDECODE_SRC,
+  })
+  define({
     name = "fn.provider_llamacpp",
     kind = "fn",
     doc = "llama.cpp llama-server (/v1/messages at provider.base_url('llamacpp')) through fn.anthropic_messages with opts; model from ctx.model (provider.resolve_model: vim.b straps_llamacpp_model, config.llamacpp_model, the model pref); raises when none is set. (req, ctx) -> { content, stop_reason, usage?, model?, complete, refused? }.",
@@ -4728,7 +4754,7 @@ function M.register()
   define({
     name = "fn.provider",
     kind = "fn",
-    doc = "Dispatch to fn.provider_anthropic, fn.provider_openai or fn.provider_llamacpp by vim.b straps_provider, else config.provider, else fn.provider_pref, else \"anthropic\"; raises on an unknown name. Resolves the model once (provider.resolve_model) and passes ctx.provider, ctx.model and ctx.model_entry to the backend. After a successful, uncancelled request it pins the session's provider, the model sent (result.model, else ctx.model) and its list entry (state.set_session_pin), unless the session's provider or model variable changed during the request. (req, ctx) -> { content, stop_reason, usage?, model?, complete?, refused?, progress_only?, continue_route? }; a missing complete counts as complete, except that goal runs, progress continuation and rollover require complete = true. The loop acts on progress_only and continue_route only while fn.provider and the selected backend are the defaults and, for a backend other than OpenAI, fn.anthropic_messages is the default; a continuation also requires that the buffer changed during the request only through the loop's writes, that every streamed item is matched by a content text block with the same text (a rest the loop inserted into the item's block counts as the same), and that the matched items come in content in the order in which they opened, with no other block written before one of them. A backend streams text with ctx.emit({ type = 'text_delta', text, output_index, content_index, phase }): each output_index names one item, a missing one counts as 0, the loop does not read content_index, and phase ('commentary' or 'final_answer') is optional; the loop keeps the first string phase that an item's deltas carry and ignores a later, different one, and when that phase arrives after the item's block opened it corrects the block's marker line in place. Streamed text is transcript text: at an item's first non-space text the loop appends an assistant block under the marker of its phase, with the whitespace received before it, and writes the item's later deltas at the end of that block, also for an earlier item after a later item opened; it finds a block by its marker line, and when that line is not found (it was edited or deleted, or the buffer was reloaded) it opens a new assistant block at the transcript end for the newest item and drops a delta for an earlier item; it drops deltas still queued when the run is stopped. A backend emits only the text blocks that start before the response's first tool_use block and returns later text in content only. The result must be a table, and content must be nil or a list of tables and holds every text and tool_use block in response order. A text block can carry output_index, the index its deltas were emitted under; the built-in backends set it. After the request the loop walks the text blocks that hold a non-space character: a block with output_index matches the streamed item of that index, a block without one matches, in order, the next streamed item that no indexed block names, and a block whose item was not streamed, or was already matched, is appended at the transcript end. For a matched block, equal text adds nothing, a block that starts with the streamed text has its rest inserted at the end of the item's block, any other difference leaves the streamed text and the block's text is not written, and a phase that differs is corrected on the item's marker line in place; the loop appends each tool_use block where the walk reaches it. The loop deletes no transcript line, and a failed or cancelled request leaves its streamed text in the transcript.",
+    doc = "Dispatch to fn.provider_anthropic, fn.provider_openai, fn.provider_llamacpp or fn.provider_claudecode by vim.b straps_provider, else config.provider, else fn.provider_pref, else \"anthropic\"; raises on an unknown name. Resolves the model once (provider.resolve_model) and passes ctx.provider, ctx.model and ctx.model_entry to the backend. After a successful, uncancelled request it pins the session's provider, the model sent (result.model, else ctx.model) and its list entry (state.set_session_pin), unless the session's provider or model variable changed during the request. (req, ctx) -> { content, stop_reason, usage?, model?, complete?, refused?, progress_only?, continue_route? }; a missing complete counts as complete, except that goal runs, progress continuation and rollover require complete = true. The loop acts on progress_only and continue_route only while fn.provider and the selected backend are the defaults and, for a backend other than OpenAI, fn.anthropic_messages is the default; a continuation also requires that the buffer changed during the request only through the loop's writes, that every streamed item is matched by a content text block with the same text (a rest the loop inserted into the item's block counts as the same), and that the matched items come in content in the order in which they opened, with no other block written before one of them. A backend streams text with ctx.emit({ type = 'text_delta', text, output_index, content_index, phase }): each output_index names one item, a missing one counts as 0, the loop does not read content_index, and phase ('commentary' or 'final_answer') is optional; the loop keeps the first string phase that an item's deltas carry and ignores a later, different one, and when that phase arrives after the item's block opened it corrects the block's marker line in place. Streamed text is transcript text: at an item's first non-space text the loop appends an assistant block under the marker of its phase, with the whitespace received before it, and writes the item's later deltas at the end of that block, also for an earlier item after a later item opened; it finds a block by its marker line, and when that line is not found (it was edited or deleted, or the buffer was reloaded) it opens a new assistant block at the transcript end for the newest item and drops a delta for an earlier item; it drops deltas still queued when the run is stopped. A backend emits only the text blocks that start before the response's first tool_use block and returns later text in content only. The result must be a table, and content must be nil or a list of tables and holds every text and tool_use block in response order. A text block can carry output_index, the index its deltas were emitted under; the built-in backends set it. After the request the loop walks the text blocks that hold a non-space character: a block with output_index matches the streamed item of that index, a block without one matches, in order, the next streamed item that no indexed block names, and a block whose item was not streamed, or was already matched, is appended at the transcript end. For a matched block, equal text adds nothing, a block that starts with the streamed text has its rest inserted at the end of the item's block, any other difference leaves the streamed text and the block's text is not written, and a phase that differs is corrected on the item's marker line in place; the loop appends each tool_use block where the walk reaches it. The loop deletes no transcript line, and a failed or cancelled request leaves its streamed text in the transcript.",
     source = PROVIDER_SRC,
   })
 end

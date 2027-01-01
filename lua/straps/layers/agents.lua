@@ -158,7 +158,7 @@ function M.register_spawn()
       properties = {
         task = { type = "string", description = "Complete, self-contained instructions for the subagent." },
         system = { type = "string", description = "Extra standing instructions for the child." },
-        provider = { type = "string", enum = require("straps.provider").provider_names(), description = "Provider for the child (default: this session's provider/global default)." },
+        provider = { type = "string", enum = require("straps.provider").provider_names(true), description = "Provider for the child (default: this session's provider/global default)." },
         tools = {
           type = "array",
           items = { type = "string" },
@@ -1509,7 +1509,7 @@ end
         max_output_tokens = { type = "integer", description = "Output tokens per request before thinking allowance (default 1024)." },
         quote_field = { type = "string", description = "Schema field whose non-null value must be a nonempty verbatim quote from the item." },
         model = { type = "string", description = "The provider's model id for every worker." },
-        provider = { type = "string", enum = require("straps.provider").provider_names(),
+        provider = { type = "string", enum = require("straps.provider").provider_names(true),
           description = "Provider for every worker (default: this session's)." },
         effort = { type = "string",
           description = "Extended-thinking effort name for every worker (default: this session's)." },

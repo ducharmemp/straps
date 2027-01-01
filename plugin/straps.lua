@@ -430,11 +430,11 @@ end, { desc = "straps: pick config.effort (extended-thinking budget) via a picke
 
 command("StrapsProvider", function()
   require("straps.ui").pick_provider()
-end, { desc = "straps: pick the API backend (anthropic/openai/llamacpp); persists the global choice to ~/.config/straps/provider" })
+end, { desc = "straps: pick the provider (anthropic/openai/llamacpp/claudecode); persists the global choice to ~/.config/straps/provider" })
 
 local function provider_complete(arglead)
   local out = {}
-  for _, name in ipairs(require("straps.provider").provider_names()) do
+  for _, name in ipairs(require("straps.provider").key_provider_names()) do
     if vim.startswith(name, arglead) then out[#out + 1] = name end
   end
   return out
@@ -446,7 +446,7 @@ end, { nargs = "*", bang = true, complete = function(arglead, line)
   local after = line:match("StrapsLog%a*!?%s+(.*)$") or ""
   if not after:find("%s") then return provider_complete(arglead) end
   local first = after:match("^(%S+)%s+%S*$")
-  if first and vim.tbl_contains(require("straps.provider").provider_names(), first) then
+  if first and vim.tbl_contains(require("straps.provider").key_provider_names(), first) then
     local forms = first == "openai" and { "codex", "key" } or { "key" }
     return vim.tbl_filter(function(f) return vim.startswith(f, arglead) end, forms)
   end

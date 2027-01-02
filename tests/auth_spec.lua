@@ -736,7 +736,7 @@ it("claudecode health checks the CLI dependencies without curl or an API key", f
   assert(hfind(rec, "error", "python3 not found on PATH"))
   assert(not hfind(rec, "start", "straps: API key"))
   assert(not hfind(rec, "ok", "curl:"))
-  assert(hfind(rec, "ok", "claudecode model: claude-sonnet-4-6"))
+  assert(hfind(rec, "ok", "claudecode model: sonnet"))
   assert(hfind(rec, "warn", "config.max_tokens is set but not a positive number"))
 end)
 

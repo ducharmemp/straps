@@ -48,7 +48,7 @@ describe('Claude Code provider', function()
     assert.same({ '/bin/python3', '-I', root .. '/lua/straps/claudecode.py', '/bin/claude' }, launch.argv)
     assert.is_true(launch.opts.clear_env)
     local body = vim.json.decode(launch.opts.stdin)
-    assert.same({ model = 'claude-sonnet-4-6', max_tokens = 2048, effort = 'off', system = req.system,
+    assert.same({ model = 'sonnet', max_tokens = 2048, effort = 'off', system = req.system,
       messages = req.messages, tools = {} }, body)
     assert.equals('claudecode', vim.b[ctx.bufnr].straps_provider)
     assert.equals(body.model, vim.b[ctx.bufnr].straps_claudecode_model)

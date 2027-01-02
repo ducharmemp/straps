@@ -194,11 +194,9 @@ M.config = {
   -- /v1/models (`context` comes from a loaded model's n_ctx).
   llamacpp_models = {},
   claudecode_models = {
-    { id = "claude-sonnet-4-6", label = "Sonnet 4.6", thinking = "adaptive" },
-    { id = "claude-opus-4-8", label = "Opus 4.8", thinking = "adaptive" },
-    { id = "claude-sonnet-5-6", label = "Sonnet 5.6", thinking = "adaptive" },
-    { id = "claude-sonnet-5", label = "Sonnet 5", thinking = "adaptive" },
-    { id = "claude-haiku-4-5-20251001", label = "Haiku 4.5" },
+    { id = "sonnet", label = "Sonnet", thinking = "adaptive" },
+    { id = "opus", label = "Opus", thinking = "adaptive" },
+    { id = "haiku", label = "Haiku" },
   },
   -- Fallback context window (tokens) for a model not found in the active
   -- provider's model list with a `context` field, for the winbar percentage.

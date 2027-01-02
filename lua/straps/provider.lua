@@ -49,7 +49,7 @@ M.PROVIDERS = {
   },
   {
     name = "claudecode", model_key = "claudecode_model", models_key = "claudecode_models",
-    buf_model_var = "straps_claudecode_model", default_model = "claude-sonnet-4-6", cli = true, key_env = {},
+    buf_model_var = "straps_claudecode_model", default_model = "sonnet", cli = true, key_env = {},
   },
 }
 

@@ -360,12 +360,12 @@ Check the login with `:terminal claude auth status`. Pick `claudecode` with
 >lua
     require("straps").setup({
       provider = "claudecode",
-      claudecode_model = "claude-sonnet-4-6",
-      claudecode_models = { { id = "claude-sonnet-4-6" } },
     })
 <
-Check the prerequisites with `:checkhealth straps`. The model settings are
-optional. |:StrapsModel| uses `claudecode_models` without fetching a catalog.
+Check the prerequisites with `:checkhealth straps`. |:StrapsModel| offers
+`sonnet` (default), `opus` and `haiku`. Claude Code resolves each alias.
+Set `claudecode_model` to pin a version or `claudecode_models` to supply
+your own picker entries. Straps does not fetch a catalog for Claude Code.
 Session picks persist with the transcript. |:StrapsLogin| and |:StrapsLogout|
 do not manage the CLI login.
 
@@ -1543,12 +1543,12 @@ openai_model		(string|nil) nil. Model id when provider == "openai";
 			kept separate from Anthropic `model`. nil uses the
 			persisted global pick, else "gpt-5".
                                              *straps-config-claudecode_model*
-claudecode_model	(string|nil) nil. Claude Code model id. Defaults to
-			"claude-sonnet-4-6" without a session or saved pick.
+claudecode_model	(string|nil) nil. Claude Code model id or alias. Defaults
+			to "sonnet" without a session or saved pick.
 
                                             *straps-config-claudecode_models*
 claudecode_models	(list) Local model entries for |:StrapsModel|. See
-			|straps-claudecode| for an example.
+			|straps-claudecode| for the defaults.
                                                 *straps-config-llamacpp_model*
 llamacpp_model		(string|nil) nil. Model id when provider ==
 			"llamacpp": the server's --alias or a router-mode

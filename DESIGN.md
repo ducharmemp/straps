@@ -1904,7 +1904,7 @@ On POSIX, a Python 3 subprocess runs the official `claude` from `PATH` in a priv
 
 The helper requires a claude.ai login. The CLI adds its own request annotations. Straps removes API keys and endpoint overrides from the CLI environment and runs no relay. The CLI may retry or make extra requests. Straps makes no guarantee about charges or permitted use under the account terms.
 
-`claudecode_model` follows the session pin and preference rules above. The fallback is `claude-sonnet-4-6`. `:StrapsModel` uses `claudecode_models` without a network request. `fn.list_models` rejects discovery. The login and logout commands do not manage Claude Code credentials.
+`claudecode_model` follows the session pin and preference rules above. The fallback is `sonnet`. `:StrapsModel` uses `claudecode_models` without a network request. Claude Code resolves the default aliases (`sonnet`, `opus`, `haiku`) at request time. `fn.list_models` rejects discovery. The login and logout commands do not manage Claude Code credentials.
 
 The provider accepts text and tool calls in interactive sessions. Straps skips automatic rollover and rejects explicit context management, images, child sessions and auxiliary model requests for this provider.
 ### `fn.provider_openai` — the OpenAI Responses backend

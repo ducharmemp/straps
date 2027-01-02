@@ -733,7 +733,7 @@ it("claudecode health checks the CLI dependencies without curl or an API key", f
   straps.config.max_tokens = max_tokens
   if not ok then error(rec) end
   assert(hfind(rec, "error", "claude not found on PATH"))
-  assert(hfind(rec, "error", "python3 not found on PATH"))
+  for _, r in ipairs(rec) do assert(not r.msg:find("python", 1, true), r.msg) end
   assert(not hfind(rec, "start", "straps: API key"))
   assert(not hfind(rec, "ok", "curl:"))
   assert(hfind(rec, "ok", "claudecode model: sonnet"))

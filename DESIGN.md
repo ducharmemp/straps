@@ -36,7 +36,7 @@ Three invariants (do not violate):
 
 Target: Neovim >= 0.11 (use `vim.system`, `vim.json`, `vim.schedule`,
 `vim.fn.confirm`). LuaJIT / Lua 5.1 semantics. HTTP providers require `curl` on PATH.
-Claude Code requires POSIX with `python3` and `claude` on PATH. No plenary.
+Claude Code requires POSIX with `claude` on PATH. No plenary.
 
 ## File layout
 
@@ -54,8 +54,8 @@ lua/straps/image_parse.lua -- structure checks of PNG, JPEG and static WebP byte
 lua/straps/provider.lua    -- provider and model resolution; registers fn.provider, the Anthropic/OpenAI/llama.cpp curl backends,
                            -- the credential and preference fns, the system-prompt fns, fn.list_models, fn.build_tools,
                            -- fn.compact, fn.log, two skills; base URL and auth header helpers; the PNG request route
-lua/straps/claudecode.lua -- Claude Code request checks, streaming and cancellation
-lua/straps/claudecode.py  -- CLI login check, history replay, tool descriptions and response validation
+lua/straps/claudecode.lua  -- Claude Code request checks, CLI login check, history replay, MCP tool listing over the
+                           -- stream-json control protocol, response validation, streaming and cancellation
 lua/straps/skills.lua      -- builtin skill prose and its register(), which provider.register() calls
 lua/straps/oauth.lua       -- ChatGPT and Codex sign-in: constants, Codex model list, PKCE/URL/JWT helpers, loopback callback server
 lua/straps/loop.lua        -- coroutine agent loop
@@ -1900,9 +1900,9 @@ slow first byte, which the idle watchdog (`request_timeout_ms`) allows for.
 
 ### `fn.provider_claudecode` — Claude Code (experimental)
 
-On POSIX, a Python 3 subprocess runs the official `claude` from `PATH` in a private working directory. Straps passes the session history and system prompt to the CLI and reads `stream-json` events. A local Model Context Protocol (MCP) server lists the Straps tool schemas and rejects calls. Straps checks and runs tool calls in Neovim, then includes the results in the next request.
+On POSIX, Neovim runs the official `claude` from `PATH` with `vim.system` in a private working directory. Straps passes the session history and system prompt to the CLI and reads `stream-json` events. The CLI sends Model Context Protocol (MCP) requests for an `sdk` server as `control_request` frames on the same pipe. Neovim answers them with the Straps tool schemas and rejects calls, and no MCP server process runs. Straps checks and runs tool calls in Neovim, then includes the results in the next request. Failures name their cause and can include up to 2 KB of the CLI's stderr.
 
-The helper requires a claude.ai login. The CLI adds its own request annotations. Straps removes API keys and endpoint overrides from the CLI environment and runs no relay. The CLI may retry or make extra requests. Straps makes no guarantee about charges or permitted use under the account terms.
+The provider requires a claude.ai login. The CLI adds its own request annotations. Straps removes API keys and endpoint overrides from the CLI environment and runs no relay. The CLI may retry or make extra requests. Straps makes no guarantee about charges or permitted use under the account terms.
 
 `claudecode_model` follows the session pin and preference rules above. The fallback is `sonnet`. `:StrapsModel` uses `claudecode_models` without a network request. Claude Code resolves the default aliases (`sonnet`, `opus`, `haiku`) at request time. `fn.list_models` rejects discovery. The login and logout commands do not manage Claude Code credentials.
 

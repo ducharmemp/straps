@@ -4732,7 +4732,7 @@ function M.register()
   define({
     name = "fn.provider_claudecode",
     kind = "fn",
-    doc = "Experimental Claude Code CLI provider for interactive text and tool requests. Requires claude and python3 on PATH.",
+    doc = "Experimental Claude Code CLI provider for interactive text and tool requests. Requires claude on PATH.",
     source = PROVIDER_CLAUDECODE_SRC,
   })
   define({

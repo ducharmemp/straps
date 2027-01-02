@@ -100,7 +100,7 @@ A stored key also overrides a key in the provider's environment variable, includ
 
 ### Claude Code (experimental)
 
-Use a trusted `PATH` for `python3` and the official `claude`. The Python helper starts Claude Code in a private working directory and passes it the transcript, system prompt and tool definitions. The directory does not sandbox either process. The local Model Context Protocol (MCP) server lists tools but cannot run them. Straps checks permissions and runs the tools in Neovim.
+Use a trusted `PATH` for the official `claude`. Neovim starts Claude Code in a private working directory and passes it the transcript, system prompt and tool definitions. The directory does not sandbox the process. Neovim answers the CLI's Model Context Protocol (MCP) requests on the same pipe: it lists tools and rejects calls. Straps checks permissions and runs the tools in Neovim. Error messages can include up to 2 KB of the CLI's stderr.
 
 Straps removes API keys and endpoint overrides from the CLI environment. Claude Code uses its own login and adds its own annotations to requests. Straps runs no relay. The CLI may retry or send extra requests. Check your account terms and usage before you rely on a subscription to cover these requests. Straps cannot guarantee how the provider bills them or whether your terms permit this use.
 

@@ -48,7 +48,7 @@
         plugins = [ (mkStraps pkgs) ];
         waylandSupport = false;
         luaRcContent = ''require("straps").setup({})'';
-        wrapperArgs = [ "--prefix" "PATH" ":" (nixpkgs.lib.makeBinPath [ pkgs.curl pkgs.ripgrep pkgs.python3 (claudeCode pkgs) ]) ];
+        wrapperArgs = [ "--prefix" "PATH" ":" (nixpkgs.lib.makeBinPath [ pkgs.curl pkgs.ripgrep (claudeCode pkgs) ]) ];
       };
 
       mkBenchParsers = pkgs: pkgs.runCommand "straps-bench-parsers" { } ''
@@ -123,7 +123,7 @@
             };
             config = lib.mkIf cfg.enable {
               extraPlugins = [ cfg.package ];
-              extraPackages = [ pkgs.curl pkgs.ripgrep pkgs.python3 (claudeCode pkgs) ];
+              extraPackages = [ pkgs.curl pkgs.ripgrep (claudeCode pkgs) ];
               extraConfigLua = ''
                 require("straps").setup(${lib.generators.toLua { } cfg.settings})
               '';
@@ -142,7 +142,7 @@
             # inside a headless Neovim, so the specs see vim.* like the plugin does.
             # procps: agent_ux_spec's process-tree kill cases poll pgrep/pkill.
             nativeBuildInputs = [
-              pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.python3 pkgs.gzip pkgs.procps pkgs.util-linux
+              pkgs.neovim pkgs.git pkgs.ripgrep pkgs.curl pkgs.gzip pkgs.procps pkgs.util-linux
               pkgs.luajitPackages.busted pkgs.luajitPackages.nlua
             ];
             dontBuild = true;
@@ -150,7 +150,6 @@
             checkPhase = ''
               export HOME=$TMPDIR
               export XDG_DATA_HOME=$TMPDIR/data XDG_STATE_HOME=$TMPDIR/state XDG_CACHE_HOME=$TMPDIR/cache
-              python3 -IB tests/claudecode_test.py
               # stdenvNoCC has no C compiler, so treesitter_spec.lua's local
               # compile fallback cannot run here — without this parser it would
               # silently SKIP and the grammar would go untested in CI. The json

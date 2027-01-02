@@ -60,13 +60,11 @@ end
 local function check_dependencies(cli)
   health.start("straps: dependencies")
   if cli then
-    for _, name in ipairs({ "claude", "python3" }) do
-      local exe = vim.fn.exepath(name)
-      if exe == "" then
-        health.error(name .. " not found on PATH; claudecode requires it")
-      else
-        health.ok(name .. ": " .. exe)
-      end
+    local exe = vim.fn.exepath("claude")
+    if exe == "" then
+      health.error("claude not found on PATH; claudecode requires it")
+    else
+      health.ok("claude: " .. exe)
     end
   else
     check_curl()

@@ -32,7 +32,7 @@ Straps sends the full session transcript to your provider on every request. API 
 ## Requirements
 
 - Neovim 0.11 or newer
-- `curl` on `PATH` for HTTP providers. Claude Code requires POSIX with `python3` and `claude` on `PATH`.
+- `curl` on `PATH` for HTTP providers. Claude Code requires POSIX with `claude` on `PATH`.
 - An Anthropic or OpenAI API key, a ChatGPT subscription, a llama.cpp `llama-server` or a Claude Code login (experimental)
 - Optional: ripgrep, which the search tool uses instead of `grep`
 - Optional: a C compiler to build the Straps tree-sitter parser (straps-render.nvim and straps-eyecandy require the parser)
@@ -113,7 +113,7 @@ printf 'context for the task' | nvim - +'Straps! edit,exec -- fix the failing te
 - **Anthropic:** `:StrapsLogin anthropic` stores a key, or set `ANTHROPIC_API_KEY`.
 - **OpenAI:** `:StrapsLogin openai key` stores an API key, `:StrapsLogin openai` signs in with a ChatGPT subscription, and `:StrapsLogin openai codex` signs in the way the Codex CLI does.
 - **llama.cpp:** set `provider = "llamacpp"` and `llamacpp_model` in `setup()`.
-- **Claude Code (experimental):** the Nixvim module, `trynix` and the development shell include Python 3 and the unfree Claude Code package from `github:numtide/llm-agents.nix`. For other POSIX installs, put `python3` and `claude` on `PATH`. Run `:terminal claude auth login` to sign in to claude.ai. Check `:terminal claude auth status`, then set `provider = "claudecode"` in `setup()`. The default model is `claude-sonnet-4-6`. See `:help straps-claudecode` for the limits on interactive sessions and the CLI's use of your account.
+- **Claude Code (experimental):** the Nixvim module, `trynix` and the development shell include the unfree Claude Code package from `github:numtide/llm-agents.nix`. For other POSIX installs, put `claude` on `PATH`. Run `:terminal claude auth login` to sign in to claude.ai. Check `:terminal claude auth status`, then set `provider = "claudecode"` in `setup()`. The default model is `claude-sonnet-4-6`. See `:help straps-claudecode` for the limits on interactive sessions and the CLI's use of your account.
 
 Switch with `:StrapsProvider` and `:StrapsModel`. `:help straps-providers` covers keys, logins, base URLs and llama.cpp.
 

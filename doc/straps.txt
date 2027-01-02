@@ -127,8 +127,8 @@ and import the module: >nix
 <
 The module passes `plugins.straps.settings` to `require("straps").setup()`.
 The Nix package includes the compiled tree-sitter parser and the JSON parser.
-The Nixvim module and `trynix` add `curl`, ripgrep, Python 3 and `claude` to
-Neovim's PATH. The development shell includes the same programs. The flake
+The Nixvim module and `trynix` add `curl`, ripgrep and `claude` to Neovim's
+PATH. The development shell includes the same programs and Python 3. The flake
 uses the unfree Claude Code package from `github:numtide/llm-agents.nix`.
 With the plugin alone, supply the programs your provider needs on PATH.
 The flake also exports `packages.<system>.tree-sitter-straps`.
@@ -352,8 +352,8 @@ section reads `llamacpp model: <id>  @ <url>`.
 						*straps-claudecode*
 CLAUDE CODE (EXPERIMENTAL)~
 
-On POSIX, put `python3` and the official `claude` on `PATH` if your Nix
-environment or system does not supply them. Sign in with `claude auth login`.
+On POSIX, put the official `claude` on `PATH` if your Nix environment or
+system does not supply it. Sign in with `claude auth login`.
 If only Neovim has `claude` on PATH, run `:terminal claude auth login`.
 Check the login with `:terminal claude auth status`. Pick `claudecode` with
 |:StrapsProvider| or set it in `setup()`:
@@ -2891,10 +2891,11 @@ Sent to the provider~
   files and directories in the working directory with a count of the rest,
   and for git the branch name, read from the repository's `HEAD` file
   without starting git (|fn.system_prompt_env|).
-- With |straps-claudecode|, a Python helper passes the prompt, transcript
-  and tool definitions to `claude` in a private working directory. Straps
-  removes API keys and endpoint overrides from the CLI environment. The CLI
-  adds its own annotations and uses its own login. Straps runs no relay.
+- With |straps-claudecode|, Straps passes the prompt, transcript and tool
+  definitions to `claude` in a private working directory. Straps removes API
+  keys and endpoint overrides from the CLI environment. The CLI adds its own
+  annotations and uses its own login. Straps runs no relay. Error messages
+  can include up to 2 KB of the CLI's stderr.
 - Over an `http://` base URL, such as a remote `llamacpp_base_url`, the key
   and the session transcript travel in plain text; anyone on the network
   path can read them and alter the response (|straps-llamacpp|).
@@ -3064,7 +3065,7 @@ extension, see |straps-registry| and |straps-api|.
 >vim
 	:checkhealth straps
 <
-For Claude Code, health checks `claude` and `python3` on `PATH` instead of
+For Claude Code, health checks `claude` on `PATH` instead of
 `curl` and the API key. The check does not verify the claude.ai login.
 
 The checks cover the Neovim version, optional ripgrep, `curl` and the API
@@ -4217,9 +4218,10 @@ fn.llamacpp_api_key(opts?) -> key?, source
 		per server.
 						*fn.provider_claudecode*
 fn.provider_claudecode(req, ctx)	Run Claude Code with `stream-json`.
-		The local Model Context Protocol (MCP) server lists tool
-		schemas and rejects calls. Straps checks permissions and runs
-		the tools in Neovim. See |straps-claudecode|.
+		Neovim answers the CLI's Model Context Protocol (MCP) requests
+		on the same pipe: it lists tool schemas and rejects calls. No
+		MCP server process runs. Straps checks permissions and runs the
+		tools in Neovim. See |straps-claudecode|.
 						*fn.provider_openai*
 fn.provider_openai(req, ctx)	The OpenAI Responses API over streaming
 		SSE via curl. Translates the request/response to and from
